@@ -1,0 +1,728 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#2563eb">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="轻账本">
+<title>轻账本 · GitHub 同步版 v16.5</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="manifest" href="manifest.json">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-row">
+    <span class="logo-icon">▤</span>
+    <div class="brand">
+      <span class="logo">轻账本</span>
+      <button class="ledger-name" id="ledgerName">本地财务记账 · 数据仅存本机 ▾</button>
+    </div>
+    <div class="topbar-actions">
+      <button class="icon-btn" id="btnTopAi" title="智能录入"><svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M12 2l1.9 5.8L20 9.6l-4.5 3.5 1.7 5.9L12 15.9 6.8 19l1.7-5.9L4 9.6l6.1-1.8L12 2z"/></svg></button>
+      <button class="icon-btn" id="btnTopExport" title="导出数据"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v3h16v-3"/></svg></button>
+    </div>
+  </div>
+  <div class="topbar-subrow">
+    <button class="icon-btn left" id="btnBookSwitch" title="切换账本">☰</button>
+    <span class="sync-chip" id="syncChip"><span class="dot"></span><span id="syncText">未配置</span></span>
+    <button class="icon-btn" id="btnSync" title="立即同步">⟳</button>
+  </div>
+</header>
+
+<!-- ============ 智能记账 ============ -->
+<section class="page" id="page-add">
+  <div class="card">
+    <div class="card-head"><h3>✎ 记一笔</h3></div>
+    <div class="seg">
+      <button id="segExpense" class="active expense">支出</button>
+      <button id="segIncome">收入</button>
+    </div>
+    <div class="seg seg-mode" id="modeSeg">
+      <button data-mode="direct" class="active">直接金额</button>
+      <button data-mode="unit">单价 × 数量</button>
+      <button data-mode="xianyu">闲鱼订单</button>
+      <button data-mode="split">分摊记账</button>
+    </div>
+
+    <!-- 模式1：直接金额 -->
+    <div class="mode-panel" data-panel="direct">
+      <div class="field"><label>金额（元）</label>
+        <input class="amount-input" id="amount" type="number" inputmode="decimal" step="0.01" min="0" placeholder="0.00">
+      </div>
+      <div class="quick-amounts" id="quickAmounts">
+        <button data-q="2">2块</button><button data-q="5">5块</button><button data-q="10">10块</button>
+        <button data-q="20">20块</button><button data-q="50">50块</button><button data-q="100">100块</button>
+        <button data-q="clear" class="qa-clear">清空</button>
+      </div>
+      <div class="hint" style="margin-top:4px">点击数字快速填入，再次点击可累加</div>
+    </div>
+
+    <!-- 模式2：单价 × 数量 -->
+    <div class="mode-panel hidden" data-panel="unit">
+      <div class="row">
+        <div class="field"><label>单价（元）</label><input id="unitPrice" type="number" inputmode="decimal" step="0.01" min="0" placeholder="0.00"></div>
+        <div class="field"><label>数量</label><input id="unitQty" type="number" inputmode="decimal" step="0.01" min="0" placeholder="1"></div>
+      </div>
+      <div class="calc-box"><span>合计金额</span><b id="unitTotal">¥0.00</b></div>
+    </div>
+
+    <!-- 模式3：闲鱼订单 -->
+    <div class="mode-panel hidden" data-panel="xianyu">
+      <div class="field"><label>成交金额（元）</label><input id="xyAmount" type="number" inputmode="decimal" step="0.01" min="0" placeholder="0.00"></div>
+      <div class="row">
+        <div class="field"><label>手续费率 %</label><input id="xyFeeRate" type="number" inputmode="decimal" step="0.1" min="0" placeholder="1.6"></div>
+        <div class="field"><label>手续费</label><input id="xyFeeShow" type="text" readonly value="¥0.00"></div>
+      </div>
+      <div class="calc-box"><span>实际到账</span><b id="xyNet">¥0.00</b></div>
+      <div class="hint" style="margin-top:4px">手续费率会自动记住，下次打开沿用（默认 1.6%）</div>
+    </div>
+
+    <!-- 模式4：分摊记账 -->
+    <div class="mode-panel hidden" data-panel="split">
+      <div class="field"><label>总金额（元）</label><input id="spAmount" type="number" inputmode="decimal" step="0.01" min="0" placeholder="0.00"></div>
+      <div class="calc-box"><span>每人分摊</span><b id="spEach">¥0.00</b></div>
+      <div class="field">
+        <label>参与人（点选，第一个默认是「我」）</label>
+        <div class="people-picker" id="peoplePicker"></div>
+      </div>
+      <div class="row">
+        <div class="field"><input id="newPerson" type="text" placeholder="输入新分摊人姓名"></div>
+        <div class="field"><button class="btn ghost small" id="btnAddPerson" style="width:100%">+ 添加分摊人</button></div>
+      </div>
+      <div class="hint" style="margin-top:4px">分摊人会自动记住，下次点分摊可快捷选择</div>
+    </div>
+
+    <div class="field">
+      <label>选择分类</label>
+      <div class="cat-grid" id="catGrid"></div>
+      <select id="category" class="hidden"></select>
+    </div>
+    <div class="row">
+      <div class="field"><label>日期</label><input id="date" type="date"></div>
+      <div class="field"><label>记入账户（影响余额）</label><select id="account"><option value="">不关联</option></select></div>
+    </div>
+    <div class="field">
+      <label>支付方式（可自定义，默认用上次）</label>
+      <input id="paymentMethod" list="paymentMethodList" type="text" placeholder="例如：支付宝 / 微信 / 招商银行信用卡">
+      <datalist id="paymentMethodList"></datalist>
+      <div class="pm-pay-chips" id="paymentMethodChips"></div>
+    </div>
+    <div class="field"><label>备注（可选）</label><input id="note" type="text" placeholder="例如：午餐、地铁、工资"></div>
+    <button class="btn" id="btnSave">记一笔</button>
+  </div>
+  <div class="hint">数据先保存在本机，再由同步层推送到你的 GitHub 私有仓库。断网也能记账，联网后自动补传。需要一句话快速录入？点右下角 ✨ 智能录入。</div>
+</section>
+
+<!-- ============ 明细 ============ -->
+<section class="page active" id="page-list">
+  <div class="seg seg-mine" id="mineSeg">
+    <button data-mine="mine" class="active">只看我的</button>
+    <button data-mine="all">查看全部</button>
+  </div>
+  <div class="card summary">
+    <div class="label" id="summaryMonth" style="margin-bottom:10px">全部时间</div>
+    <div class="stat-grid">
+      <div class="stat-tile inc"><div class="k">总收入</div><div class="val" id="summaryIncome">¥0.00</div></div>
+      <div class="stat-tile exp"><div class="k">总支出</div><div class="val" id="summaryExpense">¥0.00</div></div>
+      <div class="stat-tile"><div class="k">结余</div><div class="val" id="summaryBalance">¥0.00</div></div>
+      <div class="stat-tile cnt"><div class="k">记录笔数</div><div class="val" id="summaryCount">0</div></div>
+    </div>
+  </div>
+  <div class="card filter-card">
+    <div class="filter-head">
+      <b>筛选条件</b>
+      <div class="seg seg-range" id="rangeSeg">
+        <button data-range="all" class="active">全部</button>
+        <button data-range="month">本月</button>
+        <button data-range="lastmonth">上月</button>
+        <button data-range="year">本年</button>
+      </div>
+    </div>
+    <div class="row">
+      <div class="field"><label>开始日期</label><input id="filterFrom" type="date"></div>
+      <div class="field"><label>结束日期</label><input id="filterTo" type="date"></div>
+    </div>
+    <div class="row">
+      <div class="field"><label>类型</label><select id="filterType">
+        <option value="all">全部类型</option><option value="expense">仅支出</option><option value="income">仅收入</option>
+      </select></div>
+      <div class="field"><label>分类</label><select id="filterCategory"><option value="all">全部分类</option></select></div>
+    </div>
+    <div class="field"><label>关键词</label><input id="filterKeyword" type="text" placeholder="搜索备注或分类名称"></div>
+    <div class="basis-switch basis-inline">
+      <span>分摊金额口径</span>
+      <select id="basisList">
+        <option value="personal">按个人份额</option>
+        <option value="total">按全额（含他人分摊）</option>
+      </select>
+    </div>
+    <button class="btn ghost" id="btnResetFilter" style="width:100%;margin-top:8px">重置筛选</button>
+  </div>
+  <div class="list-head"><span id="recordCount">收支明细</span><select id="sortOrder"><option value="date_desc">日期 ↓</option><option value="date_asc">日期 ↑</option><option value="amount_desc">金额 ↓</option><option value="amount_asc">金额 ↑</option></select></div>
+  <div id="recordList"></div>
+</section>
+
+<!-- ============ 资产 ============ -->
+<section class="page" id="page-assets">
+  <div class="card networth">
+    <div class="label">净资产</div>
+    <div class="big" id="netWorth">¥0.00</div>
+    <div class="nw-grid">
+      <div><div class="v" id="nwAsset">¥0.00</div><div class="l">总资产</div></div>
+      <div><div class="v" id="nwLiability">¥0.00</div><div class="l">总负债</div></div>
+    </div>
+    <div class="nw-sub">借出未收 <b id="nwLend">¥0.00</b> · 借入未还 <b id="nwBorrow">¥0.00</b></div>
+  </div>
+  <div class="seg tabs3">
+    <button data-atab="asset" class="active">资产</button>
+    <button data-atab="liability">负债</button>
+    <button data-atab="gold">黄金</button>
+    <button data-atab="loan">借欠款</button>
+  </div>
+  <div id="atab-gold" class="hidden">
+    <div class="gold-price-card">
+      <div class="gp-top">
+        <div>
+          <div class="gp-label">实时金价 · 仅供参考</div>
+          <div class="gp-value"><span id="goldPriceVal">--</span> <small>元/克</small></div>
+          <div class="gp-meta" id="goldPriceMeta">尚未设置金价</div>
+        </div>
+        <button class="gp-refresh" id="btnGoldRefresh">⟳ 刷新</button>
+      </div>
+      <div class="gp-manual">
+        <label>手动金价</label>
+        <input id="goldPriceInput" type="number" inputmode="decimal" step="0.01" min="0" placeholder="输入元/克">
+        <button class="btn small" id="btnGoldPriceSave">保存</button>
+      </div>
+      <div class="gp-auto">
+        <label><input type="checkbox" id="goldAutoUpdate"> 进入黄金页时自动更新金价</label>
+        <span id="goldUpdateStatus"></span>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h3>📈 黄金持仓与盈亏</h3></div>
+      <div class="gold-stats">
+        <div><div class="k">持仓克数</div><div class="v" id="gHoldGrams">0 g</div></div>
+        <div><div class="k">平均成本（元/克）</div><div class="v" id="gAvgCost">¥0.00</div></div>
+        <div><div class="k">现价市值</div><div class="v" id="gMarketValue">¥0.00</div></div>
+        <div><div class="k">浮动盈亏</div><div class="v" id="gFloatPnl">¥0.00</div></div>
+        <div><div class="k">已实现盈亏</div><div class="v" id="gRealizedPnl">¥0.00</div></div>
+        <div><div class="k">累计手续费</div><div class="v" id="gTotalFee">¥0.00</div></div>
+      </div>
+      <div class="hint" style="margin-top:10px">按「买入 / 卖出」记录自动计算持仓与盈亏。刷新仅在手动模式下由你更新价格，不联网取价。</div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h3>黄金买卖记录</h3><button class="btn small" id="btnAddGoldTrade">+ 记一笔</button></div>
+      <div id="goldTradeList"></div>
+    </div>
+  </div>
+  <div id="atab-asset">
+    <div class="card">
+      <div class="card-head"><h3>我的资产</h3><button class="btn small" id="btnAddAccount">+ 添加</button></div>
+      <div id="assetList"></div>
+    </div>
+  </div>
+  <div id="atab-liability" class="hidden">
+    <div class="card">
+      <div class="card-head"><h3>我的负债</h3><button class="btn small" id="btnAddLiability">+ 添加</button></div>
+      <div id="liabilityList"></div>
+    </div>
+  </div>
+  <div id="atab-loan" class="hidden">
+    <div class="seg tabs3 sub">
+      <button data-loanfilter="lend" class="active">别人欠我（借出）</button>
+      <button data-loanfilter="borrow">我欠别人（借入）</button>
+    </div>
+    <div class="card">
+      <div class="card-head"><h3 id="loanTitle">借出记录</h3><button class="btn small" id="btnAddLoan">+ 添加</button></div>
+      <div id="loanList"></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 统计 ============ -->
+<section class="page" id="page-stats">
+  <div class="card">
+    <h2 id="statsTitle">月度概览</h2>
+    <div class="seg seg-range stats-range" id="statsRangeSeg">
+      <button data-srange="month" class="active">本月</button>
+      <button data-srange="lastmonth">上月</button>
+      <button data-srange="quarter">近3月</button>
+      <button data-srange="year">本年</button>
+      <button data-srange="all">全部</button>
+    </div>
+    <div class="row">
+      <div class="field"><label>开始日期（自选）</label><input id="statsFrom" type="date"></div>
+      <div class="field"><label>结束日期（自选）</label><input id="statsTo" type="date"></div>
+    </div>
+    <div class="btn-row" style="margin:2px 0 10px">
+      <button class="btn ghost small" id="statsApplyCustom" style="flex:1">按自选区间查看</button>
+      <button class="btn ghost small" id="statsResetRange" style="flex:1">重置为本月</button>
+    </div>
+    <div class="hint" id="statsRangeHint" style="margin-bottom:8px">统计区间：本月</div>
+    <div class="basis-switch">
+      <span>分摊金额口径</span>
+      <select id="basisStats">
+        <option value="personal">按个人份额</option>
+        <option value="total">按全额（含他人分摊）</option>
+      </select>
+    </div>
+    <div class="metric">
+      <div><div class="v" id="stIncome">¥0</div><div class="l">收入</div></div>
+      <div><div class="v" id="stExpense">¥0</div><div class="l">支出</div></div>
+      <div><div class="v" id="stBalance">¥0</div><div class="l">结余</div></div>
+    </div>
+    <div style="margin-top:14px">
+      <div class="section-title" id="budgetTitle">本月预算</div>
+      <div class="row">
+        <input id="budgetInput" type="number" inputmode="decimal" placeholder="设置预算金额" style="border:1px solid var(--border);border-radius:9px;padding:9px 10px;background:#fafbfd">
+        <button class="btn small" id="btnBudget">保存</button>
+      </div>
+      <div class="progress"><div class="fill" id="budgetFill" style="width:0%"></div></div>
+      <div class="muted" id="budgetText" style="margin-top:5px">未设置预算</div>
+      <div class="hint" id="budgetHint" style="margin-top:4px">预算按月设置；跨月区间显示各月预算之和，保存仅作用于当前月。</div>
+    </div>
+  </div>
+  <div class="card">
+    <h2><span id="catBarsTitle">支出分类占比</span></h2>
+    <div id="catBars"></div>
+  </div>
+  <div class="card">
+    <h2><span id="expenseStructTitle">支出结构</span> <span class="muted" id="expenseCatTotal"></span></h2>
+    <div class="donut-wrap"><div class="donut" id="expenseDonut"><div class="donut-hole"><span id="expenseDonutLabel">¥0</span><small id="expenseDonutSmall">总支出</small></div></div><div class="legend" id="expenseLegend"></div></div>
+  </div>
+  <div class="card">
+    <h2><span id="incomeStructTitle">收入结构</span> <span class="muted" id="incomeCatTotal"></span></h2>
+    <div class="donut-wrap"><div class="donut" id="incomeDonut"><div class="donut-hole"><span id="incomeDonutLabel">¥0</span><small id="incomeDonutSmall">总收入</small></div></div><div class="legend" id="incomeLegend"></div></div>
+  </div>
+  <div class="card">
+    <h2><span id="trendTitle">近 6 个月收支趋势</span></h2>
+    <div class="trend" id="trendChart"></div>
+  </div>
+  <div class="card advice-card">
+    <h2>💡 数据分析与建议</h2>
+    <div id="adviceList"></div>
+  </div>
+  <div class="card" id="conflictCard">
+    <h2>待处理冲突 <span id="conflictCount" class="muted"></span></h2>
+    <div id="conflictList"></div>
+  </div>
+</section>
+
+<!-- ============ 项目管理 (v9.0 / v12.0 项目专属页面) ============ -->
+<section class="page" id="page-project">
+  <!-- 视图一：项目列表（landing） -->
+  <div id="pmLanding">
+    <div class="card pm-hero">
+      <div class="card-head"><h2>📁 项目管理</h2><button class="btn small" id="btnPmNewProject">＋ 新建项目</button></div>
+      <div class="hint">每个项目都有<b>专属页面</b>：按需勾选功能（收支流水/采购/库存/销售/检索），看板与快捷操作随之变化。<b>点项目卡片进入</b>；产品库全项目共用、录入一次即可复用。</div>
+    </div>
+    <div class="seg tabs3 pm-tabs">
+      <button data-pmview="list" class="active">我的项目</button>
+      <button data-pmview="products">公共产品库</button>
+    </div>
+    <div id="pmLandingList"></div>
+    <div id="pmLandingProducts" class="hidden">
+      <div class="card pm-hero">
+        <div class="card-head"><h2>📦 公共产品库</h2><button class="btn small" id="btnPmAddProduct">＋ 添加产品</button></div>
+        <div class="hint">全项目共用，录入一次即可复用。点产品卡片看它的库存、成本与全部收支明细。</div>
+        <div class="pm-prod-stats" id="pmProductStats"></div>
+      </div>
+      <div class="card pm-prod-filter-card">
+        <div class="row">
+          <div class="field"><label>🔎 搜索</label><input id="pmProductSearch" type="text" placeholder="产品名 / 标签 / 别名"></div>
+          <div class="field"><label>🏷️ 分类</label><select id="pmProductCatFilter"><option value="">全部分类</option></select></div>
+        </div>
+      </div>
+      <div id="pmProductList" class="pm-prod-grid"></div>
+    </div>
+  </div>
+
+  <!-- 视图二：项目专属页面（点项目卡片进入） -->
+  <div id="pmDetail" class="hidden">
+    <div class="card pm-hero">
+      <div class="card-head">
+        <button class="btn ghost small" id="btnPmBack">‹ 返回</button>
+        <h2 id="pmDetailTitle" style="flex:1;text-align:center">项目</h2>
+        <button class="btn small" id="btnPmEditProject">⚙ 编辑</button>
+      </div>
+      <div class="hint" id="pmDetailHint"></div>
+    </div>
+    <div class="seg tabs3 pm-tabs" id="pmDetailTabs"></div>
+
+    <!-- 看板 -->
+    <div id="pmtab-board">
+      <div class="card" id="pmStatsCard"><div id="pmStatsBox"></div></div>
+      <div class="card pm-quick-card">
+        <div class="card-head"><h3>⚡ 快捷操作</h3></div>
+        <div class="pm-quick-grid">
+          <button class="pm-quick-btn q-recharge" id="btnPmRecharge"><span class="qi">💳</span><span>记充值</span></button>
+          <button class="pm-quick-btn q-income" id="btnPmAddIncome"><span class="qi">💰</span><span>录入收益</span></button>
+          <button class="pm-quick-btn q-purchase" id="btnPmAddPurchase"><span class="qi">🛒</span><span>采购入库</span></button>
+          <button class="pm-quick-btn q-sale" id="btnPmAddSale"><span class="qi">📦</span><span>记销售</span></button>
+          <button class="pm-quick-btn q-selfuse" id="btnPmAddSelfUse"><span class="qi">🏠</span><span>记自用</span></button>
+        </div>
+        <div class="hint" id="pmQuickHint" style="margin-top:8px"></div>
+      </div>
+      <div class="card" id="pmBoardProductsCard">
+        <div class="card-head"><h3>📋 产品明细</h3><button class="btn ghost small" id="btnPmGoProducts">产品库 ›</button></div>
+        <div id="pmBoardProducts"></div>
+      </div>
+    </div>
+
+    <!-- 项目流水（收支流水功能） -->
+    <div id="pmtab-flow" class="hidden">
+      <div class="card">
+        <div class="card-head"><h3>项目流水（每一笔）</h3></div>
+        <div class="row">
+          <select id="pmFlowFilter">
+            <option value="all">全部收支</option>
+            <option value="recharge">仅充值</option>
+            <option value="platform_income">仅收益</option>
+            <option value="purchase">采购</option>
+            <option value="sale">销售</option>
+            <option value="self_use">自用</option>
+          </select>
+          <input type="date" id="pmFlowFrom"><input type="date" id="pmFlowTo">
+        </div>
+        <div id="pmFlowSummary" style="margin-top:10px"></div>
+        <div id="pmFlowList" style="margin-top:6px"></div>
+      </div>
+    </div>
+
+  <!-- 采购 -->
+  <div id="pmtab-purchase" class="hidden">
+    <div class="card">
+      <div class="card-head"><h3>采购单</h3><button class="btn small" id="btnPmAddPurchase2">+ 新建采购</button></div>
+      <div class="hint">每笔采购成本都会记一笔支出流水（明细可查）；余额支付额外扣减平台余额。</div>
+      <div id="pmPurchaseList" style="margin-top:10px"></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h3>预充值账户</h3><button class="btn small" id="btnPmAddAccount">+ 添加账户</button></div>
+      <div id="pmAccountList"></div>
+    </div>
+  </div>
+
+  <!-- 库存 -->
+  <div id="pmtab-inventory" class="hidden">
+    <div class="card">
+      <div class="card-head"><h3>库存（移动加权平均）</h3></div>
+      <div class="hint">运费计入成本；出库按加权平均成本结转。<b>点任意产品可查看它的每一笔入库记录。</b></div>
+      <div id="pmInventoryList" style="margin-top:10px"></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h3>出库/用途记录</h3><button class="btn small" id="btnPmAddUsage">+ 记出库</button></div>
+      <div id="pmUsageList"></div>
+    </div>
+  </div>
+
+  <!-- 销售 -->
+  <div id="pmtab-sale" class="hidden">
+    <div class="card">
+      <div class="card-head"><h3>销售单</h3><button class="btn small" id="btnPmAddSale2">+ 记销售</button></div>
+      <div class="hint">利润默认 =(售价×数量−手续费)−成本−运费；手续费先从收入扣除，按净额记收入流水。</div>
+      <div id="pmSaleList" style="margin-top:10px"></div>
+    </div>
+  </div>
+
+  <!-- 检索 -->
+  <div id="pmtab-search" class="hidden">
+    <div class="card pm-search-card">
+      <div class="card-head"><h3>🔍 多维检索</h3><span class="muted" id="pmSearchScope">全部项目</span></div>
+      <div class="hint">按项目 / 类型 / 日期 / 关键词筛选，下方自动汇总所选范围的总数据（与看板同款统计面板）。</div>
+      <div class="field"><label>关键词</label><input id="pmSearchText" type="text" placeholder="名称 / 备注 / 单号"></div>
+      <div class="row">
+        <div class="field"><label>项目</label><select id="pmSearchProject"><option value="">全部项目</option></select></div>
+        <div class="field"><label>类型</label><select id="pmSearchType"><option value="">全部类型</option><option value="recharge">充值</option><option value="income">收益</option><option value="purchase">采购</option><option value="sale">销售</option><option value="self_use">自用</option><option value="loss">损耗</option><option value="transfer_out">调拨出库</option></select></div>
+      </div>
+      <div class="row">
+        <div class="field"><label>起始日期</label><input id="pmSearchFrom" type="date"></div>
+        <div class="field"><label>结束日期</label><input id="pmSearchTo" type="date"></div>
+      </div>
+      <div class="btn-row pm-search-actions">
+        <button class="btn small" id="btnPmSearch">🔍 查询</button>
+        <button class="btn ghost small" id="btnPmSearchReset">↺ 重置</button>
+        <button class="btn ghost small" id="btnPmExportCsv">⬇ 导出 CSV</button>
+      </div>
+    </div>
+    <div class="card" id="pmSearchStatsCard">
+      <div class="card-head"><h3>📊 汇总统计</h3><span class="muted" id="pmSearchStatScope"></span></div>
+      <div id="pmSearchStats"></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h3>📋 明细结果</h3><span class="muted" id="pmSearchCount"></span></div>
+      <div id="pmSearchResult"></div>
+    </div>
+  </div>
+
+  <!-- 自定义 -->
+  <div id="pmtab-config" class="hidden">
+    <div class="card pm-config-card">
+      <div class="card-head"><h3>🧮 利润公式与费率</h3><span class="tag tag-ptype">高级</span></div>
+      <div class="hint">可用变量：<span id="pmVarHelp"></span>。仅支持 + − × ÷ 与括号，实时校验；公式变更只影响新单据。</div>
+      <div class="field" style="margin-top:10px"><label>公式表达式</label><input id="pmFormula" type="text" placeholder="({销售额}-{手续费})-{成本}-{运费}"></div>
+      <div id="pmFormulaCheck" class="status-line"></div>
+      <label class="pm-switch-row"><input type="checkbox" id="pmFreightInCost"><span>运费计入产品成本<small>采购运费摊入单位成本，影响毛利</small></span></label>
+      <div class="field"><label>闲鱼手续费率（%）</label><input id="pmXianyuRate" type="number" step="0.1" min="0" placeholder="1.6"><small class="muted">低买高卖项目按此费率自动算手续费，单笔可改</small></div>
+      <button class="btn small" id="btnPmSaveFormula">💾 保存公式与费率</button>
+    </div>
+    <div class="card pm-config-card">
+      <div class="card-head"><h3>🎯 默认值与上次选择</h3></div>
+      <div class="hint">新建单据时自动带出，减少重复填写。</div>
+      <div class="row" style="margin-top:10px">
+        <div class="field"><label>默认平台</label><input id="pmDefPlatform" placeholder="闲鱼"></div>
+        <div class="field"><label>默认支出分类</label><input id="pmDefExpenseCat" placeholder="购物"></div>
+      </div>
+      <div class="row">
+        <div class="field"><label>默认收入分类</label><input id="pmDefIncomeCat" placeholder="兼职"></div>
+        <div class="field"><label>默认项目</label><select id="pmDefProject"><option value="">默认项目</option></select></div>
+      </div>
+      <button class="btn small" id="btnPmSaveDefaults">💾 保存默认值</button>
+    </div>
+    <div class="card pm-config-card">
+      <div class="card-head"><h3>🏷️ 字段显示与别名</h3></div>
+      <div class="hint">勾选要显示的字段，可改显示别名（如「手续费」改为「闲鱼抽成」）。</div>
+      <div id="pmFieldConfig" style="margin-top:8px"></div>
+      <button class="btn small" style="margin-top:10px" id="btnPmSaveFields">💾 保存字段设置</button>
+    </div>
+    <div class="card pm-config-card">
+      <div class="card-head"><h3>🎨 外观</h3></div>
+      <div class="hint">仅影响项目管理页面，随时可切换。</div>
+      <div class="field" style="margin-top:10px"><label>主题</label>
+        <div class="seg pm-seg-opt" id="pmThemeSeg"><button type="button" data-val="light" class="active">☀️ 浅色</button><button type="button" data-val="dark">🌙 深色</button></div>
+      </div>
+      <div class="field"><label>字体大小</label>
+        <div class="seg pm-seg-opt" id="pmFontSeg"><button type="button" data-val="normal" class="active">标准</button><button type="button" data-val="large">大字体</button></div>
+      </div>
+      <button class="btn small" id="btnPmSaveTheme">💾 保存外观</button>
+    </div>
+  </div>
+
+</section>
+
+<!-- ============ 账本管理 ============ -->
+<section class="page" id="page-books">
+  <div class="card">
+    <div class="card-head"><h2>我的账本</h2><button class="btn small" id="btnNewBook">+ 新建</button></div>
+    <div class="hint" style="margin-bottom:10px">
+      每个账本有独立数据。<b>个人账本</b>默认<b>不共享</b>——只有持有该仓库访问权的人能看到；别人即使同步同一个主仓库，也看不到你的个人账本数据。
+    </div>
+    <div id="bookList"></div>
+  </div>
+  <div class="card">
+    <h2>多人与共享说明</h2>
+    <div class="setting-item"><div class="title">👤 个人账本（不共享）</div><div class="desc">数据放你自己的私有仓库/目录，Token 只在你设备本地。换设备用同一个 GitHub 账号登录即可恢复，别人无权限访问。可选密码加密双重保护。</div></div>
+    <div class="setting-item"><div class="title">👨‍👩‍👧 家庭账本（共享）</div><div class="desc">全家用同一个仓库，成员各自填自己的 Token（仓库 Collaborator）。数据按记录合并，谁改的都在提交里可查。</div></div>
+    <div class="setting-item"><div class="title">📁 自定义账本</div><div class="desc">可按需设为共享或不共享，指定任意仓库与目录。</div></div>
+    <div class="btn-row" style="margin-top:10px">
+      <button class="btn ghost" id="btnRestoreBooks">从 GitHub 恢复账本列表</button>
+    </div>
+    <div id="restoreStatus" class="desc" style="margin-top:8px"></div>
+  </div>
+</section>
+
+<!-- ============ 设置 ============ -->
+<section class="page" id="page-settings">
+  <div class="card" id="envNoticeCard">
+    <h2>设备与环境提示</h2>
+    <div id="envNotice" class="env-notice">检测中…</div>
+    <div class="btn-row" style="margin-top:10px">
+      <button class="btn ghost" id="btnPersist">申请持久存储</button>
+    </div>
+    <div class="hint" style="margin-top:8px">
+      持久存储可降低浏览器自动清理本机数据的概率；数据仍以 GitHub 私有仓库为权威备份。请务必保管好下方「配置备份」，它被清理后可免重新生成令牌。
+    </div>
+  </div>
+
+  <div class="card" id="bookEntryCard">
+    <div class="card-head"><h2>📚 我的账本</h2></div>
+    <div class="hint" style="margin-bottom:10px">个人账本默认不共享，家庭/共享账本可与家人互通。点击管理或切换账本。</div>
+    <div class="btn-row">
+      <button class="btn ghost" id="btnManageBooks">账本管理 / 新建</button>
+      <button class="btn ghost" id="btnSwitchBooks">切换账本</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>GitHub 同步（唯一连接方式）</h2>
+    <div class="hint" style="margin-bottom:12px">
+      账本保存在你自己的 GitHub <b>私有仓库</b>里，不经过任何第三方云服务。三端（网页版 / 安卓 APP / 苹果版）填入同一仓库即可互通。
+    </div>
+    <div class="field"><label>主仓库 Owner（用户名或组织名）</label><input id="cfgOwner" placeholder="例如：zhangsan"></div>
+    <div class="field"><label>主仓库 Repo（用于同步账本列表）</label><input id="cfgRepo" placeholder="例如：qing-ledger"></div>
+    <div class="field"><label>分支 Branch</label><input id="cfgBranch" value="main"></div>
+    <div class="field"><label>账本列表路径（注册表）</label><input id="cfgRegistryPath" value="registry/books.json"><div class="muted" style="margin-top:3px">这里只存账本清单，不含 Token 与密码</div></div>
+    <div class="field"><label>Fine-grained PAT（勾选相关仓库 Contents 读写）</label><input id="cfgToken" type="password" placeholder="github_pat_..."></div>
+    <div class="field"><label>本机设备名（用于区分是谁改的）</label><input id="cfgDeviceName" placeholder="例如：我的 iPhone"></div>
+    <div class="btn-row">
+      <button class="btn" id="btnSaveCfg">保存配置</button>
+      <button class="btn ghost" id="btnTestCfg">测试连接</button>
+    </div>
+    <div id="cfgStatus" class="status-line" style="margin-top:12px"><span class="dot"></span><span>尚未测试连接</span></div>
+  </div>
+
+  <div class="card" id="privacyCard">
+    <h2>🔐 隐私与访问权限</h2>
+    <div class="hint" style="margin-bottom:10px">
+      所有账本的 GitHub 仓库必须是<b>私有</b>、且账本必须<b>开启密码加密</b>，否则拒绝同步。成员权限由 GitHub 仓库协作者角色<b>强制决定</b>（服务端把关，绕过应用也无效）。
+    </div>
+    <div class="role-legend">
+      <div><span class="role-badge role-owner">所有者</span> 管理成员、改配置、清空账本、增删改</div>
+      <div><span class="role-badge role-editor">编辑</span> 可增删改记账，不能管成员/清空/改配置</div>
+      <div><span class="role-badge role-viewer">只读</span> 仅查看与拉取，改动只存本机、不上传</div>
+    </div>
+    <div id="privacyStatus" class="status-line" style="margin-top:10px"><span class="dot"></span><span>未检测</span></div>
+    <div class="btn-row" style="margin-top:8px">
+      <button class="btn ghost" id="btnCheckAccess">检测本账号权限</button>
+      <button class="btn ghost" id="btnManageMembers">在 GitHub 管理成员</button>
+      <button class="btn ghost" id="btnRefreshMembers">刷新成员列表</button>
+    </div>
+    <div id="memberList" class="member-list" style="margin-top:10px"></div>
+    <div class="hint" style="margin-top:8px">成员列表需要「所有者」权限才能读取；如提示无权限，请到 GitHub 仓库 Settings → Collaborators 管理。</div>
+  </div>
+
+  <div class="card">
+    <h2>同步选项</h2>
+    <div class="setting-item">
+      <div class="title">自动同步</div>
+      <div class="desc">联网时按间隔自动上传/下载，本地数据始终优先</div>
+      <div class="row" style="margin-top:8px">
+        <select id="cfgAuto"><option value="1">开启</option><option value="0">关闭（仅手动同步）</option></select>
+        <select id="cfgInterval">
+          <option value="30">每 30 秒</option><option value="60">每 1 分钟</option><option value="300">每 5 分钟</option>
+        </select>
+      </div>
+    </div>
+    <div class="setting-item"><div class="title">最近同步</div><div class="desc" id="lastSyncText">从未同步</div></div>
+    <div class="setting-item"><div class="title">数据布局 / 版本</div><div class="desc" id="layoutText">多账本 · 分块 v4</div></div>
+  </div>
+
+  <div class="card">
+    <h2>本地存储位置（数据先落这里）</h2>
+    <div class="hint" style="margin-bottom:10px">
+      每次增删改都<b>先写入本机</b>，再异步推送 GitHub。默认存在浏览器内部（IndexedDB）。支持的浏览器可另选一个本地文件夹做镜像副本。
+    </div>
+    <div class="setting-item"><div class="title">浏览器存储健康</div><div class="desc" id="storageHealthText">检测中…</div></div>
+    <div class="btn-row">
+      <button class="btn ghost" id="btnChooseDir">选择本地文件夹</button>
+      <button class="btn ghost" id="btnMirrorNow">立即镜像</button>
+    </div>
+    <button class="btn ghost" id="btnClearDir" style="margin-top:10px">取消本地文件夹</button>
+    <div id="dirStatus" class="desc" style="margin-top:8px">当前：浏览器内部存储</div>
+    <div class="hint" style="margin-top:10px">
+      <b>各端保存位置说明</b>：<br>
+      • <b>安卓 APP</b>：点「选择本地文件夹」后会打开系统文件选择器，你选哪个文件夹（如「内部存储/Download/轻账本」）副本就存哪里，路径显示在上方；「立即镜像」立即写入，「导出 JSON」会再次让你自选具体文件位置。<br>
+      • <b>电脑 Chrome/Edge</b>：同样弹窗自选文件夹；导出 JSON 时选具体保存位置。<br>
+      • <b>苹果 iPhone/iPad</b>：iOS Safari 不支持"选择文件夹"自动镜像，请用下方「导出 ledger.json」，在系统分享面板选「存储到文件」决定位置。iOS 可能长期清理浏览器数据，请保持「添加到主屏幕」并依赖 GitHub 作为权威备份。
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-head"><h2>收支分类管理</h2></div>
+    <div class="hint" style="margin-bottom:10px">自定义分类会保存到账本并同步到各端。用 ↑ ↓ 调整常用分类的显示顺序；点 × 删除需二次确认，已有记录时可选「保留查询」或「归为其他」。智能记账优先识别这里的分类名。每类至少保留一个。</div>
+    <div class="cat-group">
+      <div class="cat-group-title"><span class="tag tag-expense">支出分类</span></div>
+      <div class="cat-chips" id="catChipsExpense"></div>
+      <div class="row" style="margin-top:8px"><input id="newExpenseCat" type="text" placeholder="新支出分类名"><button class="btn small" id="btnAddExpenseCat">添加</button></div>
+    </div>
+    <div class="cat-group" style="margin-top:14px">
+      <div class="cat-group-title"><span class="tag tag-income">收入分类</span></div>
+      <div class="cat-chips" id="catChipsIncome"></div>
+      <div class="row" style="margin-top:8px"><input id="newIncomeCat" type="text" placeholder="新收入分类名"><button class="btn small" id="btnAddIncomeCat">添加</button></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>数据备份与恢复</h2>
+    <div class="hint" style="margin-bottom:12px">导出的单个 <b>ledger.json</b> 与本地「轻账本」APP <b>双向兼容</b>：可直接导入本地APP，也能导入本地APP导出的文件；本系统的分摊/模式等扩展字段会保留。每次同步都会在 GitHub 产生独立提交，可在「Commits」回滚。</div>
+    <div class="hint" style="margin-bottom:12px;background:rgba(91,79,233,.08);border-left:3px solid var(--primary);padding:8px 10px">
+      <b>导入不需要 GitHub</b>：导入是纯本地操作，没配置 GitHub 也能导入，数据先存本机，之后配好仓库再同步。<br>
+      <b>安卓</b>点导入会打开系统文件管理器，自己选 JSON 文件（可在「文件」App 里找到）；<b>电脑</b>会弹保存/选择窗口；<b>苹果</b>从「文件」App 选。
+    </div>
+    <div class="btn-row">
+      <button class="btn ghost" id="btnExport">导出 ledger.json（本地APP兼容）</button>
+      <button class="btn ghost" id="btnImport">导入 JSON（自动识别格式）</button>
+    </div>
+    <div style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--border)">
+      <div class="muted" style="margin-bottom:6px">CSV 方式（Excel / WPS / 表格软件可直接打开编辑，金额单位：元）：</div>
+      <div class="btn-row">
+        <button class="btn ghost" id="btnExportCsv">导出 CSV（收支明细）</button>
+        <button class="btn ghost" id="btnImportCsv">导入 CSV（追加明细）</button>
+      </div>
+      <div class="hint" style="margin-top:6px">CSV 仅含<b>收支明细</b>（日期/类型/金额/分类/备注/账户/模式/单价×数量/闲鱼费率/分摊等），用于表格查看与批量录入；资产、黄金、借欠款、分类请用 JSON 完整备份。导入按记录 ID 去重，重复行自动跳过。</div>
+    </div>
+    <div style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--border)">
+      <div class="muted" style="margin-bottom:6px">配置备份（含 GitHub 令牌，请妥善保管，勿发给他人）：<br>🔒 换设备用「从 GitHub 恢复账本列表」即可找回全部账本（含个人账本）；配置备份是双保险，也建议导出一份妥善保存。所有账本强制加密，没有密码别人无法查看数据。</div>
+      <div class="btn-row">
+        <button class="btn ghost" id="btnExportCfg">导出配置备份</button>
+        <button class="btn ghost" id="btnImportCfg">恢复配置</button>
+      </div>
+    </div>
+    <button class="btn ghost" id="btnHistory" style="margin-top:10px">查看 GitHub 历史版本</button>
+    <div id="historyList" style="margin-top:8px"></div>
+  </div>
+
+  <div class="card">
+    <h2>关于</h2>
+    <div class="muted">轻账本 · GitHub 同步版 v16.5（对齐本地APP布局 + 黄金功能 + 智能录入弹窗 + CSV 导入导出 + 双模式清空 + 隐私权限 + 项目管理 + 语音识别）　多账本、<b>个人账本统一注册表 v16.4（所有账本含个人账本都进同一注册表，新设备填主仓库+Token 即可一次查回全部账本并直接同步；隐私靠强制加密——账本内容 AES-256-GCM 加密、密码不上传不落地，别人即使看到账本条目、读到密文文件也无法解密导出明文）</b>、<b>强制私有仓库 + 强制密码加密</b>、<b>按 GitHub 协作者角色细分权限（所有者/编辑/只读）</b>、<b>📁 项目管理 v14：每个项目都有专属页面——内置三种模板（预充值收益 / 低买高卖 / 批量采购分销），新建项目可自由勾选功能模块（收支流水/采购/库存/销售/检索），看板与快捷操作随之变化，功能组合可存为自定义模板</b>、<b>预充值项目只记流水看净收益；低买高卖含采购→库存→出库→销售→检索全链路（按批次实际成本结转、运费计入成本、闲鱼手续费按费率自动算可改）</b>、<b>跨项目库存挪用：一次配置库存来源，出库自动优先用对方项目的货，成本划归本项目并在对方生成「调拨出库」留痕，两边对应记录免手填</b>、<b>项目内充值/采购/销售/自用等全部资金流水自动同步总账本流水并带项目标签</b>、<b>库存点击查每笔入库、产品库跨项目复用、买入价可改</b>、<b>充值/收益账户名称可自定义（直接输入即自动建账户），流水并入对应产品明细查看</b>、<b>项目各模块界面与按钮优化；导出 JSON 再导入新APP自动重建项目/产品/账户并恢复默认值</b>、<b>检索面板新增看板式汇总统计（所选项目的投入/收入/毛利/成本/充值/收益/净额一键汇总，筛选即刷新），检索与设置面板画面按钮全面优化</b>、<b>记账支付方式可自选（支付宝/微信/某行银行卡/信用卡，默认带出上次、新名称自动记住并跨设备同步），明细可反查支付方式；公共产品库改为卡片网格＋统计＋快捷按钮</b>、<b>统一智能录入（文字/语音一句话多笔，自动识别带货/采购/充值并录入项目管理）</b>、<b>语音识别（安卓系统语音 + 浏览器语音降级）</b>、四种录入模式、分摊双口径、自定义分类、数据分析与建议、黄金持仓盈亏与买卖记录、金价联网实时更新、<b>CSV 导入导出</b>、<b>清空支持「含云端删除 / 仅清空本机」两种</b>。<b>导出 ledger.json 与本地APP双向兼容</b>。本地优先、多端合并、提交可回溯。</div>
+    <button class="btn danger" id="btnReset" style="margin-top:12px">清空当前账本（含云端同步删除）</button>
+    <button class="btn ghost" id="btnResetLocal" style="margin-top:8px">仅清空本机（保留 GitHub 数据）</button>
+    <button class="btn ghost hidden" id="btnResumeSync" style="margin-top:8px">恢复本账本同步</button>
+    <div id="localClearNotice" class="hint hidden" style="margin-top:8px"></div>
+  </div>
+</section>
+
+<!-- 悬浮操作：智能录入 + 记一笔（对齐图一右下角布局） -->
+<div class="fab-stack">
+  <button class="fab fab-ai" id="fabAi" title="智能录入"><svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor" aria-hidden="true"><path d="M12 2l1.9 5.8L20 9.6l-4.5 3.5 1.7 5.9L12 15.9 6.8 19l1.7-5.9L4 9.6l6.1-1.8L12 2z"/></svg></button>
+  <button class="fab" id="fabAdd" title="记一笔">+</button>
+</div>
+
+<!-- ============ 智能录入弹窗（图三风格） ============ -->
+<div class="ai-sheet-mask" id="aiSheetMask">
+  <div class="ai-sheet">
+    <div class="ai-sheet-head">
+      <h3><svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" style="vertical-align:-3px;margin-right:4px" aria-hidden="true"><path d="M12 2l1.9 5.8L20 9.6l-4.5 3.5 1.7 5.9L12 15.9 6.8 19l1.7-5.9L4 9.6l6.1-1.8L12 2z"/></svg>智能文字录入</h3>
+      <button class="ai-sheet-close" id="aiSheetClose" title="关闭">✕</button>
+    </div>
+    <div class="ai-sheet-desc">说一句或打一句话，自动提取多笔记录；<b>带货/采购/充值等会同时录入项目管理</b>。<br><span class="ai-eg">生活：今天早餐15元，午餐30块</span><br><span class="ai-eg">项目：闲鱼卖二手书 售价50 手续费3 成本20</span><br><span class="ai-eg">项目：预充值平台500；采购耳机10个 单价15 运费5</span></div>
+    <div class="ai-input-wrap">
+      <textarea id="aiMultiText" class="ai-sheet-input" rows="4" placeholder="点右侧话筒说话，或输入一句话…"></textarea>
+      <button class="ai-mic-btn" id="aiVoice" title="语音输入">🎤</button>
+    </div>
+    <div id="aiVoiceStatus" class="ai-voice-status hidden"></div>
+    <button class="btn ai-sheet-parse" id="aiMultiParse">✨ 智能解析</button>
+    <div id="aiMultiResult" class="ai-multi-result"></div>
+    <div class="ai-sheet-actions">
+      <button class="btn ghost" id="aiMultiCancel">取消</button>
+      <button class="btn" id="aiMultiSave">保存全部</button>
+    </div>
+  </div>
+</div>
+
+<nav class="tabbar">
+  <button data-page="list" class="active"><span class="ic">☰</span>明细</button>
+  <button data-page="project"><span class="ic">📁</span>项目</button>
+  <button data-page="assets"><span class="ic">💰</span>资产</button>
+  <button data-page="stats"><span class="ic">📊</span>分析</button>
+  <button data-page="settings"><span class="ic">⚙</span>设置</button>
+</nav>
+
+<div class="toast" id="toast"></div>
+<div class="modal-mask" id="modalMask"><div class="modal" id="modal"></div></div>
+<input type="file" id="importFile" accept=".json,application/json" class="hidden">
+<input type="file" id="importCfgFile" accept=".json,application/json" class="hidden">
+
+<script src="js/compat.js"></script>
+<script src="js/store.js"></script>
+<script src="js/sync.js"></script>
+<script src="js/crypto.js"></script>
+<script src="js/extract.js"></script>
+<script src="js/pm.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>

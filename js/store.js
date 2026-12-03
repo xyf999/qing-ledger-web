@@ -1,0 +1,1418 @@
+/* ============================================================
+ * 轻账本 · 本地数据层 (store.js)  v4 — 多账本
+ * ------------------------------------------------------------
+ * 设计目标（健壮性）：
+ *  1. 本地优先：所有写操作先落 IndexedDB，再交给同步层异步推送。
+ *  2. 实体级合并：账目/资产/负债/借欠款都是带 id+updatedAt+deleted 的实体，
+ *     多端按时间戳合并，删除用墓碑，不会被"复活"。
+ *  3. 金额以「分」为整数存储，杜绝浮点误差。
+ *  4. 多账本：每个账本 = 独立数据槽位 + 独立 GitHub 定位 + 可选密码加密。
+ *     账本注册表(books)可同步到 GitHub，但 token/密码永不上传。
+ *
+ * IndexedDB key 布局：
+ *   config             全局配置（设备、token、当前账本id、同步开关）
+ *   books              账本注册表数组
+ *   ledger:<bookId>    每个账本的数据
+ * ============================================================ */
+(function (global) {
+  'use strict';
+
+  const DB_NAME = 'qing_ledger_db';
+  const DB_VERSION = 2;
+  const STORE = 'kv';
+  const KEY_CONFIG = 'config';
+  const KEY_BOOKS = 'books';
+  const KEY_LEDGER = 'ledger';            // 旧版单账本（迁移用）
+  const SCHEMA = 4;
+  const REGISTRY_PATH = 'registry/books.json';
+
+  let _db = null;
+  const _passwords = new Map(); // 内存中的账本密码，永不落地
+
+  function openDB() {
+    return new Promise((resolve, reject) => {
+      if (_db) return resolve(_db);
+      const req = indexedDB.open(DB_NAME, DB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE);
+      };
+      req.onsuccess = () => { _db = req.result; resolve(_db); };
+      req.onerror = () => reject(req.error);
+    });
+  }
+  function txGet(key) {
+    return openDB().then(db => new Promise((resolve, reject) => {
+      const r = db.transaction(STORE, 'readonly').objectStore(STORE).get(key);
+      r.onsuccess = () => resolve(r.result);
+      r.onerror = () => reject(r.error);
+    }));
+  }
+  function txPut(key, value) {
+    return openDB().then(db => new Promise((resolve, reject) => {
+      const t = db.transaction(STORE, 'readwrite');
+      t.objectStore(STORE).put(value, key);
+      t.oncomplete = () => resolve(value);
+      t.onerror = () => reject(t.error);
+    }));
+  }
+  function txDel(key) {
+    return openDB().then(db => new Promise((resolve, reject) => {
+      const t = db.transaction(STORE, 'readwrite');
+      t.objectStore(STORE).delete(key);
+      t.oncomplete = () => resolve();
+      t.onerror = () => reject(t.error);
+    }));
+  }
+  function uuid() {
+    if (global.crypto && crypto.randomUUID) return crypto.randomUUID();
+    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
+      const r = Math.random() * 16 | 0;
+      return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16);
+    });
+  }
+  function nowISO() { return new Date().toISOString(); }
+  function fen(v) { const n = Math.round(Number(v) * 100); return isFinite(n) ? n : 0; }
+
+  function defaultCategories() {
+    return {
+      expense: ['餐饮', '交通', '购物', '居住', '娱乐', '医疗', '教育', '人情', '旅行', '其他'],
+      income: ['工资', '奖金', '兼职', '理财', '红包', '报销', '其他']
+    };
+  }
+
+  // v12.0 功能模块集：项目按勾选的功能决定专属页面（看板/快捷操作/子页）
+  // ALL_PM_FEATURES: flow=收支流水(充值/收益) purchase=采购入库 inventory=库存与出库(自用/损耗) sale=销售记账 search=多维检索
+  const ALL_PM_FEATURES = ['flow', 'purchase', 'inventory', 'sale', 'search'];
+  // v11.0 三种预设项目模板（固定 id → 跨设备同步按 id 合并天然去重）
+  // ptype: recharge=预充值收益 / trade=低买高卖(闲鱼) / batch=批量采购分销(含自用) / custom=自定义
+  const PRESET_PROJECTS = [
+    { id: 'preset-recharge', name: '预充值收益', ptype: 'recharge', category: '资金', status: 'active', feeRate: null, features: ['flow', 'search'], invSource: '', note: '只需记每一笔流水：先给平台账户充值，再录入每笔收益；净收益=收益−充值。不需要采购/库存/销售。' },
+    { id: 'preset-trade', name: '低买高卖', ptype: 'trade', category: '交易', status: 'active', feeRate: 1.6, features: ['purchase', 'inventory', 'sale', 'search'], invSource: '', note: '采购录入→库存→出库→销售；闲鱼按费率自动算手续费，其他平台手填；检索可查全部成本利润。' },
+    { id: 'preset-batch', name: '批量采购分销', ptype: 'batch', category: '分销', status: 'active', feeRate: 1.6, features: ['purchase', 'inventory', 'sale', 'search'], invSource: '', note: '采购一批，部分自用(成本转支出)、部分卖出；可在设置里选择共用其他项目采购入库的库存。' }
+  ];
+  function freshPresetProjects() {
+    const ts = nowISO();
+    return PRESET_PROJECTS.map(p => ({
+      id: p.id, createdAt: ts, updatedAt: ts, createdBy: null, deleted: false,
+      name: p.name, ptype: p.ptype, category: p.category, status: p.status,
+      feeRate: p.feeRate, features: (p.features || ALL_PM_FEATURES).slice(), invSource: p.invSource || '',
+      note: p.note, startDate: '', endDate: '',
+      budget: null, aliasKeywords: [], preseed: true
+    }));
+  }
+  const PROJECT_TYPES = {
+    recharge: '预充值收益', trade: '低买高卖', batch: '批量采购分销', custom: '自定义项目', general: '通用项目'
+  };
+
+  function createLedger(name) {
+    return {
+      schemaVersion: SCHEMA,
+      ledgerId: uuid(),
+      displayName: name || '我的账本',
+      deviceId: null,
+      devices: {},
+      createdAt: nowISO(),
+      updatedAt: nowISO(),
+      records: [],
+      accounts: [],
+      liabilities: [],
+      loans: [],
+      goldTrades: [],
+      goldPrice: null,
+      categories: defaultCategories(),
+      budgets: {},
+      splitPeople: ['我', '家人', '朋友'],
+      feeRate: 1.6,
+      // v16.0 支付方式（付款渠道/账户：支付宝、微信、某行银行卡/信用卡等）
+      paymentMethods: ['现金', '支付宝', '微信', '银行卡', '信用卡'],
+      lastPaymentMethod: '',
+      conflicts: [],
+      // ===== 项目管理（v9.0）=====
+      projects: freshPresetProjects(), // v11.0 内置三个预设项目（可删除，删后不再自动播种）
+      pmSeeded: true,     // 预设项目播种标记：删除预设后不再复活
+      products: [],       // 产品库
+      prepaid: [],        // 预充值账户及流水（账户 kind=account / 流水 kind=txn）
+      purchases: [],      // 采购单
+      inventory: [],      // 库存批次（移动加权平均）
+      usage: [],          // 出库/用途记录（self_use/sale/loss）
+      sales: [],          // 销售单
+      pmRules: [],        // 智能录入规则（学习/手动）
+      pmConfig: null      // 字段自定义与公式配置（单对象）— 默认见 defaultPMConfig()
+    };
+  }
+
+  // 项目管理默认配置（字段显隐/排序/别名/默认值 + 公式 + 默认分类）
+  function defaultPMConfig() {
+    return {
+      fieldVisibility: {},   // { sale: { buyer:false, freight:true }, ... }
+      fieldOrder: {},        // { sale: ['date','product','qty','price','fee',...] }
+      fieldAliases: {},      // { fee: '闲鱼抽成', buyer: '买家' }
+      defaults: {},          // { project:'', platform:'闲鱼', expenseCategory:'日用', incomeCategory:'兼职' }
+      formula: '({销售额}-{手续费})-{成本}-{运费}',
+      freightInCost: true,   // 运费计入产品成本
+      xianyuRate: 1.6,      // v11.0 闲鱼手续费率（%），可在自定义里修改
+      lastUsed: {},          // 上次选择（项目/产品/账户/分类/平台）
+      theme: 'light',
+      fontSize: 'normal',
+      customTemplates: []    // v12.0 用户保存的自定义项目模板 [{id,name,features}]
+    };
+  }
+
+  function migrate(l) {
+    l.schemaVersion = SCHEMA;
+    l.records = l.records || [];
+    l.accounts = l.accounts || [];
+    l.liabilities = l.liabilities || [];
+    l.loans = l.loans || [];
+    l.goldTrades = l.goldTrades || [];
+    if (l.goldPrice === undefined) l.goldPrice = null;
+    l.categories = l.categories || defaultCategories();
+    l.budgets = l.budgets || {};
+    l.devices = l.devices || {};
+    l.splitPeople = Array.isArray(l.splitPeople) && l.splitPeople.length ? l.splitPeople : ['我', '家人', '朋友'];
+    if (typeof l.feeRate !== 'number') l.feeRate = 1.6;
+    // v16.0 支付方式：老账本补齐预设列表，并兼容从历史记录里发现的支付方式
+    if (!Array.isArray(l.paymentMethods)) l.paymentMethods = ['现金', '支付宝', '微信', '银行卡', '信用卡'];
+    (l.records || []).forEach(r => {
+      if (r.paymentMethod && l.paymentMethods.indexOf(r.paymentMethod) < 0) l.paymentMethods.push(r.paymentMethod);
+    });
+    if (typeof l.lastPaymentMethod !== 'string') l.lastPaymentMethod = '';
+    l.conflicts = l.conflicts || [];
+    // 项目管理实体（v9.0）：惰性初始化，老账本升级后自动补齐
+    ['projects', 'products', 'prepaid', 'purchases', 'inventory', 'usage', 'sales', 'pmRules'].forEach(k => {
+      if (!Array.isArray(l[k])) l[k] = [];
+    });
+    if (!l.pmConfig || typeof l.pmConfig !== 'object') l.pmConfig = defaultPMConfig();
+    else l.pmConfig = Object.assign(defaultPMConfig(), l.pmConfig);
+    if (!Array.isArray(l.pmConfig.customTemplates)) l.pmConfig.customTemplates = [];
+    // v12.0：项目功能模块归一化——旧项目补全量功能（行为与 v11 一致），新字段缺省补齐
+    (l.projects || []).forEach(p => {
+      if (!Array.isArray(p.features) || !p.features.length) p.features = ALL_PM_FEATURES.slice();
+      if (typeof p.invSource !== 'string') p.invSource = '';
+    });
+    if (!Array.isArray(l.pmRules)) l.pmRules = [];
+    // v13.0 一次性金额单位修复：v9~v12 项目管理资金流水入参单位错误（「分」被再次×100），
+    // 受影响实体金额放大了 100 倍。按 unitFixed 标记一次性除回 100（幂等，可重复执行）。
+    // 新代码写入的实体都带 unitFixed: true，不会被再次修复。
+    (l.records || []).forEach(r => {
+      if (r && !r.unitFixed && r.sourceModule === 'project_mgmt' && Number.isFinite(r.amount) && r.amount > 0) {
+        r.amount = Math.round(r.amount / 100); r.unitFixed = true;
+      }
+    });
+    (l.purchases || []).forEach(x => {
+      if (x && !x.unitFixed) {
+        ['total', 'unitPrice', 'unitCost', 'freight'].forEach(k => {
+          if (Number.isFinite(x[k]) && x[k] > 0) x[k] = Math.round(x[k] / 100);
+        });
+        x.unitFixed = true;
+      }
+    });
+    (l.inventory || []).forEach(x => {
+      if (x && !x.unitFixed && Number.isFinite(x.unitCost) && x.unitCost > 0) {
+        x.unitCost = Math.round(x.unitCost / 100); x.unitFixed = true;
+      }
+    });
+    (l.usage || []).forEach(x => {
+      if (x && !x.unitFixed && Number.isFinite(x.cost) && x.cost > 0) {
+        x.cost = Math.round(x.cost / 100); x.unitFixed = true;
+      }
+    });
+    (l.sales || []).forEach(x => {
+      if (x && !x.unitFixed) {
+        if (Number.isFinite(x.cost) && x.cost > 0) x.cost = Math.round(x.cost / 100);
+        // 利润按默认公式口径重算：利润 = 到账净额 − 成本 − 运费
+        x.profit = (x.income || 0) - (x.cost || 0) - (x.freight || 0);
+        x.unitFixed = true;
+      }
+    });
+    // v11.0 老账本升级：未播种过则补入三个预设项目（已有项目则只打标记，不覆盖用户数据）
+    if (!l.pmSeeded) {
+      if (!l.projects.length) l.projects = freshPresetProjects();
+      l.pmSeeded = true;
+    }
+    return l;
+  }
+
+  // ================= 账本注册表 =================
+  function emptySync() {
+    return { lastSyncAt: null, lastError: null, pending: false, remoteSha: null, schemaVersion: SCHEMA, layout: 'parts-v4' };
+  }
+
+  // 创建一个账本对象（不落数据，只建元信息）
+  function newBook(opts) {
+    opts = opts || {};
+    const id = uuid();
+    const type = opts.type || 'personal';
+    return {
+      id,
+      name: opts.name || (type === 'personal' ? '我的个人账本' : '家庭账本'),
+      type,                                  // personal | family | shared | custom
+      shared: opts.shared !== undefined ? !!opts.shared : (type !== 'personal'),
+      encrypted: !!opts.encrypted,
+      owner: opts.owner || '',
+      repo: opts.repo || '',
+      branch: opts.branch || 'main',
+      basePath: opts.basePath || ('books/' + id),
+      token: opts.token || '',               // 账本专用 token，空=继承全局
+      createdBy: opts.createdBy || null,
+      createdAt: nowISO(),
+      updatedAt: nowISO(),
+      sync: emptySync(),
+      // v8.0 访问权限（设备本地字段，不进 exportRegistry、不写注册表）
+      myRole: opts.myRole || '',             // owner/editor/viewer/none，空=未探测
+      repoPrivate: opts.repoPrivate !== undefined ? opts.repoPrivate : null,
+      accessCheckedAt: opts.accessCheckedAt || null
+    };
+  }
+
+  async function getBooks() {
+    let books = await txGet(KEY_BOOKS);
+    if (!Array.isArray(books)) books = [];
+    return books;
+  }
+  async function saveBooks(books) { return txPut(KEY_BOOKS, books); }
+  async function getBook(id) {
+    const books = await getBooks();
+    return books.find(b => b.id === id) || null;
+  }
+  async function addBook(book) {
+    const books = await getBooks();
+    books.push(book);
+    await saveBooks(books);
+    // 初始化该账本的空数据
+    await saveLedgerOf(book.id, createLedger(book.name));
+    return book;
+  }
+  async function updateBook(id, patch) {
+    const books = await getBooks();
+    const i = books.findIndex(b => b.id === id);
+    if (i < 0) throw new Error('账本不存在');
+    books[i] = Object.assign({}, books[i], patch, { id, updatedAt: nowISO() });
+    await saveBooks(books);
+    return books[i];
+  }
+  async function deleteBook(id) {
+    const books = await getBooks();
+    await saveBooks(books.filter(b => b.id !== id));
+    await txDel('ledger:' + id);
+    _passwords.delete(id);
+    const cfg = await getConfig();
+    if (cfg.activeBookId === id) {
+      const rest = (await getBooks()).filter(b => b.id !== id);
+      cfg.activeBookId = rest.length ? rest[0].id : '';
+      await saveConfig(cfg);
+    }
+  }
+
+  async function getConfig() {
+    let c = await txGet(KEY_CONFIG);
+    if (!c) {
+      c = {
+        deviceId: uuid(), deviceName: '未命名设备', activeBookId: '',
+        github: { owner: '', repo: '', branch: 'main', basePath: 'ledger', filePath: 'ledger.json', token: '' },
+        registryPath: REGISTRY_PATH,
+        autoSync: true, intervalSec: 60,
+        sync: emptySync()
+      };
+      await txPut(KEY_CONFIG, c);
+    }
+    c.github = Object.assign({ owner: '', repo: '', branch: 'main', basePath: 'ledger', filePath: 'ledger.json', token: '' }, c.github || {});
+    c.registryPath = c.registryPath || REGISTRY_PATH;
+    c.sync = Object.assign(emptySync(), c.sync || {});
+    return c;
+  }
+  // 保存配置：把全局 sync 视图同步回当前账本
+  async function saveConfig(config) {
+    if (config.activeBookId && config.sync) {
+      const books = await getBooks();
+      const i = books.findIndex(b => b.id === config.activeBookId);
+      if (i >= 0) { books[i].sync = Object.assign({}, books[i].sync, config.sync); await saveBooks(books); }
+    }
+    return txPut(KEY_CONFIG, config);
+  }
+  async function markPending(config) { config.sync.pending = true; await saveConfig(config); }
+
+  // 当前账本
+  async function getActiveBook() {
+    const cfg = await getConfig();
+    const books = await getBooks();
+    return books.find(b => b.id === cfg.activeBookId) || null;
+  }
+
+  // 切换账本：把 cfg.sync 视图切到目标账本
+  async function switchBook(id) {
+    const cfg = await getConfig();
+    const book = await getBook(id);
+    if (!book) throw new Error('账本不存在');
+    cfg.activeBookId = id;
+    cfg.sync = Object.assign(emptySync(), book.sync || {});
+    // 让当前账本的 GitHub 定位成为全局默认（方便设置页展示与新建账本继承）
+    cfg.github.owner = book.owner || cfg.github.owner;
+    cfg.github.repo = book.repo || cfg.github.repo;
+    cfg.github.branch = book.branch || cfg.github.branch;
+    cfg.github.basePath = book.basePath || cfg.github.basePath;
+    if (book.token) cfg.github.token = book.token;
+    await txPut(KEY_CONFIG, cfg); // 直接写，避免 saveConfig 回写到旧账本
+    return book;
+  }
+
+  // 账本数据槽位读写（支持指定 bookId，供同步层用）
+  function ledgerKey(id) { return 'ledger:' + id; }
+  async function getLedgerOf(id) {
+    let l = await txGet(ledgerKey(id));
+    if (!l) { l = createLedger(); await txPut(ledgerKey(id), l); }
+    else {
+      // v13.0：每次加载都跑 migrate（幂等）——保证老数据的一次性修复不依赖版本号跳变
+      l = migrate(l); await txPut(ledgerKey(id), l);
+    }
+    return l;
+  }
+  async function saveLedgerOf(id, ledger, cfg) {
+    ledger.updatedAt = nowISO();
+    if (cfg && cfg.deviceId) {
+      ledger.deviceId = cfg.deviceId;
+      ledger.devices = ledger.devices || {};
+      ledger.devices[cfg.deviceId] = ledger.devices[cfg.deviceId] || {};
+      ledger.devices[cfg.deviceId].lastSeen = nowISO();
+      if (cfg.deviceName) ledger.devices[cfg.deviceId].name = cfg.deviceName;
+    }
+    await txPut(ledgerKey(id), ledger);
+    return ledger;
+  }
+
+  // 当前账本数据（兼容原有 app.js 调用）
+  async function getLedger() {
+    const cfg = await getConfig();
+    // 迁移：旧单账本 -> 默认个人账本
+    if (!cfg.activeBookId) {
+      const books = await getBooks();
+      if (!books.length) {
+        const legacy = await txGet(KEY_LEDGER);
+        const g = cfg.github;
+        const book = newBook({
+          name: legacy && legacy.displayName ? legacy.displayName : '我的个人账本',
+          type: 'personal', shared: false,
+          owner: g.owner, repo: g.repo, branch: g.branch || 'main',
+          basePath: g.basePath && g.basePath !== 'ledger' ? g.basePath : 'ledger',
+          token: g.token, createdBy: cfg.deviceId
+        });
+        await addBook(book);
+        if (legacy) await saveLedgerOf(book.id, migrate(legacy), cfg);
+        cfg.activeBookId = book.id;
+        cfg.sync = Object.assign(emptySync(), { pending: true });
+        await txPut(KEY_CONFIG, cfg);
+        if (legacy) await txDel(KEY_LEDGER);
+        return getLedgerOf(book.id);
+      }
+      cfg.activeBookId = books[0].id;
+      cfg.sync = Object.assign(emptySync(), books[0].sync || {});
+      await txPut(KEY_CONFIG, cfg);
+      return getLedgerOf(books[0].id);
+    }
+    return getLedgerOf(cfg.activeBookId);
+  }
+  async function saveLedger(ledger, opts) {
+    const cfg = await getConfig();
+    const id = cfg.activeBookId || (await getBooks())[0]?.id;
+    if (!id) return ledger;
+    return saveLedgerOf(id, ledger, opts || cfg);
+  }
+
+  // ================= 实体通用 =================
+  function baseEntity(input, cfg) {
+    return {
+      id: input.id || uuid(),
+      createdAt: input.createdAt || nowISO(),
+      updatedAt: nowISO(),
+      updatedBy: cfg.deviceId,
+      deleted: false
+    };
+  }
+
+  function mergeEntities(localList, remoteList, entityName) {
+    const map = new Map();
+    const conflicts = [];
+    const all = new Set([...(localList || []).map(x => x.id), ...(remoteList || []).map(x => x.id)]);
+    all.forEach(id => {
+      const a = (localList || []).find(x => x.id === id);
+      const b = (remoteList || []).find(x => x.id === id);
+      if (a && !b) { map.set(id, a); return; }
+      if (!a && b) { map.set(id, b); return; }
+      const ta = Date.parse(a.updatedAt) || 0, tb = Date.parse(b.updatedAt) || 0;
+      if (ta > tb) map.set(id, a);
+      else if (tb > ta) map.set(id, b);
+      else if (JSON.stringify(a) === JSON.stringify(b)) map.set(id, a);
+      else { map.set(id, a); conflicts.push({ entity: entityName, recordId: id, local: a, remote: b, detectedAt: nowISO() }); }
+    });
+    return { list: [...map.values()], conflicts };
+  }
+
+  // ---------- 账目 ----------
+  async function addRecord(input, cfg) {
+    const l = await getLedger();
+    const rec = Object.assign(baseEntity(input, cfg), {
+      type: input.type === 'income' ? 'income' : 'expense',
+      amount: fen(input.amount),
+      category: (input.category || '其他').trim() || '其他',
+      note: (input.note || '').trim(),
+      date: input.date || nowISO().slice(0, 10),
+      accountId: input.accountId || null,
+      // v5 录入模式元数据（随 records 块同步）
+      mode: input.mode || 'direct',
+      unitPrice: input.unitPrice != null ? input.unitPrice : undefined,
+      quantity: input.quantity != null ? input.quantity : undefined,
+      gross: input.gross != null ? input.gross : undefined,
+      feeRate: input.feeRate != null ? input.feeRate : undefined,
+      fee: input.fee != null ? input.fee : undefined,
+      splitPeople: Array.isArray(input.splitPeople) ? input.splitPeople : undefined,
+      splitEach: input.splitEach != null ? input.splitEach : undefined,
+      // 分摊双口径：全额 与 个人份额（均单位：分）
+      splitTotal: input.splitTotal != null ? input.splitTotal : undefined,
+      personalAmount: input.personalAmount != null ? input.personalAmount : undefined,
+      // v9.0 总账流水反查：来源模块与业务单据 ID
+      sourceModule: input.sourceModule || undefined,
+      sourceType: input.sourceType || undefined,
+      sourceId: input.sourceId || undefined,
+      // v11.0 项目归属：预充值/收益/自用等流水标记所属项目，供按项目查收支
+      projectId: input.projectId || undefined,
+      flowKind: input.flowKind || undefined,  // recharge/platform_income/purchase/sale/self_use 等
+      accountName: (input.accountName || '').trim() || undefined, // v14.0 自定义账户/平台名称（充值和收益流水）
+      unitFixed: input.unitFixed || undefined, // v13.0 金额单位修复标记（项目管理流水）
+      // v16.0 支付方式（支付宝/微信/某行银行卡/信用卡等）
+      paymentMethod: (input.paymentMethod || '').trim() || undefined
+    });
+    l.records.push(rec);
+    if (rec.accountId) {
+      const acc = l.accounts.find(a => a.id === rec.accountId && !a.deleted);
+      if (acc) {
+        acc.balance = (acc.balance || 0) + (rec.type === 'income' ? rec.amount : -rec.amount);
+        acc.updatedAt = nowISO(); acc.updatedBy = cfg.deviceId;
+      }
+    }
+    await saveLedger(l, cfg); await markPending(cfg);
+    return rec;
+  }
+  async function updateRecord(id, patch, cfg) {
+    const l = await getLedger();
+    const i = l.records.findIndex(r => r.id === id);
+    if (i < 0) throw new Error('记录不存在');
+    const old = l.records[i];
+    const merged = Object.assign({}, old, patch, { id: old.id, createdAt: old.createdAt, updatedAt: nowISO(), updatedBy: cfg.deviceId });
+    if (patch.amount !== undefined) merged.amount = fen(patch.amount);
+    const applyDelta = (aid, amt, type, sign) => {
+      if (!aid) return;
+      const acc = l.accounts.find(a => a.id === aid && !a.deleted);
+      if (acc) { acc.balance = (acc.balance || 0) + sign * (type === 'income' ? amt : -amt); acc.updatedAt = nowISO(); acc.updatedBy = cfg.deviceId; }
+    };
+    applyDelta(old.accountId, old.amount, old.type, -1);
+    applyDelta(merged.accountId, merged.amount, merged.type, 1);
+    l.records[i] = merged;
+    await saveLedger(l, cfg); await markPending(cfg);
+    return merged;
+  }
+  async function deleteRecord(id, cfg) {
+    const l = await getLedger();
+    const i = l.records.findIndex(r => r.id === id);
+    if (i < 0) return;
+    const r = l.records[i];
+    if (r.accountId) {
+      const acc = l.accounts.find(a => a.id === r.accountId && !a.deleted);
+      if (acc) { acc.balance = (acc.balance || 0) + (r.type === 'income' ? -r.amount : r.amount); acc.updatedAt = nowISO(); acc.updatedBy = cfg.deviceId; }
+    }
+    r.deleted = true; r.updatedAt = nowISO(); r.updatedBy = cfg.deviceId;
+    await saveLedger(l, cfg); await markPending(cfg);
+  }
+
+  // ================= v9.0 项目管理 =================
+  const PM_KEYS = ['projects', 'products', 'prepaid', 'purchases', 'inventory', 'usage', 'sales', 'pmRules'];
+  // 通用实体 upsert/remove（带 id 的实体走实体级合并，删除用墓碑）
+  async function pmUpsert(coll, input, cfg) {
+    const l = await getLedger();
+    if (!Array.isArray(l[coll])) l[coll] = [];
+    const i = l[coll].findIndex(x => x.id === input.id);
+    const base = i >= 0 ? l[coll][i] : baseEntity(input, cfg);
+    const merged = Object.assign({}, base, input, {
+      id: base.id, createdAt: base.createdAt, updatedAt: nowISO(), updatedBy: cfg.deviceId, deleted: false
+    });
+    if (i >= 0) l[coll][i] = merged; else l[coll].push(merged);
+    await saveLedger(l, cfg); await markPending(cfg);
+    return merged;
+  }
+  async function pmRemove(coll, id, cfg) {
+    const l = await getLedger();
+    const e = (l[coll] || []).find(x => x.id === id);
+    if (!e) return;
+    e.deleted = true; e.updatedAt = nowISO(); e.updatedBy = cfg.deviceId;
+    await saveLedger(l, cfg); await markPending(cfg);
+  }
+  async function pmGet(coll, includeDeleted) {
+    const l = await getLedger();
+    return (l[coll] || []).filter(x => includeDeleted || !x.deleted);
+  }
+  async function pmConfig(patch, cfg) {
+    const l = await getLedger();
+    l.pmConfig = Object.assign(defaultPMConfig(), l.pmConfig || {}, patch || {});
+    await saveLedger(l, cfg); await markPending(cfg);
+    return l.pmConfig;
+  }
+  // v16.0 记住支付方式：加入候选列表并设为上次选择（随 meta 同步到所有设备）
+  async function rememberPaymentMethod(name, cfg) {
+    const l = await getLedger();
+    const nm = (name || '').trim();
+    if (!nm) return l.paymentMethods || [];
+    if (!Array.isArray(l.paymentMethods)) l.paymentMethods = ['现金', '支付宝', '微信', '银行卡', '信用卡'];
+    if (l.paymentMethods.indexOf(nm) < 0) l.paymentMethods.push(nm);
+    l.lastPaymentMethod = nm;
+    await saveLedger(l, cfg); await markPending(cfg);
+    return l.paymentMethods.slice();
+  }
+
+  // 采购入库：移动加权平均成本；运费计入成本（默认）
+  // 返回更新后的库存实体。unitCost = (货款 + 运费) / 数量
+  async function pmPurchaseIn(input, cfg) {
+    const l = await getLedger();
+    const qty = Math.max(0, Number(input.qty) || 0);
+    const totalFen = fen(input.total);
+    const freightFen = fen(input.freight);
+    const inCost = totalFen + (cfg.pmFreightInCost !== false && l.pmConfig && l.pmConfig.freightInCost !== false ? freightFen : 0);
+    const unitCost = qty > 0 ? Math.round(inCost / qty) : 0;
+    const purchase = Object.assign(baseEntity(input, cfg), {
+      projectId: input.projectId || null, productId: input.productId || '',
+      qty, unitPrice: fen(input.unitPrice), total: totalFen, freight: freightFen,
+      supplier: (input.supplier || '').trim(), date: input.date || nowISO().slice(0, 10),
+      payType: input.payType || 'cash', accountId: input.accountId || null,
+      note: (input.note || '').trim(), unitCost, unitFixed: true
+    });
+    l.purchases = l.purchases || []; l.purchases.push(purchase);
+    // 库存批次（移动加权平均：新增一条入库批次，出库时按加权平均扣减）
+    const batch = Object.assign(baseEntity({}, cfg), {
+      productId: input.productId || '', projectId: input.projectId || null,
+      purchaseId: purchase.id, inQty: qty, remainQty: qty, unitCost,
+      inDate: input.date || nowISO().slice(0, 10), unitFixed: true
+    });
+    l.inventory = l.inventory || []; l.inventory.push(batch);
+    await saveLedger(l, cfg); await markPending(cfg);
+    return { purchase, batch };
+  }
+
+  // 计算产品当前移动加权平均成本与库存数量
+  function pmStockOf(inventory, productId) {
+    let qty = 0, costSum = 0;
+    (inventory || []).forEach(b => {
+      if (b.deleted || b.productId !== productId) return;
+      if (b.remainQty > 0) { qty += b.remainQty; costSum += b.remainQty * (b.unitCost || 0); }
+    });
+    return { qty, avgCost: qty > 0 ? Math.round(costSum / qty) : 0 };
+  }
+
+  // 出库（v13.0 项目感知）：成本按各批次实际单位成本结转（挪用时精确归属）。
+  // opts: { projectId: 出库归属项目, invSource: 共用库存来源项目, date: 业务日期 }
+  // 批次扣减优先级：本项目自有批次 → 来源项目批次 → 其他批次；
+  // 当扣到「其他项目」入库的批次时，自动在来源项目生成 transfer_out 调拨记录
+  // （两边留痕：来源项目记「调拨出库」，成本划归使用方项目）。
+  // 返回 { consumed, cost, parts: [{ projectId, qty, cost }] }，parts 按批次归属项目分组。
+  async function pmConsume(productId, qty, cfg, opts) {
+    const l = await getLedger();
+    l.inventory = l.inventory || [];
+    const want = Math.max(0, Number(qty) || 0);
+    const pid = (opts && opts.projectId) || '';
+    const srcPid = (opts && opts.invSource) || '';
+    let batches = l.inventory.filter(b => !b.deleted && b.productId === productId && b.remainQty > 0);
+    const rank = b => {
+      if (pid && b.projectId === pid) return 0;
+      if (srcPid && b.projectId === srcPid) return 1;
+      return 2;
+    };
+    batches = batches.slice().sort((a, b) => rank(a) - rank(b));
+    const available = batches.reduce((s, b) => s + b.remainQty, 0);
+    const consumed = Math.min(want, available);
+    if (consumed <= 0) return { consumed: 0, cost: 0, parts: [] };
+    let remaining = consumed, cost = 0;
+    const parts = [];
+    const addPart = (bpid, q, c) => {
+      const p = parts.find(x => x.projectId === bpid);
+      if (p) { p.qty += q; p.cost += c; } else parts.push({ projectId: bpid || '', qty: q, cost: c });
+    };
+    for (const b of batches) {
+      if (remaining <= 0) break;
+      const take = Math.min(b.remainQty, remaining);
+      const c = take * (b.unitCost || 0);
+      b.remainQty -= take; remaining -= take; cost += c;
+      b.updatedAt = nowISO(); b.updatedBy = cfg.deviceId;
+      addPart(b.projectId || '', take, c);
+    }
+    // 跨项目挪用留痕：来源项目自动生成「调拨出库」usage 记录（成本划归使用方，不重复记支出）
+    const date = (opts && opts.date) || nowISO().slice(0, 10);
+    (l.usage = l.usage || []);
+    parts.forEach(pt => {
+      if (pid && pt.projectId && pt.projectId !== pid) {
+        l.usage.push(Object.assign(baseEntity({}, cfg), {
+          productId, qty: pt.qty, usageType: 'transfer_out',
+          projectId: pt.projectId, toProjectId: pid, cost: pt.cost,
+          date, expenseCategory: null, unitFixed: true
+        }));
+      }
+    });
+    await saveLedger(l, cfg); await markPending(cfg);
+    return { consumed, cost, parts };
+  }
+
+  // ---------- 资产 / 负债 ----------
+  async function addAccount(input, cfg, kind) {
+    const l = await getLedger();
+    const key = kind === 'liability' ? 'liabilities' : 'accounts';
+    const ent = Object.assign(baseEntity(input, cfg), {
+      name: (input.name || '未命名').trim(), type: input.type || 'other',
+      balance: fen(input.balance), note: (input.note || '').trim()
+    });
+    l[key].push(ent);
+    await saveLedger(l, cfg); await markPending(cfg);
+    return ent;
+  }
+  async function updateAccount(id, patch, cfg, kind) {
+    const l = await getLedger();
+    const key = kind === 'liability' ? 'liabilities' : 'accounts';
+    const i = l[key].findIndex(a => a.id === id);
+    if (i < 0) throw new Error('不存在');
+    const merged = Object.assign({}, l[key][i], patch, { id, createdAt: l[key][i].createdAt, updatedAt: nowISO(), updatedBy: cfg.deviceId });
+    if (patch.balance !== undefined) merged.balance = fen(patch.balance);
+    l[key][i] = merged;
+    await saveLedger(l, cfg); await markPending(cfg);
+    return merged;
+  }
+  async function deleteAccount(id, cfg, kind) {
+    const l = await getLedger();
+    const key = kind === 'liability' ? 'liabilities' : 'accounts';
+    const e = l[key].find(a => a.id === id);
+    if (!e) return;
+    e.deleted = true; e.updatedAt = nowISO(); e.updatedBy = cfg.deviceId;
+    l.records.forEach(r => { if (r.accountId === id) { r.accountId = null; r.updatedAt = nowISO(); } });
+    await saveLedger(l, cfg); await markPending(cfg);
+  }
+
+  // ---------- 借欠款 ----------
+  async function addLoan(input, cfg) {
+    const l = await getLedger();
+    const ent = Object.assign(baseEntity(input, cfg), {
+      direction: input.direction === 'borrow' ? 'borrow' : 'lend',
+      person: (input.person || '未填写').trim(), amount: fen(input.amount),
+      date: input.date || nowISO().slice(0, 10), dueDate: input.dueDate || '',
+      note: (input.note || '').trim(), status: 'open', settledDate: ''
+    });
+    l.loans.push(ent);
+    await saveLedger(l, cfg); await markPending(cfg);
+    return ent;
+  }
+  async function updateLoan(id, patch, cfg) {
+    const l = await getLedger();
+    const i = l.loans.findIndex(x => x.id === id);
+    if (i < 0) throw new Error('不存在');
+    const merged = Object.assign({}, l.loans[i], patch, { id, createdAt: l.loans[i].createdAt, updatedAt: nowISO(), updatedBy: cfg.deviceId });
+    if (patch.amount !== undefined) merged.amount = fen(patch.amount);
+    l.loans[i] = merged;
+    await saveLedger(l, cfg); await markPending(cfg);
+    return merged;
+  }
+  async function settleLoan(id, cfg, settled) {
+    const l = await getLedger();
+    const e = l.loans.find(x => x.id === id);
+    if (!e) return;
+    e.status = settled ? 'settled' : 'open';
+    e.settledDate = settled ? nowISO().slice(0, 10) : '';
+    e.updatedAt = nowISO(); e.updatedBy = cfg.deviceId;
+    await saveLedger(l, cfg); await markPending(cfg);
+  }
+  async function deleteLoan(id, cfg) {
+    const l = await getLedger();
+    const e = l.loans.find(x => x.id === id);
+    if (!e) return;
+    e.deleted = true; e.updatedAt = nowISO(); e.updatedBy = cfg.deviceId;
+    await saveLedger(l, cfg); await markPending(cfg);
+  }
+
+  // ---------- 黄金买卖 ----------
+  async function addGoldTrade(input, cfg) {
+    const l = await getLedger();
+    const ent = Object.assign(baseEntity(input, cfg), {
+      type: input.type === 'sell' ? 'sell' : 'buy',
+      date: input.date || nowISO().slice(0, 10),
+      grams: Number(input.grams) || 0,          // 克数
+      price: Number(input.price) || 0,          // 成交单价（元/克）
+      fee: Number(input.fee) || 0,              // 手续费（元）
+      note: (input.note || '').trim()
+    });
+    l.goldTrades = l.goldTrades || [];
+    l.goldTrades.push(ent);
+    await saveLedger(l, cfg); await markPending(cfg);
+    return ent;
+  }
+  async function updateGoldTrade(id, patch, cfg) {
+    const l = await getLedger();
+    const i = (l.goldTrades || []).findIndex(x => x.id === id);
+    if (i < 0) throw new Error('不存在');
+    const merged = Object.assign({}, l.goldTrades[i], patch, { id, createdAt: l.goldTrades[i].createdAt, updatedAt: nowISO(), updatedBy: cfg.deviceId });
+    ['grams', 'price', 'fee'].forEach(k => { if (patch[k] !== undefined) merged[k] = Number(patch[k]) || 0; });
+    l.goldTrades[i] = merged;
+    await saveLedger(l, cfg); await markPending(cfg);
+    return merged;
+  }
+  async function deleteGoldTrade(id, cfg) {
+    const l = await getLedger();
+    const e = (l.goldTrades || []).find(x => x.id === id);
+    if (!e) return;
+    e.deleted = true; e.updatedAt = nowISO(); e.updatedBy = cfg.deviceId;
+    await saveLedger(l, cfg); await markPending(cfg);
+  }
+  async function setGoldPrice(obj, cfg) {
+    const l = await getLedger();
+    l.goldPrice = Object.assign({}, l.goldPrice || {}, obj, { updatedAt: nowISO() });
+    await saveLedger(l, cfg); await markPending(cfg);
+    return l.goldPrice;
+  }
+
+  // ---------- 预算 / 分类 ----------
+  // 安全更新账本级元信息（内部重新读最新账本，避免用过期快照覆盖）
+  async function setLedgerMeta(patch, cfg) {
+    const l = await getLedger();
+    Object.assign(l, patch);
+    await saveLedger(l, cfg); await markPending(cfg);
+    return l;
+  }
+  async function setBudget(month, amount, cfg) {
+    const l = await getLedger();
+    l.budgets = l.budgets || {}; l.budgets[month] = fen(amount);
+    await saveLedger(l, cfg); await markPending(cfg);
+  }
+  async function setCategories(cats, cfg) {
+    const l = await getLedger(); l.categories = cats;
+    await saveLedger(l, cfg); await markPending(cfg);
+  }
+  // 删除一个分类。policy: 'keep' 保留历史记录的分类名（仍可按此分类查询）；
+  // 'reclassify' 把使用该分类的记录改为「其他」。返回受影响记录数。
+  async function deleteCategory(type, name, policy, cfg) {
+    const l = await getLedger();
+    const list = (l.categories && l.categories[type]) || [];
+    if (list.indexOf(name) < 0) return 0;
+    let affected = 0;
+    if (policy === 'reclassify') {
+      const fallback = (l.categories && l.categories[type] || []).includes('其他') ? '其他' : (list.find(c => c !== name) || '其他');
+      (l.records || []).forEach(r => {
+        if (!r.deleted && r.type === type && r.category === name) {
+          r.category = fallback;
+          r.updatedAt = nowISO(); r.updatedBy = cfg.deviceId;
+          affected++;
+        }
+      });
+    }
+    l.categories[type] = list.filter(c => c !== name);
+    await saveLedger(l, cfg); await markPending(cfg);
+    return affected;
+  }
+  // 分类排序：把 name 移动到同类型的 targetIndex 位置
+  async function reorderCategory(type, name, targetIndex, cfg) {
+    const l = await getLedger();
+    const list = (l.categories && l.categories[type]) || [];
+    const from = list.indexOf(name);
+    if (from < 0 || targetIndex < 0 || targetIndex >= list.length || from === targetIndex) return;
+    const next = list.slice();
+    next.splice(from, 1);
+    next.splice(targetIndex, 0, name);
+    l.categories[type] = next;
+    await saveLedger(l, cfg); await markPending(cfg);
+  }
+
+  function summary(l) {
+    const live = arr => (arr || []).filter(x => !x.deleted);
+    const assetTotal = live(l.accounts).reduce((s, a) => s + (a.balance || 0), 0);
+    const liabilityTotal = live(l.liabilities).reduce((s, a) => s + (a.balance || 0), 0);
+    const lendOpen = live(l.loans).filter(x => x.direction === 'lend' && x.status === 'open').reduce((s, x) => s + (x.amount || 0), 0);
+    const borrowOpen = live(l.loans).filter(x => x.direction === 'borrow' && x.status === 'open').reduce((s, x) => s + (x.amount || 0), 0);
+    // 黄金持仓市值（元 -> 分）计入总资产
+    let goldGrams = 0;
+    live(l.goldTrades).forEach(t => { const g = Number(t.grams) || 0; goldGrams += (t.type === 'sell' ? -g : g); });
+    const goldPrice = (l.goldPrice && Number(l.goldPrice.perGram) > 0) ? Number(l.goldPrice.perGram) : 0;
+    const goldValue = Math.max(0, Math.round(goldGrams * goldPrice * 100));
+    const totalAsset = assetTotal + goldValue;
+    const netWorth = assetTotal + goldValue + lendOpen - liabilityTotal - borrowOpen;
+    return { assetTotal, liabilityTotal, lendOpen, borrowOpen, netWorth, goldValue, totalAsset };
+  }
+
+  // ================= 分块序列化 / 合并 =================
+  // v9.0：项目管理实体纳入分块同步（每个实体独立 SHA 乐观锁）
+  const PART_KEYS = [
+    'records', 'accounts', 'liabilities', 'loans', 'goldTrades',
+    'projects', 'products', 'prepaid', 'purchases', 'inventory', 'usage', 'sales', 'pmRules'
+  ];
+
+  function exportParts(l) {
+    const now = nowISO();
+    const parts = {};
+    PART_KEYS.forEach(k => {
+      parts[k] = { kind: k, schemaVersion: SCHEMA, updatedAt: l.updatedAt || now, items: (l[k] || []).slice() };
+    });
+    parts.meta = {
+      kind: 'meta', schemaVersion: SCHEMA, updatedAt: l.updatedAt || now,
+      displayName: l.displayName, categories: l.categories, budgets: l.budgets, devices: l.devices,
+      splitPeople: l.splitPeople, feeRate: l.feeRate,
+      // v16.0 支付方式列表与上次选择，随 meta 同步跨设备保留
+      paymentMethods: l.paymentMethods, lastPaymentMethod: l.lastPaymentMethod,
+      // 本地APP兼容字段（分类图标/快捷金额/原始外壳），随 meta 同步以跨设备保留
+      catMeta: l.catMeta, quickAmounts: l.quickAmounts, p2pSource: l.p2pSource,
+      goldPrice: l.goldPrice,
+      pmSeeded: l.pmSeeded === true,  // v11.0 预设项目播种标记
+      pmConfig: l.pmConfig || defaultPMConfig()  // v9.0 项目管理配置（字段自定义/公式/默认值）
+    };
+    return parts;
+  }
+
+  function mergePartIntoLedger(local, part) {
+    if (!part || part.schemaVersion > SCHEMA) return { applied: false, reason: 'version' };
+    if (PART_KEYS.includes(part.kind) && Array.isArray(part.items)) {
+      const m = mergeEntities(local[part.kind] || [], part.items, part.kind);
+      local[part.kind] = m.list;
+      (m.conflicts || []).forEach(c => {
+        if (!local.conflicts.some(x => x.entity === c.entity && x.recordId === c.recordId)) local.conflicts.push(c);
+      });
+      return { applied: true };
+    }
+    if (part.kind === 'meta') {
+      if (part.displayName) local.displayName = part.displayName;
+      if (part.categories && part.categories.expense?.length) local.categories = part.categories;
+      if (part.budgets) local.budgets = Object.assign({}, part.budgets, local.budgets || {});
+      if (part.devices) local.devices = Object.assign({}, part.devices, local.devices || {});
+      if (Array.isArray(part.splitPeople) && part.splitPeople.length) local.splitPeople = part.splitPeople;
+      if (typeof part.feeRate === 'number') local.feeRate = part.feeRate;
+      // v16.0 支付方式：合并候选列表（去重），上次选择取远端（较新推送者）
+      if (Array.isArray(part.paymentMethods) && part.paymentMethods.length) {
+        const merged = (local.paymentMethods || []).slice();
+        part.paymentMethods.forEach(m => { if (merged.indexOf(m) < 0) merged.push(m); });
+        local.paymentMethods = merged;
+      }
+      if (typeof part.lastPaymentMethod === 'string' && part.lastPaymentMethod) local.lastPaymentMethod = part.lastPaymentMethod;
+      if (part.catMeta && typeof part.catMeta === 'object') local.catMeta = part.catMeta;
+      if (Array.isArray(part.quickAmounts) && part.quickAmounts.length) local.quickAmounts = part.quickAmounts;
+      if (part.p2pSource && typeof part.p2pSource === 'object') local.p2pSource = part.p2pSource;
+      if (part.goldPrice && typeof part.goldPrice === 'object') local.goldPrice = part.goldPrice;
+      if (part.pmSeeded === true) local.pmSeeded = true;  // v11.0 预设项目播种标记
+      if (part.pmConfig && typeof part.pmConfig === 'object') local.pmConfig = Object.assign(defaultPMConfig(), local.pmConfig || {}, part.pmConfig);
+      return { applied: true };
+    }
+    return { applied: false, reason: 'unknown-kind' };
+  }
+
+  async function mergeRemotePartsApply(part, cfg, bookId) {
+    const id = bookId || (await getConfig()).activeBookId;
+    const local = await getLedgerOf(id);
+    const r = mergePartIntoLedger(local, part);
+    if (r.applied) await saveLedgerOf(id, local, cfg);
+    return r;
+  }
+
+  async function mergeRemoteLegacy(remote, cfg, bookId) {
+    const id = bookId || (await getConfig()).activeBookId;
+    const local = await getLedgerOf(id);
+    if (!remote) return local;
+    if ((remote.schemaVersion || 1) < SCHEMA) {
+      if (Array.isArray(remote.records)) {
+        const m = mergeEntities(local.records, remote.records, 'record');
+        local.records = m.list; local.conflicts = (local.conflicts || []).concat(m.conflicts);
+      }
+      await saveLedgerOf(id, local, cfg); return local;
+    }
+    PART_KEYS.forEach(key => {
+      const m = mergeEntities(local[key], remote[key], key);
+      local[key] = m.list;
+      (m.conflicts || []).forEach(c => {
+        if (!local.conflicts.some(x => x.entity === c.entity && x.recordId === c.recordId)) local.conflicts.push(c);
+      });
+    });
+    if (remote.displayName) local.displayName = remote.displayName;
+    if (remote.categories && remote.categories.expense?.length) local.categories = remote.categories;
+    local.devices = Object.assign({}, remote.devices || {}, local.devices || {});
+    local.budgets = Object.assign({}, remote.budgets || {}, local.budgets || {});
+    if (Array.isArray(remote.splitPeople) && remote.splitPeople.length) local.splitPeople = remote.splitPeople;
+    if (typeof remote.feeRate === 'number') local.feeRate = remote.feeRate;
+    if (Array.isArray(remote.paymentMethods) && remote.paymentMethods.length) {
+      const merged = (local.paymentMethods || []).slice();
+      remote.paymentMethods.forEach(m => { if (merged.indexOf(m) < 0) merged.push(m); });
+      local.paymentMethods = merged;
+    }
+    if (typeof remote.lastPaymentMethod === 'string' && remote.lastPaymentMethod) local.lastPaymentMethod = remote.lastPaymentMethod;
+    await saveLedgerOf(id, local, cfg); return local;
+  }
+
+  async function resolveConflict(entity, recordId, choice, cfg) {
+    const l = await getLedger();
+    const idx = l.conflicts.findIndex(c => c.entity === entity && c.recordId === recordId);
+    if (idx < 0) return;
+    const c = l.conflicts[idx];
+    const winner = choice === 'remote' ? c.remote : c.local;
+    winner.updatedAt = nowISO(); winner.updatedBy = cfg.deviceId;
+    const list = l[entity] || l.records;
+    const ri = list.findIndex(x => x.id === recordId);
+    if (ri >= 0) list[ri] = winner; else list.push(winner);
+    l.conflicts.splice(idx, 1);
+    await saveLedger(l, cfg); await markPending(cfg);
+  }
+
+  // ================= 注册表导出 / 合并 =================
+  // v16.4 回归简洁：注册表写入【所有账本】(共享+个人)，让新设备「从 GitHub 恢复账本列表」
+  // 能一次查回全部账本并直接同步。隐私不再靠"隐藏账本存在"，而靠强制加密兜底：
+  // 数据块 AES-256-GCM 加密、密码不上传不落地，别人即使看到账本条目、读到密文文件，
+  // 没有密码也无法解密、无法导出明文。注册表只含安全字段，绝不携带 token / 密码。
+  function exportRegistry(books, cfg) {
+    return {
+      format: 'qing-ledger-registry',
+      schemaVersion: 3,
+      appVersion: '16.4',
+      updatedAt: nowISO(),
+      updatedBy: cfg.deviceName || '设备',
+      books: books.map(b => ({
+        id: b.id, name: b.name, type: b.type, shared: !!b.shared, encrypted: !!b.encrypted,
+        owner: b.owner, repo: b.repo, branch: b.branch, basePath: b.basePath,
+        createdBy: b.createdBy, createdAt: b.createdAt, updatedAt: b.updatedAt
+      }))
+    };
+  }
+  // 把远程注册表合并进本地：按 id 取 updatedAt 较新者；本地有 token 的保留 token
+  async function mergeRegistry(remoteBooks, cfg) {
+    if (!Array.isArray(remoteBooks)) return getBooks();
+    const local = await getBooks();
+    const map = new Map();
+    local.forEach(b => map.set(b.id, b));
+    remoteBooks.forEach(rb => {
+      const lb = map.get(rb.id);
+      if (!lb) { map.set(rb.id, Object.assign({ token: '', sync: emptySync() }, rb)); return; }
+      const tl = Date.parse(lb.updatedAt) || 0, tr = Date.parse(rb.updatedAt) || 0;
+      const base = tr > tl ? Object.assign({}, lb, rb) : lb;
+      base.token = lb.token || ''; // token 只保留本地的
+      base.sync = lb.sync || emptySync();
+      map.set(rb.id, base);
+    });
+    const merged = [...map.values()];
+    await saveBooks(merged);
+    return merged;
+  }
+
+  // ================= 密码（仅内存） =================
+  function setBookPassword(bookId, password) { if (password) _passwords.set(bookId, password); else _passwords.delete(bookId); }
+  function getBookPassword(bookId) { return _passwords.get(bookId) || ''; }
+  function hasBookPassword(bookId) { return _passwords.has(bookId); }
+
+  // ================= 导入导出 / 重置 =================
+  // 导出为「本地轻账本APP」可识别的单个 qzb-p2p-v1 JSON 文件（双向兼容）。
+  // format 参数：'qzb'（默认，本地APP格式）| 'qing'（本系统原生 ledger，保留全部元数据）
+  async function exportJSON(format) {
+    const l = await getLedger();
+    if (format === 'qing') return JSON.stringify(l, null, 2);
+    if (global.Compat && global.Compat.ledgerToQzb) {
+      return JSON.stringify(global.Compat.ledgerToQzb(l, { device: cfgDeviceId(l) }), null, 2);
+    }
+    return JSON.stringify(l, null, 2);
+  }
+  function cfgDeviceId(l) { return (l && l.deviceId) || 'QZB-WEB'; }
+
+  // 自动识别格式：本地APP(qzb-p2p-v1) 或 本系统原生 ledger，双向兼容导入。
+  async function importJSON(text, cfg) {
+    const data = JSON.parse(text);
+    const fmt = global.Compat && global.Compat.detect ? global.Compat.detect(data) : 'qing';
+    const local = await getLedger();
+    let migrated;
+    if (fmt === 'qzb') {
+      migrated = global.Compat.qzbToLedger(data, local);
+      migrated.ledgerId = local.ledgerId;
+      migrated.conflicts = migrated.conflicts || [];
+      migrated = migrate(migrated);
+    } else if (fmt === 'qing') {
+      if (!data || !Array.isArray(data.records)) throw new Error('文件格式不正确');
+      data.ledgerId = local.ledgerId;
+      data.conflicts = data.conflicts || [];
+      migrated = migrate(data);
+    } else {
+      throw new Error('无法识别的JSON格式（既不是本地APP格式，也不是轻账本备份）');
+    }
+    await saveLedger(migrated, cfg); await markPending(cfg);
+    migrated.__importFormat = fmt; // 供 UI 提示来源格式，不影响数据结构
+    return migrated;
+  }
+
+  // ================= CSV 导入导出（表格软件可直接打开，金额一律「元」） =================
+  // 列顺序固定；内部金额是「分」，导出 /100，导入 *100（fen()）。
+  const CSV_COLS = [
+    '日期', '类型', '金额(元)', '分类', '备注', '账户', '录入模式',
+    '单价(元)', '数量', '成交额(元)', '费率(%)', '手续费(元)',
+    '分摊人', '分摊总额(元)', '个人金额(元)', '记录ID', '创建时间'
+  ];
+  function csvCell(v) {
+    let s = (v == null) ? '' : String(v);
+    if (/[",\r\n]/.test(s)) s = '"' + s.replace(/"/g, '""') + '"';
+    return s;
+  }
+  const fenToYuan = f => (Number(f || 0) / 100).toFixed(2);
+  function parseCSV(text) {
+    // 支持引号包裹、字段内逗号/换行、双引号转义（""）
+    const rows = [];
+    let row = [], field = '', inQuotes = false, s = String(text || '').replace(/^\uFEFF/, '');
+    for (let i = 0; i < s.length; i++) {
+      const c = s[i];
+      if (inQuotes) {
+        if (c === '"') {
+          if (s[i + 1] === '"') { field += '"'; i++; }
+          else inQuotes = false;
+        } else field += c;
+      } else {
+        if (c === '"') inQuotes = true;
+        else if (c === ',') { row.push(field); field = ''; }
+        else if (c === '\n') { row.push(field); rows.push(row); row = []; field = ''; }
+        else if (c === '\r') { /* 跳过，交给 \n */ }
+        else field += c;
+      }
+    }
+    if (field.length || row.length) { row.push(field); rows.push(row); }
+    return rows.filter(r => r.some(x => String(x).trim() !== ''));
+  }
+  async function exportCSV() {
+    const l = await getLedger();
+    const accName = new Map((l.accounts || []).map(a => [a.id, a.name]));
+    const live = (l.records || []).filter(r => !r.deleted)
+      .slice().sort((a, b) => String(a.date).localeCompare(String(b.date)));
+    const lines = [CSV_COLS.join(',')];
+    live.forEach(r => {
+      const mode = r.mode || 'direct';
+      const modeLabel = { direct: '直接', unit: '单价×数量', xianyu: '闲鱼订单', split: '分摊' }[mode] || mode;
+      lines.push([
+        r.date || '', r.type === 'income' ? '收入' : '支出', fenToYuan(r.amount),
+        r.category || '', r.note || '', r.accountId ? (accName.get(r.accountId) || '') : '',
+        modeLabel,
+        r.unitPrice != null ? fenToYuan(r.unitPrice) : '', r.quantity != null ? r.quantity : '',
+        r.gross != null ? fenToYuan(r.gross) : '', r.feeRate != null ? r.feeRate : '',
+        r.fee != null ? fenToYuan(r.fee) : '',
+        Array.isArray(r.splitPeople) ? r.splitPeople.join('、') : '',
+        r.splitTotal != null ? fenToYuan(r.splitTotal) : '',
+        r.personalAmount != null ? fenToYuan(r.personalAmount) : '',
+        r.id || '', r.createdAt || ''
+      ].map(csvCell).join(','));
+    });
+    return '\uFEFF' + lines.join('\r\n'); // BOM + CRLF，Excel/WPS 打开中文不乱码
+  }
+  async function importCSV(text, cfg) {
+    const rows = parseCSV(text);
+    if (rows.length < 2) throw new Error('CSV 中没有数据行（第一行应为表头）');
+    const header = rows[0].map(h => String(h).replace(/^\uFEFF/, '').trim());
+    const idx = name => header.indexOf(name);
+    const cDate = idx('日期'), cType = idx('类型'), cAmt = idx('金额(元)'), cCat = idx('分类');
+    if (cDate < 0 || cType < 0 || cAmt < 0 || cCat < 0) throw new Error('CSV 表头缺少必需列（日期/类型/金额(元)/分类）');
+    const col = (r, i) => (i >= 0 && r[i] != null) ? String(r[i]).trim() : '';
+    const l = await getLedger();
+    const accByName = new Map((l.accounts || []).filter(a => !a.deleted).map(a => [a.name, a.id]));
+    const existing = new Set((l.records || []).map(r => r.id));
+    const modeFromLabel = lbl => ({ '直接': 'direct', '单价×数量': 'unit', '单价*数量': 'unit', '闲鱼订单': 'xianyu', '分摊': 'split' }[lbl] || lbl || 'direct');
+    let added = 0, skipped = 0;
+    for (let i = 1; i < rows.length; i++) {
+      const r = rows[i];
+      const amountYuan = parseFloat(col(r, cAmt).replace(/[¥￥,\s]/g, ''));
+      if (!isFinite(amountYuan) || amountYuan <= 0) { skipped++; continue; }
+      const date = col(r, cDate);
+      const type = col(r, cType).indexOf('收入') >= 0 ? 'income' : 'expense';
+      const id = col(r, idx('记录ID'));
+      if (id && existing.has(id)) { skipped++; continue; } // 按 ID 去重，避免重复导入
+      const rec = {
+        type, amount: fen(amountYuan), category: col(r, cCat) || '其他',
+        note: col(r, idx('备注')),
+        date: /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : (date ? date : nowISO().slice(0, 10)),
+        accountId: accByName.get(col(r, idx('账户'))) || null,
+        mode: modeFromLabel(col(r, idx('录入模式')))
+      };
+      const v = (name, key, conv) => { const raw = col(r, idx(name)); if (raw === '') return; const n = conv(raw); if (isFinite(n)) rec[key] = n; };
+      const toFen = x => fen(parseFloat(String(x).replace(/[¥￥,\s]/g, '')));
+      v('单价(元)', 'unitPrice', toFen);
+      v('数量', 'quantity', x => parseFloat(x));
+      v('成交额(元)', 'gross', toFen);
+      v('费率(%)', 'feeRate', x => parseFloat(String(x).replace('%', '')));
+      v('手续费(元)', 'fee', toFen);
+      v('分摊总额(元)', 'splitTotal', toFen);
+      v('个人金额(元)', 'personalAmount', toFen);
+      const people = col(r, idx('分摊人'));
+      if (people) rec.splitPeople = people.split(/[、,，]/).map(p => p.trim()).filter(Boolean);
+      // 复用 baseEntity：保留原 ID 与创建时间，便于跨设备幂等
+      const entity = Object.assign(baseEntity({ id: id || undefined, createdAt: col(r, idx('创建时间')) || undefined }, cfg), rec);
+      l.records.push(entity);
+      if (entity.id) existing.add(entity.id);
+      added++;
+    }
+    if (!added) {
+      // 全部重复/无效：不写入也不算失败，交给 UI 给出清晰提示
+      return { added: 0, skipped, allDuplicate: skipped > 0 };
+    }
+    await saveLedger(l, cfg); await markPending(cfg);
+    return { added, skipped };
+  }
+  // 配置备份：含 GitHub token、账本定位与设备名，便于浏览器存储被清理后免重新生成 PAT。
+  // 注意：账本密码永不落地，因此不在备份中；加密账本恢复后仍需重新输入密码。
+  async function exportConfigJSON() {
+    const cfg = await getConfig();
+    const books = await getBooks();
+    const safeBooks = books.map(b => ({
+      id: b.id, name: b.name, type: b.type, shared: b.shared, encrypted: b.encrypted,
+      owner: b.owner || '', repo: b.repo || '', branch: b.branch || '',
+      basePath: b.basePath || '', token: b.token || ''
+    }));
+    return JSON.stringify({
+      kind: 'qing-ledger-config', version: 1, exportedAt: nowISO(),
+      github: Object.assign({}, cfg.github), registryPath: cfg.registryPath,
+      deviceName: cfg.deviceName, autoSync: cfg.autoSync, intervalSec: cfg.intervalSec,
+      activeBookId: cfg.activeBookId, books: safeBooks
+    }, null, 2);
+  }
+  async function importConfigJSON(text) {
+    const data = JSON.parse(text);
+    if (!data || data.kind !== 'qing-ledger-config') throw new Error('不是轻账本配置备份文件');
+    const cfg = await getConfig();
+    if (data.github && data.github.token) {
+      cfg.github = Object.assign({}, cfg.github, data.github);
+    }
+    if (data.registryPath) cfg.registryPath = data.registryPath;
+    if (data.deviceName) cfg.deviceName = data.deviceName;
+    if (typeof data.autoSync === 'boolean') cfg.autoSync = data.autoSync;
+    if (typeof data.intervalSec === 'number') cfg.intervalSec = data.intervalSec;
+    if (data.activeBookId) cfg.activeBookId = data.activeBookId;
+    await txPut(KEY_CONFIG, cfg);
+    // 恢复账本定位与各自的 token。
+    // v16.2：个人账本不进共享注册表，只能靠配置备份恢复；因此这里必须支持
+    // 【新建】本地尚不存在的账本条目（否则换设备后个人账本永远恢复不回来）。
+    // 已有账本仍只补全定位/令牌，不覆盖本地数据。
+    if (Array.isArray(data.books) && data.books.length) {
+      const local = await getBooks();
+      const map = new Map(local.map(b => [b.id, b]));
+      for (const sb of data.books) {
+        let b = map.get(sb.id);
+        if (!b) {
+          // 本地没有 → 新建账本条目（含空数据槽位），用备份里的 id 保持定位一致
+          b = newBook({ name: sb.name, type: sb.type, shared: !!sb.shared, encrypted: !!sb.encrypted, createdBy: cfg.deviceId });
+          b.id = sb.id;
+          await addBook(b);
+          map.set(b.id, b);
+        }
+        if (sb.owner) b.owner = sb.owner;
+        if (sb.repo) b.repo = sb.repo;
+        if (sb.branch) b.branch = sb.branch;
+        if (sb.basePath) b.basePath = sb.basePath;
+        if (sb.token) b.token = sb.token;
+      }
+      await saveBooks([...map.values()]);
+    }
+    return true;
+  }
+  // 用户在手势中主动请求持久化存储；返回浏览器是否授予
+  async function requestPersistence() {
+    if (navigator.storage && navigator.storage.persist) {
+      try { return await navigator.storage.persist(); } catch (e) { return false; }
+    }
+    return false;
+  }
+  async function resetLedger(cfg) {
+    // 关键：不能直接用 createLedger() 覆盖——那样旧实体没有墓碑，
+    // 自动同步会把 GitHub 上的旧记录合并回来，用户会觉得"点了没反应"。
+    // 正确做法：给所有未删实体打 tombstone（deleted=true + 新的 updatedAt），
+    // 让同步层用"较新者胜"规则把删除传播到远端，实现真正的跨设备清空。
+    const l = await getLedger();
+    const ts = nowISO();
+    ['records', 'accounts', 'liabilities', 'loans', 'goldTrades'].concat(PM_KEYS).forEach(k => {
+      (l[k] || []).forEach(x => {
+        if (!x.deleted) { x.deleted = true; x.updatedAt = ts; x.updatedBy = cfg.deviceId; }
+      });
+    });
+    l.goldPrice = null;
+    l.pmConfig = defaultPMConfig();
+    l.budgets = {};
+    l.conflicts = [];
+    l.updatedAt = ts;
+    await saveLedger(l, cfg);
+    await markPending(cfg); // 标记待同步，让墓碑推送到 GitHub（若有自动同步随后触发）
+  }
+
+  // 仅清空本机：清空本机数据，但保留 GitHub 数据不动。
+  // 做法：直接物理删除本机实体（不打墓碑！），并给当前账本打设备本地的 syncPaused 标志，
+  // 同步层会跳过该账本，避免自动同步立刻把 GitHub 旧记录拉回来。
+  // 关键：因为本机没有墓碑，恢复同步时 GitHub 旧记录会被正常拉回合并；
+  // 清空期间新记的账拥有独立 id，恢复后与云端记录共存，不会误删云端。
+  // 该标志不进注册表（exportRegistry 不含此字段），不影响其他设备。
+  async function resetLedgerLocalOnly(cfg) {
+    const l = await getLedger();
+    const ts = nowISO();
+    ['records', 'accounts', 'liabilities', 'loans', 'goldTrades'].concat(PM_KEYS).forEach(k => {
+      l[k] = []; // 物理删除：彻底的本地清空，不留任何会推送到云端的删除标记
+    });
+    l.goldPrice = null; l.pmConfig = defaultPMConfig(); l.budgets = {}; l.conflicts = []; l.updatedAt = ts;
+    await saveLedger(l, cfg);
+    const books = await getBooks();
+    const bookId = cfg.activeBookId || (books[0] && books[0].id);
+    if (bookId) await updateBook(bookId, { syncPaused: true, syncPausedAt: ts });
+  }
+  // 恢复该账本同步：清除暂停标志，下次同步可正常进行
+  async function resumeBookSync(bookId) {
+    const id = bookId || (await getConfig()).activeBookId;
+    if (id) await updateBook(id, { syncPaused: false, syncPausedAt: null });
+  }
+
+  // ================= 本地目录镜像 =================
+  // 三种存储模式：
+  //   native —— 安卓 APP，通过 QingNative JS 桥调用系统 SAF 自选文件夹（推荐、权限持久化）
+  //   fsapi  —— 桌面 Chrome/Edge，通过 File System Access API 自选文件夹
+  //   none   —— iOS Safari 等不支持的浏览器，降级为「导出本地备份」
+  const KEY_DIRHANDLE = 'localDirHandle';
+  const NATIVE = () => !!(global.QingNative && global.QingNative.fsSupported && global.QingNative.fsSupported());
+  function storageMode() { return NATIVE() ? 'native' : (global.showDirectoryPicker ? 'fsapi' : 'none'); }
+  async function getLocalDirHandle() { return (await txGet(KEY_DIRHANDLE)) || null; }
+  async function setLocalDirHandle(h) { return txPut(KEY_DIRHANDLE, h); }
+  async function clearLocalDirHandle() {
+    if (NATIVE()) { try { global.QingNative.clearFolder(); } catch (e) {} }
+    return txPut(KEY_DIRHANDLE, null);
+  }
+  function fsSupported() { return storageMode() !== 'none'; }
+  // 安卓：读取当前已授权文件夹的可读路径（供 UI 显示保存位置）
+  async function localDirPath() {
+    if (NATIVE() && global.QingNative.folderPath) {
+      try { return global.QingNative.folderPath() || ''; } catch (e) { return ''; }
+    }
+    const h = await getLocalDirHandle();
+    return h && h.name ? h.name : '';
+  }
+  // 安卓：用系统文件选择器让用户自选 JSON 保存位置；网页端返回 null 由调用方降级
+  function saveJsonNative(suggestedName, content) {
+    if (!(NATIVE() && global.QingNative.saveJson)) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const cb = '__qingSave_' + Date.now();
+      global[cb] = (res) => {
+        delete global[cb];
+        resolve(res && res.ok ? { ok: true, name: res.name, path: res.uri || res.name }
+                              : { ok: false, error: (res && res.error) || '已取消' });
+      };
+      try { global.QingNative.saveJson(suggestedName, content, cb); }
+      catch (e) { delete global[cb]; resolve({ ok: false, error: e.message || String(e) }); }
+    });
+  }
+
+  // 安卓原生桥：让用户从系统文件管理器选 JSON 文件并读取内容（导入账本/配置）。
+  // 返回 null 表示非原生环境，调用方应回退到 <input type=file>。
+  function importJsonNative() {
+    if (!(NATIVE() && global.QingNative.importJson)) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const cb = '__qingImport_' + Date.now();
+      global[cb] = (res) => {
+        delete global[cb];
+        resolve(res && res.ok ? { ok: true, content: res.content, name: res.name }
+                              : { ok: false, error: (res && res.error) || '已取消' });
+      };
+      try { global.QingNative.importJson(cb); }
+      catch (e) { delete global[cb]; resolve({ ok: false, error: e.message || String(e) }); }
+    });
+  }
+
+  // 统一入口：选本地文件夹，返回 handle（native 为 {native:true,name}）
+  function pickLocalDir() {
+    if (NATIVE()) {
+      return new Promise((resolve, reject) => {
+        const cb = '__qingPick_' + Date.now();
+        global[cb] = (res) => {
+          delete global[cb];
+          if (res && res.ok) resolve({ native: true, name: res.name || '本地文件夹', path: res.path || res.name || '' });
+          else reject(new Error((res && res.error) || '已取消'));
+        };
+        try { global.QingNative.pickFolder(cb); }
+        catch (e) { delete global[cb]; reject(e); }
+      });
+    }
+    if (global.showDirectoryPicker) return global.showDirectoryPicker({ mode: 'readwrite' });
+    return Promise.reject(new Error('当前环境不支持选择文件夹'));
+  }
+
+  async function mirrorToLocalDir(cfg) {
+    const h = await getLocalDirHandle();
+    if (!h) return { ok: false, error: '未选择本地文件夹' };
+    const l = await getLedger();
+    const parts = exportParts(l);
+    const files = [];
+    for (const k of Object.keys(parts)) {
+      files.push({ name: 'ledger-' + k + '.json', content: JSON.stringify(parts[k], null, 2) });
+    }
+    files.push({
+      name: 'README-轻账本本地副本.txt',
+      content: '轻账本本地副本（自动镜像，勿手动修改）\n生成时间：' + nowISO() +
+               '\n权威数据仍以 GitHub 私有仓库为准。\n当前账本：' + ((activeBookName && activeBookName()) || '') + '\n'
+    });
+
+    // 安卓原生 SAF 写入
+    if (h.native && NATIVE()) {
+      return await new Promise((resolve) => {
+        const cb = '__qingWrite_' + Date.now();
+        global[cb] = (res) => {
+          delete global[cb];
+          resolve(res && res.ok ? { ok: true, at: res.at || nowISO(), mode: 'native' }
+                                : { ok: false, error: (res && res.error) || '写入失败' });
+        };
+        try { global.QingNative.writeFiles(JSON.stringify(files), cb); }
+        catch (e) { delete global[cb]; resolve({ ok: false, error: e.message || String(e) }); }
+      });
+    }
+
+    // 桌面 File System Access API 写入
+    try {
+      const perm = await h.queryPermission({ mode: 'readwrite' });
+      if (perm !== 'granted') {
+        const req = await h.requestPermission({ mode: 'readwrite' });
+        if (req !== 'granted') return { ok: false, error: '文件夹写入权限被拒绝' };
+      }
+      for (const f of files) {
+        const fh = await h.getFileHandle(f.name, { create: true });
+        const w = await fh.createWritable();
+        await w.write(f.content);
+        await w.close();
+      }
+      return { ok: true, at: nowISO(), mode: 'fsapi' };
+    } catch (e) { return { ok: false, error: e.message || String(e) }; }
+  }
+  // 供 README 显示当前账本名（由 app.js 注入，避免循环依赖）
+  let activeBookName = null;
+  function setActiveBookNameGetter(fn) { activeBookName = fn; }
+  async function storageHealth() {
+    const out = { indexedDB: 'unknown', quota: null, persistent: null, estimate: null };
+    try {
+      await txPut('__health_test', Date.now());
+      const v = await txGet('__health_test');
+      out.indexedDB = v ? 'ok' : 'unknown';
+      if (navigator.storage && navigator.storage.estimate) {
+        const est = await navigator.storage.estimate();
+        out.estimate = { usage: est.usage || 0, quota: est.quota || 0 };
+      }
+      if (navigator.storage && navigator.storage.persisted) out.persistent = await navigator.storage.persisted();
+      if (navigator.storage && navigator.storage.persist) out.quota = 'api-available';
+    } catch (e) { out.indexedDB = 'fail: ' + e.message; }
+    return out;
+  }
+
+  global.Store = {
+    SCHEMA, REGISTRY_PATH, PART_KEYS,
+    openDB, txGet, txPut, txDel, uuid, nowISO, fen, migrate, summary,
+    createLedger, getLedger, saveLedger, getLedgerOf, saveLedgerOf,
+    getConfig, saveConfig, markPending,
+    getBooks, saveBooks, getBook, newBook, addBook, updateBook, deleteBook, getActiveBook, switchBook,
+    exportRegistry, mergeRegistry, emptySync,
+    setBookPassword, getBookPassword, hasBookPassword,
+    addRecord, updateRecord, deleteRecord,
+    addAccount, updateAccount, deleteAccount,
+    addLoan, updateLoan, settleLoan, deleteLoan,
+    addGoldTrade, updateGoldTrade, deleteGoldTrade, setGoldPrice,
+    setBudget, setCategories, deleteCategory, reorderCategory, setLedgerMeta, mergeEntities, mergeRemoteLegacy, resolveConflict,
+    exportParts, mergePartIntoLedger, mergeRemotePartsApply,
+    exportJSON, importJSON, exportCSV, importCSV, exportConfigJSON, importConfigJSON, resetLedger, resetLedgerLocalOnly, resumeBookSync, requestPersistence,
+    // v9.0 项目管理
+    defaultPMConfig, PM_KEYS, PROJECT_TYPES, PRESET_PROJECTS, freshPresetProjects, ALL_PM_FEATURES,
+    pmUpsert, pmRemove, pmGet, pmConfig,
+    pmPurchaseIn, pmStockOf, pmConsume,
+    rememberPaymentMethod,
+    getLocalDirHandle, setLocalDirHandle, clearLocalDirHandle, fsSupported, storageMode, localDirPath,
+    pickLocalDir, mirrorToLocalDir, saveJsonNative, importJsonNative, setActiveBookNameGetter, storageHealth
+  };
+})(window);

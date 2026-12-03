@@ -1,0 +1,19 @@
+{
+  "name": "轻账本 · GitHub 同步版",
+  "short_name": "轻账本",
+  "description": "本地优先、多端同步的个人记账工具，数据保存在你自己的 GitHub 私有仓库。",
+  "start_url": "index.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f3f5f9",
+  "theme_color": "#2563eb",
+  "lang": "zh-CN",
+  "icons": [
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
