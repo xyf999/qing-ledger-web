@@ -7,10 +7,10 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="轻账本">
-<title>轻账本 · GitHub 同步版 v16.14</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 64 64%27%3E%3Crect width=%2764%27 height=%2764%27 rx=%2714%27 fill=%27%235b8def%27/%3E%3Ctext x=%2732%27 y=%2744%27 font-size=%2736%27 text-anchor=%27middle%27 fill=%27white%27%3E%26%23x7A3F%3B%3C/text%3E%3C/svg%3E" type="image/svg+xml">
-<!-- 单文件版：manifest 为可选，内联图标已满足安装需求 -->
-<link rel="stylesheet" href="css/style.css?v=16.14">
+<title>轻账本 · GitHub 同步版 v16.5</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="manifest" href="manifest.json">
+<link rel="stylesheet" href="css/style.css">
 </head>
 <body>
 
@@ -589,23 +589,13 @@
     <h2>同步选项</h2>
     <div class="setting-item">
       <div class="title">自动同步</div>
-      <div class="desc">联网时按间隔自动上传/下载，本地数据始终优先；间隔可输入任意秒数（最短 15 秒）</div>
+      <div class="desc">联网时按间隔自动上传/下载，本地数据始终优先</div>
       <div class="row" style="margin-top:8px">
         <select id="cfgAuto"><option value="1">开启</option><option value="0">关闭（仅手动同步）</option></select>
-        <input id="cfgInterval" type="number" min="15" max="86400" step="1" inputmode="numeric" style="width:120px" placeholder="间隔秒数">
+        <select id="cfgInterval">
+          <option value="30">每 30 秒</option><option value="60">每 1 分钟</option><option value="300">每 5 分钟</option>
+        </select>
       </div>
-      <div class="row" style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap" id="intervalChips">
-        <button class="btn ghost" data-sec="30" style="padding:4px 10px;font-size:12px">30秒</button>
-        <button class="btn ghost" data-sec="60" style="padding:4px 10px;font-size:12px">1分钟</button>
-        <button class="btn ghost" data-sec="300" style="padding:4px 10px;font-size:12px">5分钟</button>
-        <button class="btn ghost" data-sec="600" style="padding:4px 10px;font-size:12px">10分钟</button>
-        <button class="btn ghost" data-sec="1800" style="padding:4px 10px;font-size:12px">30分钟</button>
-      </div>
-    </div>
-    <div class="setting-item">
-      <div class="title">手动同步</div>
-      <div class="desc">关闭自动同步后也不会自己上传/下载；想同步时点下方「立即同步」即可</div>
-      <div class="row" style="margin-top:8px"><button class="btn" id="btnManualSync">⟳ 立即同步</button></div>
     </div>
     <div class="setting-item"><div class="title">最近同步</div><div class="desc" id="lastSyncText">从未同步</div></div>
     <div class="setting-item"><div class="title">数据布局 / 版本</div><div class="desc" id="layoutText">多账本 · 分块 v4</div></div>
@@ -678,7 +668,7 @@
 
   <div class="card">
     <h2>关于</h2>
-    <div class="muted">轻账本 · GitHub 同步版 <b>v16.14</b>（<b>v16.14：修复设置页「仓库私有✓ · 你的角色」处角色徽章显示成原始 HTML 文本的问题；同步选项等其余功能与安卓完全一致</b>；<b>v16.12：删除账本报"Update is not a fast forward"已修复——自动重读最新引用重试最多 3 次；旧版占位路径 books/新账本ID 账本删除时额外警示；一键部署脚本升级（自动找目录、只传有变化的文件）</b>；<b>v16.11：删除账本连根拔起——账本内所有数据（本机 + 其他设备 + GitHub 云端目录）一次性全部删除，云端单次提交完成可回溯，云端删除失败可降级；设置页新增「⟳ 立即同步」手动按钮；同步间隔自由输入任意秒数（15~86400 秒）+ 五个快捷档，即改即存</b>；<b>v16.10：自动同步开关即改即存——拨到关闭立即生效，关闭后定时检查/切回前台/网络恢复全部静默，仅手动同步与操作后推送仍执行</b>；<b>v16.9 同步静默化：本地无变化不推送、云端无变化不刷新，GitHub 提交历史不再空转；删除加密账本必须验证密码</b>；v16.6 电脑端自动切换桌面排版）　多账本、<b>个人账本统一注册表 v16.4（所有账本含个人账本都进同一注册表，新设备填主仓库+Token 即可一次查回全部账本并直接同步；隐私靠强制加密——账本内容 AES-256-GCM 加密、密码不上传不落地，别人即使看到账本条目、读到密文文件也无法解密导出明文）</b>、<b>强制私有仓库 + 强制密码加密</b>、<b>按 GitHub 协作者角色细分权限（所有者/编辑/只读）</b>、<b>📁 项目管理 v14：每个项目都有专属页面——内置三种模板（预充值收益 / 低买高卖 / 批量采购分销），新建项目可自由勾选功能模块（收支流水/采购/库存/销售/检索），看板与快捷操作随之变化，功能组合可存为自定义模板</b>、<b>预充值项目只记流水看净收益；低买高卖含采购→库存→出库→销售→检索全链路（按批次实际成本结转、运费计入成本、闲鱼手续费按费率自动算可改）</b>、<b>跨项目库存挪用：一次配置库存来源，出库自动优先用对方项目的货，成本划归本项目并在对方生成「调拨出库」留痕，两边对应记录免手填</b>、<b>项目内充值/采购/销售/自用等全部资金流水自动同步总账本流水并带项目标签</b>、<b>库存点击查每笔入库、产品库跨项目复用、买入价可改</b>、<b>充值/收益账户名称可自定义（直接输入即自动建账户），流水并入对应产品明细查看</b>、<b>项目各模块界面与按钮优化；导出 JSON 再导入新APP自动重建项目/产品/账户并恢复默认值</b>、<b>检索面板新增看板式汇总统计（所选项目的投入/收入/毛利/成本/充值/收益/净额一键汇总，筛选即刷新），检索与设置面板画面按钮全面优化</b>、<b>记账支付方式可自选（支付宝/微信/某行银行卡/信用卡，默认带出上次、新名称自动记住并跨设备同步），明细可反查支付方式；公共产品库改为卡片网格＋统计＋快捷按钮</b>、<b>统一智能录入（文字/语音一句话多笔，自动识别带货/采购/充值并录入项目管理）</b>、<b>语音识别（安卓系统语音 + 浏览器语音降级）</b>、四种录入模式、分摊双口径、自定义分类、数据分析与建议、黄金持仓盈亏与买卖记录、金价联网实时更新、<b>CSV 导入导出</b>、<b>清空支持「含云端删除 / 仅清空本机」两种</b>。<b>导出 ledger.json 与本地APP双向兼容</b>。本地优先、多端合并、提交可回溯。</div>
+    <div class="muted">轻账本 · GitHub 同步版 v16.5（对齐本地APP布局 + 黄金功能 + 智能录入弹窗 + CSV 导入导出 + 双模式清空 + 隐私权限 + 项目管理 + 语音识别）　多账本、<b>个人账本统一注册表 v16.4（所有账本含个人账本都进同一注册表，新设备填主仓库+Token 即可一次查回全部账本并直接同步；隐私靠强制加密——账本内容 AES-256-GCM 加密、密码不上传不落地，别人即使看到账本条目、读到密文文件也无法解密导出明文）</b>、<b>强制私有仓库 + 强制密码加密</b>、<b>按 GitHub 协作者角色细分权限（所有者/编辑/只读）</b>、<b>📁 项目管理 v14：每个项目都有专属页面——内置三种模板（预充值收益 / 低买高卖 / 批量采购分销），新建项目可自由勾选功能模块（收支流水/采购/库存/销售/检索），看板与快捷操作随之变化，功能组合可存为自定义模板</b>、<b>预充值项目只记流水看净收益；低买高卖含采购→库存→出库→销售→检索全链路（按批次实际成本结转、运费计入成本、闲鱼手续费按费率自动算可改）</b>、<b>跨项目库存挪用：一次配置库存来源，出库自动优先用对方项目的货，成本划归本项目并在对方生成「调拨出库」留痕，两边对应记录免手填</b>、<b>项目内充值/采购/销售/自用等全部资金流水自动同步总账本流水并带项目标签</b>、<b>库存点击查每笔入库、产品库跨项目复用、买入价可改</b>、<b>充值/收益账户名称可自定义（直接输入即自动建账户），流水并入对应产品明细查看</b>、<b>项目各模块界面与按钮优化；导出 JSON 再导入新APP自动重建项目/产品/账户并恢复默认值</b>、<b>检索面板新增看板式汇总统计（所选项目的投入/收入/毛利/成本/充值/收益/净额一键汇总，筛选即刷新），检索与设置面板画面按钮全面优化</b>、<b>记账支付方式可自选（支付宝/微信/某行银行卡/信用卡，默认带出上次、新名称自动记住并跨设备同步），明细可反查支付方式；公共产品库改为卡片网格＋统计＋快捷按钮</b>、<b>统一智能录入（文字/语音一句话多笔，自动识别带货/采购/充值并录入项目管理）</b>、<b>语音识别（安卓系统语音 + 浏览器语音降级）</b>、四种录入模式、分摊双口径、自定义分类、数据分析与建议、黄金持仓盈亏与买卖记录、金价联网实时更新、<b>CSV 导入导出</b>、<b>清空支持「含云端删除 / 仅清空本机」两种</b>。<b>导出 ledger.json 与本地APP双向兼容</b>。本地优先、多端合并、提交可回溯。</div>
     <button class="btn danger" id="btnReset" style="margin-top:12px">清空当前账本（含云端同步删除）</button>
     <button class="btn ghost" id="btnResetLocal" style="margin-top:8px">仅清空本机（保留 GitHub 数据）</button>
     <button class="btn ghost hidden" id="btnResumeSync" style="margin-top:8px">恢复本账本同步</button>
@@ -727,38 +717,12 @@
 <input type="file" id="importFile" accept=".json,application/json" class="hidden">
 <input type="file" id="importCfgFile" accept=".json,application/json" class="hidden">
 
-<script src="js/compat.js?v=16.14"></script>
-<script src="js/store.js?v=16.14"></script>
-<script src="js/sync.js?v=16.14"></script>
-<script src="js/crypto.js?v=16.14"></script>
-<script src="js/extract.js?v=16.14"></script>
-<script src="js/pm.js?v=16.14"></script>
-<script src="js/app.js?v=16.14"></script>
-<!-- v16.14：部署完整性自检——若 index.html 是新版但 js 还是旧文件（只传了首页没传 js/），
-     立刻在页面顶部亮红条提示，避免"界面是新的、功能却是旧的"的隐形故障。 -->
-<script>
-(function () {
-  try {
-    var problems = [];
-    if (typeof window.Store === 'undefined') problems.push('js/store.js 未加载');
-    if (typeof window.Sync === 'undefined') problems.push('js/sync.js 未加载');
-    if (!window.Sync || typeof window.Sync.deleteBookRemote !== 'function') problems.push('js/sync.js 是旧版（缺少 v16.11 云端删除）');
-    if (!window.Sync || typeof window.Sync.pruneTreeEntries !== 'function') problems.push('js/sync.js 是旧版（缺少 v16.11 竞态重试）');
-    if (!window.Store || typeof window.Store.getTombstones !== 'function') problems.push('js/store.js 是旧版（缺少 v16.9 墓碑）');
-    var ci = document.getElementById('cfgInterval');
-    if (!ci || ci.tagName !== 'INPUT') problems.push('index.html 与 js 版本不符（同步间隔控件应为输入框）');
-    if (!document.getElementById('btnManualSync')) problems.push('index.html 是旧版（缺少手动同步按钮）');
-    var cls = document.querySelector('link[href*="style.css"]');
-    if (!cls || cls.href.indexOf('v=16.14') < 0) problems.push('index.html 是旧版（资源未带 v16.14 版本号）');
-    if (problems.length) {
-      var bar = document.createElement('div');
-      bar.style.cssText = 'position:fixed;left:0;right:0;top:0;z-index:99999;background:#b91c1c;color:#fff;padding:10px 14px;font-size:14px;line-height:1.5;box-shadow:0 2px 8px rgba(0,0,0,.3)';
-      bar.innerHTML = '<b>⚠ 网页文件没传全，功能可能是旧版！</b><br>检测到：' + problems.join('；') +
-        '<br>请把「网页外壳-传公开仓库」里的【全部文件】（尤其 js/ 子目录）重新上传覆盖到公开仓库，再强制刷新。';
-      document.body.insertBefore(bar, document.body.firstChild);
-    }
-  } catch (e) { /* 自检失败不影响主程序 */ }
-})();
-</script>
+<script src="js/compat.js"></script>
+<script src="js/store.js"></script>
+<script src="js/sync.js"></script>
+<script src="js/crypto.js"></script>
+<script src="js/extract.js"></script>
+<script src="js/pm.js"></script>
+<script src="js/app.js"></script>
 </body>
 </html>
