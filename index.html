@@ -1,17 +1,40 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
+<script>
+/* v16.16 单文件版启动清理：干掉旧多文件版残留的 Service Worker 与旧缓存，
+   否则旧 SW 会拦截请求、用缓存里的旧 index.html/js 覆盖新页面，造成"上传了却没变化"。只清理一次。 */
+(function(){
+  try {
+    if (sessionStorage.getItem('__qledger_purged') === '1') return;
+    sessionStorage.setItem('__qledger_purged', '1');
+    var needReload = false; var jobs = [];
+    if ('serviceWorker' in navigator) {
+      jobs.push(navigator.serviceWorker.getRegistrations().then(function(rs){
+        rs.forEach(function(r){ needReload = true; return r.unregister(); });
+      }).catch(function(){}));
+    }
+    if (window.caches && caches.keys) {
+      jobs.push(caches.keys().then(function(keys){
+        return Promise.all(keys.map(function(k){ needReload = true; return caches.delete(k); }));
+      }).catch(function(){}));
+    }
+    Promise.all(jobs).then(function(){ if (needReload) setTimeout(function(){ location.reload(true); }, 300); });
+  } catch(e) {}
+})();
+</script>
+
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#2563eb">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="轻账本">
-<title>轻账本 · GitHub 同步版 v16.15</title>
+<title>轻账本 · GitHub 同步版 v16.16</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 64 64%27%3E%3Crect width=%2764%27 height=%2764%27 rx=%2714%27 fill=%27%235b8def%27/%3E%3Ctext x=%2732%27 y=%2744%27 font-size=%2736%27 text-anchor=%27middle%27 fill=%27white%27%3E%26%23x7A3F%3B%3C/text%3E%3C/svg%3E" type="image/svg+xml">
 <!-- 单文件版：manifest 为可选，内联图标已满足安装需求 -->
 <style>
-/* css/style.css?v=16.15 内联 v16.15 */
+/* css/style.css?v=16.16 内联 */
 /* 轻账本 · 移动端优先样式 */
 :root {
   --primary: #2563eb;
@@ -1623,7 +1646,7 @@ body.pm-dark .pp-line b, body.pm-dark .pp-name { color: #e8e8ee; }
 
   <div class="card">
     <h2>关于</h2>
-    <div class="muted">轻账本 · GitHub 同步版 <b>v16.15</b>（<b>v16.15：修复设置页「仓库私有✓ · 你的角色」处角色徽章显示成原始 HTML 文本的问题；同步选项等其余功能与安卓完全一致</b>；<b>v16.12：删除账本报"Update is not a fast forward"已修复——自动重读最新引用重试最多 3 次；旧版占位路径 books/新账本ID 账本删除时额外警示；一键部署脚本升级（自动找目录、只传有变化的文件）</b>；<b>v16.11：删除账本连根拔起——账本内所有数据（本机 + 其他设备 + GitHub 云端目录）一次性全部删除，云端单次提交完成可回溯，云端删除失败可降级；设置页新增「⟳ 立即同步」手动按钮；同步间隔自由输入任意秒数（15~86400 秒）+ 五个快捷档，即改即存</b>；<b>v16.10：自动同步开关即改即存——拨到关闭立即生效，关闭后定时检查/切回前台/网络恢复全部静默，仅手动同步与操作后推送仍执行</b>；<b>v16.9 同步静默化：本地无变化不推送、云端无变化不刷新，GitHub 提交历史不再空转；删除加密账本必须验证密码</b>；v16.6 电脑端自动切换桌面排版）　多账本、<b>个人账本统一注册表 v16.4（所有账本含个人账本都进同一注册表，新设备填主仓库+Token 即可一次查回全部账本并直接同步；隐私靠强制加密——账本内容 AES-256-GCM 加密、密码不上传不落地，别人即使看到账本条目、读到密文文件也无法解密导出明文）</b>、<b>强制私有仓库 + 强制密码加密</b>、<b>按 GitHub 协作者角色细分权限（所有者/编辑/只读）</b>、<b>📁 项目管理 v14：每个项目都有专属页面——内置三种模板（预充值收益 / 低买高卖 / 批量采购分销），新建项目可自由勾选功能模块（收支流水/采购/库存/销售/检索），看板与快捷操作随之变化，功能组合可存为自定义模板</b>、<b>预充值项目只记流水看净收益；低买高卖含采购→库存→出库→销售→检索全链路（按批次实际成本结转、运费计入成本、闲鱼手续费按费率自动算可改）</b>、<b>跨项目库存挪用：一次配置库存来源，出库自动优先用对方项目的货，成本划归本项目并在对方生成「调拨出库」留痕，两边对应记录免手填</b>、<b>项目内充值/采购/销售/自用等全部资金流水自动同步总账本流水并带项目标签</b>、<b>库存点击查每笔入库、产品库跨项目复用、买入价可改</b>、<b>充值/收益账户名称可自定义（直接输入即自动建账户），流水并入对应产品明细查看</b>、<b>项目各模块界面与按钮优化；导出 JSON 再导入新APP自动重建项目/产品/账户并恢复默认值</b>、<b>检索面板新增看板式汇总统计（所选项目的投入/收入/毛利/成本/充值/收益/净额一键汇总，筛选即刷新），检索与设置面板画面按钮全面优化</b>、<b>记账支付方式可自选（支付宝/微信/某行银行卡/信用卡，默认带出上次、新名称自动记住并跨设备同步），明细可反查支付方式；公共产品库改为卡片网格＋统计＋快捷按钮</b>、<b>统一智能录入（文字/语音一句话多笔，自动识别带货/采购/充值并录入项目管理）</b>、<b>语音识别（安卓系统语音 + 浏览器语音降级）</b>、四种录入模式、分摊双口径、自定义分类、数据分析与建议、黄金持仓盈亏与买卖记录、金价联网实时更新、<b>CSV 导入导出</b>、<b>清空支持「含云端删除 / 仅清空本机」两种</b>。<b>导出 ledger.json 与本地APP双向兼容</b>。本地优先、多端合并、提交可回溯。</div>
+    <div class="muted">轻账本 · GitHub 同步版 <b>v16.16</b>（<b>v16.16：修复设置页「仓库私有✓ · 你的角色」处角色徽章显示成原始 HTML 文本的问题；同步选项等其余功能与安卓完全一致</b>；<b>v16.12：删除账本报"Update is not a fast forward"已修复——自动重读最新引用重试最多 3 次；旧版占位路径 books/新账本ID 账本删除时额外警示；一键部署脚本升级（自动找目录、只传有变化的文件）</b>；<b>v16.11：删除账本连根拔起——账本内所有数据（本机 + 其他设备 + GitHub 云端目录）一次性全部删除，云端单次提交完成可回溯，云端删除失败可降级；设置页新增「⟳ 立即同步」手动按钮；同步间隔自由输入任意秒数（15~86400 秒）+ 五个快捷档，即改即存</b>；<b>v16.10：自动同步开关即改即存——拨到关闭立即生效，关闭后定时检查/切回前台/网络恢复全部静默，仅手动同步与操作后推送仍执行</b>；<b>v16.9 同步静默化：本地无变化不推送、云端无变化不刷新，GitHub 提交历史不再空转；删除加密账本必须验证密码</b>；v16.6 电脑端自动切换桌面排版）　多账本、<b>个人账本统一注册表 v16.4（所有账本含个人账本都进同一注册表，新设备填主仓库+Token 即可一次查回全部账本并直接同步；隐私靠强制加密——账本内容 AES-256-GCM 加密、密码不上传不落地，别人即使看到账本条目、读到密文文件也无法解密导出明文）</b>、<b>强制私有仓库 + 强制密码加密</b>、<b>按 GitHub 协作者角色细分权限（所有者/编辑/只读）</b>、<b>📁 项目管理 v14：每个项目都有专属页面——内置三种模板（预充值收益 / 低买高卖 / 批量采购分销），新建项目可自由勾选功能模块（收支流水/采购/库存/销售/检索），看板与快捷操作随之变化，功能组合可存为自定义模板</b>、<b>预充值项目只记流水看净收益；低买高卖含采购→库存→出库→销售→检索全链路（按批次实际成本结转、运费计入成本、闲鱼手续费按费率自动算可改）</b>、<b>跨项目库存挪用：一次配置库存来源，出库自动优先用对方项目的货，成本划归本项目并在对方生成「调拨出库」留痕，两边对应记录免手填</b>、<b>项目内充值/采购/销售/自用等全部资金流水自动同步总账本流水并带项目标签</b>、<b>库存点击查每笔入库、产品库跨项目复用、买入价可改</b>、<b>充值/收益账户名称可自定义（直接输入即自动建账户），流水并入对应产品明细查看</b>、<b>项目各模块界面与按钮优化；导出 JSON 再导入新APP自动重建项目/产品/账户并恢复默认值</b>、<b>检索面板新增看板式汇总统计（所选项目的投入/收入/毛利/成本/充值/收益/净额一键汇总，筛选即刷新），检索与设置面板画面按钮全面优化</b>、<b>记账支付方式可自选（支付宝/微信/某行银行卡/信用卡，默认带出上次、新名称自动记住并跨设备同步），明细可反查支付方式；公共产品库改为卡片网格＋统计＋快捷按钮</b>、<b>统一智能录入（文字/语音一句话多笔，自动识别带货/采购/充值并录入项目管理）</b>、<b>语音识别（安卓系统语音 + 浏览器语音降级）</b>、四种录入模式、分摊双口径、自定义分类、数据分析与建议、黄金持仓盈亏与买卖记录、金价联网实时更新、<b>CSV 导入导出</b>、<b>清空支持「含云端删除 / 仅清空本机」两种</b>。<b>导出 ledger.json 与本地APP双向兼容</b>。本地优先、多端合并、提交可回溯。</div>
     <button class="btn danger" id="btnReset" style="margin-top:12px">清空当前账本（含云端同步删除）</button>
     <button class="btn ghost" id="btnResetLocal" style="margin-top:8px">仅清空本机（保留 GitHub 数据）</button>
     <button class="btn ghost hidden" id="btnResumeSync" style="margin-top:8px">恢复本账本同步</button>
@@ -1673,7 +1696,7 @@ body.pm-dark .pp-line b, body.pm-dark .pp-name { color: #e8e8ee; }
 <input type="file" id="importCfgFile" accept=".json,application/json" class="hidden">
 
 <script>
-/* js/compat.js 内联 v16.15 */
+/* js/compat.js 内联 */
 /* 轻账本 · 本地APP(qzb-p2p-v1) 双向兼容转换 (compat.js)
  * 目标：与本地「轻账本」APP 导出的单个 ledger.json 双向无损互通。
  * - 两边金额都以「分」存整数，直接透传，不做换算。
@@ -2040,7 +2063,7 @@ body.pm-dark .pp-line b, body.pm-dark .pp-name { color: #e8e8ee; }
 
 </script>
 <script>
-/* js/store.js 内联 v16.15 */
+/* js/store.js 内联 */
 /* ============================================================
  * 轻账本 · 本地数据层 (store.js)  v4 — 多账本
  * ------------------------------------------------------------
@@ -3537,7 +3560,7 @@ body.pm-dark .pp-line b, body.pm-dark .pp-name { color: #e8e8ee; }
 
 </script>
 <script>
-/* js/sync.js 内联 v16.15 */
+/* js/sync.js 内联 */
 /* ============================================================
  * 轻账本 · GitHub 同步层 (sync.js)  v4 — 多账本 + 注册表 + 加密
  * ------------------------------------------------------------
@@ -4181,7 +4204,7 @@ body.pm-dark .pp-line b, body.pm-dark .pp-name { color: #e8e8ee; }
 
 </script>
 <script>
-/* js/crypto.js 内联 v16.15 */
+/* js/crypto.js 内联 */
 /* ============================================================
  * 轻账本 · 账本加密模块 (crypto.js)
  * ------------------------------------------------------------
@@ -4291,7 +4314,7 @@ body.pm-dark .pp-line b, body.pm-dark .pp-name { color: #e8e8ee; }
 
 </script>
 <script>
-/* js/extract.js 内联 v16.15 */
+/* js/extract.js 内联 */
 /* ============================================================
  * 轻账本 · 智能提取引擎 (extract.js)
  * ------------------------------------------------------------
@@ -4598,7 +4621,7 @@ body.pm-dark .pp-line b, body.pm-dark .pp-name { color: #e8e8ee; }
 
 </script>
 <script>
-/* js/pm.js 内联 v16.15 */
+/* js/pm.js 内联 */
 /* ============================================================
  * 轻账本 · 项目管理引擎 (pm.js)  v9.0
  * ------------------------------------------------------------
@@ -5002,7 +5025,7 @@ body.pm-dark .pp-line b, body.pm-dark .pp-name { color: #e8e8ee; }
 
 </script>
 <script>
-/* js/app.js 内联 v16.15 */
+/* js/app.js 内联 */
 /* 轻账本 · 界面与交互 (app.js) v4 */
 (function () {
   'use strict';
@@ -8238,7 +8261,7 @@ body.pm-dark .pp-line b, body.pm-dark .pp-name { color: #e8e8ee; }
 })();
 
 </script>
-<!-- v16.15：部署完整性自检——若 index.html 是新版但 js 还是旧文件（只传了首页没传 js/），
+<!-- v16.16：部署完整性自检——若 index.html 是新版但 js 还是旧文件（只传了首页没传 js/），
      立刻在页面顶部亮红条提示，避免"界面是新的、功能却是旧的"的隐形故障。 -->
 <script>
 (function () {
@@ -8252,7 +8275,7 @@ body.pm-dark .pp-line b, body.pm-dark .pp-name { color: #e8e8ee; }
     var ci = document.getElementById('cfgInterval');
     if (!ci || ci.tagName !== 'INPUT') problems.push('index.html 与 js 版本不符（同步间隔控件应为输入框）');
     if (!document.getElementById('btnManualSync')) problems.push('index.html 是旧版（缺少手动同步按钮）');
-    /* 单文件版：CSS/JS 全内联，无外部 style.css 引用，跳过该检查 */
+    /* 单文件版：CSS/JS 全内联，跳过外部 resource 检查 */
     if (problems.length) {
       var bar = document.createElement('div');
       bar.style.cssText = 'position:fixed;left:0;right:0;top:0;z-index:99999;background:#b91c1c;color:#fff;padding:10px 14px;font-size:14px;line-height:1.5;box-shadow:0 2px 8px rgba(0,0,0,.3)';
