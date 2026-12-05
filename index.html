@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <script>
-/* v17.0 单文件版启动清理：干掉旧多文件版残留的 Service Worker 与旧缓存，
+/* v17.2 单文件版启动清理：干掉旧多文件版残留的 Service Worker 与旧缓存，
    否则旧 SW 会拦截请求、用缓存里的旧 index.html/js 覆盖新页面，造成"上传了却没变化"。只清理一次。 */
 (function(){
   try {
@@ -30,11 +30,11 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="轻账本">
-<title>轻账本 · GitHub 同步版 v17.0</title>
+<title>轻账本 · GitHub 同步版 v17.2</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 64 64%27%3E%3Crect width=%2764%27 height=%2764%27 rx=%2714%27 fill=%27%235b8def%27/%3E%3Ctext x=%2732%27 y=%2744%27 font-size=%2736%27 text-anchor=%27middle%27 fill=%27white%27%3E%26%23x7A3F%3B%3C/text%3E%3C/svg%3E" type="image/svg+xml">
 <!-- 单文件版：manifest 为可选，内联图标已满足安装需求 -->
 <style>
-/* css/style.css?v=17.0 内联 */
+/* css/style.css?v=17.2 内联 */
 /* 轻账本 · 移动端优先样式 */
 :root {
   --primary: #2563eb;
@@ -1646,7 +1646,7 @@ body.pm-dark .pp-line b, body.pm-dark .pp-name { color: #e8e8ee; }
 
   <div class="card">
     <h2>关于</h2>
-    <div class="muted">轻账本 · GitHub 同步版 <b>v17.0</b>（<b>v17.0：修复多台设备（安卓/苹果）密码不一致——验密改为以【云端账目数据能否解开】为准，输入原始密码即可自动纠正各设备被污染的密码校验器，一次输入永久统一；同步不再反复重置云端密码锁</b>；<b>v17：智能语音录入升级——自动解析中文日期（26年11月1日 / 上个月3号 / 上周三 / 1号补当月等），日期数字不再被误当金额，预付款充值=支出、收入/咸鱼卖=收入、采购=支出</b>；<b>v16.16：修复设置页「仓库私有✓ · 你的角色」处角色徽章显示成原始 HTML 文本的问题；同步选项等其余功能与安卓完全一致</b>；<b>v16.12：删除账本报"Update is not a fast forward"已修复——自动重读最新引用重试最多 3 次；旧版占位路径 books/新账本ID 账本删除时额外警示；一键部署脚本升级（自动找目录、只传有变化的文件）</b>；<b>v16.11：删除账本连根拔起——账本内所有数据（本机 + 其他设备 + GitHub 云端目录）一次性全部删除，云端单次提交完成可回溯，云端删除失败可降级；设置页新增「⟳ 立即同步」手动按钮；同步间隔自由输入任意秒数（15~86400 秒）+ 五个快捷档，即改即存</b>；<b>v16.10：自动同步开关即改即存——拨到关闭立即生效，关闭后定时检查/切回前台/网络恢复全部静默，仅手动同步与操作后推送仍执行</b>；<b>v16.9 同步静默化：本地无变化不推送、云端无变化不刷新，GitHub 提交历史不再空转；删除加密账本必须验证密码</b>；v16.6 电脑端自动切换桌面排版）　多账本、<b>个人账本统一注册表 v16.4（所有账本含个人账本都进同一注册表，新设备填主仓库+Token 即可一次查回全部账本并直接同步；隐私靠强制加密——账本内容 AES-256-GCM 加密、密码不上传不落地，别人即使看到账本条目、读到密文文件也无法解密导出明文）</b>、<b>强制私有仓库 + 强制密码加密</b>、<b>按 GitHub 协作者角色细分权限（所有者/编辑/只读）</b>、<b>📁 项目管理 v14：每个项目都有专属页面——内置三种模板（预充值收益 / 低买高卖 / 批量采购分销），新建项目可自由勾选功能模块（收支流水/采购/库存/销售/检索），看板与快捷操作随之变化，功能组合可存为自定义模板</b>、<b>预充值项目只记流水看净收益；低买高卖含采购→库存→出库→销售→检索全链路（按批次实际成本结转、运费计入成本、闲鱼手续费按费率自动算可改）</b>、<b>跨项目库存挪用：一次配置库存来源，出库自动优先用对方项目的货，成本划归本项目并在对方生成「调拨出库」留痕，两边对应记录免手填</b>、<b>项目内充值/采购/销售/自用等全部资金流水自动同步总账本流水并带项目标签</b>、<b>库存点击查每笔入库、产品库跨项目复用、买入价可改</b>、<b>充值/收益账户名称可自定义（直接输入即自动建账户），流水并入对应产品明细查看</b>、<b>项目各模块界面与按钮优化；导出 JSON 再导入新APP自动重建项目/产品/账户并恢复默认值</b>、<b>检索面板新增看板式汇总统计（所选项目的投入/收入/毛利/成本/充值/收益/净额一键汇总，筛选即刷新），检索与设置面板画面按钮全面优化</b>、<b>记账支付方式可自选（支付宝/微信/某行银行卡/信用卡，默认带出上次、新名称自动记住并跨设备同步），明细可反查支付方式；公共产品库改为卡片网格＋统计＋快捷按钮</b>、<b>统一智能录入（文字/语音一句话多笔，自动识别带货/采购/充值并录入项目管理）</b>、<b>语音识别（安卓系统语音 + 浏览器语音降级）</b>、四种录入模式、分摊双口径、自定义分类、数据分析与建议、黄金持仓盈亏与买卖记录、金价联网实时更新、<b>CSV 导入导出</b>、<b>清空支持「含云端删除 / 仅清空本机」两种</b>。<b>导出 ledger.json 与本地APP双向兼容</b>。本地优先、多端合并、提交可回溯。</div>
+    <div class="muted">轻账本 · GitHub 同步版 <b>v17.2</b>（<b>v17.2：修复「改密码后一直从未同步」的最后一道死锁——旧版本改过密码的账本，云端数据仍是旧密码加密、新密码无法解开，导致输新密码被误判"密码错误"进不去、同步永远跳过。现在输入新密码可正常进入，并自动把云端数据用新密码重新加密自愈，同步恢复；真密码错误仍被拒绝</b>；<b>v17.1：修复「改密码后同步卡死、界面一直显示从未同步」——改密码现在会把全部账目用新密码重新加密再上传，云端数据锁与密码校验器保持一致；同步时遇旧数据块自动用新密码重加密兜底；未解锁/旧密码解不开时安全拒绝，防止覆盖丢数据</b>；<b>v17.0：修复多台设备（安卓/苹果）密码不一致——验密改为以【云端账目数据能否解开】为准，输入原始密码即可自动纠正各设备被污染的密码校验器，一次输入永久统一；同步不再反复重置云端密码锁</b>；<b>v17：智能语音录入升级——自动解析中文日期（26年11月1日 / 上个月3号 / 上周三 / 1号补当月等），日期数字不再被误当金额，预付款充值=支出、收入/咸鱼卖=收入、采购=支出</b>；<b>v16.16：修复设置页「仓库私有✓ · 你的角色」处角色徽章显示成原始 HTML 文本的问题；同步选项等其余功能与安卓完全一致</b>；<b>v16.12：删除账本报"Update is not a fast forward"已修复——自动重读最新引用重试最多 3 次；旧版占位路径 books/新账本ID 账本删除时额外警示；一键部署脚本升级（自动找目录、只传有变化的文件）</b>；<b>v16.11：删除账本连根拔起——账本内所有数据（本机 + 其他设备 + GitHub 云端目录）一次性全部删除，云端单次提交完成可回溯，云端删除失败可降级；设置页新增「⟳ 立即同步」手动按钮；同步间隔自由输入任意秒数（15~86400 秒）+ 五个快捷档，即改即存</b>；<b>v16.10：自动同步开关即改即存——拨到关闭立即生效，关闭后定时检查/切回前台/网络恢复全部静默，仅手动同步与操作后推送仍执行</b>；<b>v16.9 同步静默化：本地无变化不推送、云端无变化不刷新，GitHub 提交历史不再空转；删除加密账本必须验证密码</b>；v16.6 电脑端自动切换桌面排版）　多账本、<b>个人账本统一注册表 v16.4（所有账本含个人账本都进同一注册表，新设备填主仓库+Token 即可一次查回全部账本并直接同步；隐私靠强制加密——账本内容 AES-256-GCM 加密、密码不上传不落地，别人即使看到账本条目、读到密文文件也无法解密导出明文）</b>、<b>强制私有仓库 + 强制密码加密</b>、<b>按 GitHub 协作者角色细分权限（所有者/编辑/只读）</b>、<b>📁 项目管理 v14：每个项目都有专属页面——内置三种模板（预充值收益 / 低买高卖 / 批量采购分销），新建项目可自由勾选功能模块（收支流水/采购/库存/销售/检索），看板与快捷操作随之变化，功能组合可存为自定义模板</b>、<b>预充值项目只记流水看净收益；低买高卖含采购→库存→出库→销售→检索全链路（按批次实际成本结转、运费计入成本、闲鱼手续费按费率自动算可改）</b>、<b>跨项目库存挪用：一次配置库存来源，出库自动优先用对方项目的货，成本划归本项目并在对方生成「调拨出库」留痕，两边对应记录免手填</b>、<b>项目内充值/采购/销售/自用等全部资金流水自动同步总账本流水并带项目标签</b>、<b>库存点击查每笔入库、产品库跨项目复用、买入价可改</b>、<b>充值/收益账户名称可自定义（直接输入即自动建账户），流水并入对应产品明细查看</b>、<b>项目各模块界面与按钮优化；导出 JSON 再导入新APP自动重建项目/产品/账户并恢复默认值</b>、<b>检索面板新增看板式汇总统计（所选项目的投入/收入/毛利/成本/充值/收益/净额一键汇总，筛选即刷新），检索与设置面板画面按钮全面优化</b>、<b>记账支付方式可自选（支付宝/微信/某行银行卡/信用卡，默认带出上次、新名称自动记住并跨设备同步），明细可反查支付方式；公共产品库改为卡片网格＋统计＋快捷按钮</b>、<b>统一智能录入（文字/语音一句话多笔，自动识别带货/采购/充值并录入项目管理）</b>、<b>语音识别（安卓系统语音 + 浏览器语音降级）</b>、四种录入模式、分摊双口径、自定义分类、数据分析与建议、黄金持仓盈亏与买卖记录、金价联网实时更新、<b>CSV 导入导出</b>、<b>清空支持「含云端删除 / 仅清空本机」两种</b>。<b>导出 ledger.json 与本地APP双向兼容</b>。本地优先、多端合并、提交可回溯。</div>
     <button class="btn danger" id="btnReset" style="margin-top:12px">清空当前账本（含云端同步删除）</button>
     <button class="btn ghost" id="btnResetLocal" style="margin-top:8px">仅清空本机（保留 GitHub 数据）</button>
     <button class="btn ghost hidden" id="btnResumeSync" style="margin-top:8px">恢复本账本同步</button>
@@ -3562,6 +3562,8 @@ body.pm-dark .pp-line b, body.pm-dark .pp-name { color: #e8e8ee; }
 <script>
 /* js/sync.js 内联 */
 
+
+
 /* ============================================================
  * 轻账本 · GitHub 同步层 (sync.js)  v4 — 多账本 + 注册表 + 加密
  * ------------------------------------------------------------
@@ -3707,8 +3709,29 @@ body.pm-dark .pp-line b, body.pm-dark .pp-name { color: #e8e8ee; }
           }
           return { ok: true };
         }
-        // 有加密数据块却都解不开 → 密码确实错误（权威判据，不受污染锁误判）
-        if (j.hasEncryptedData) return { ok: false, error: '密码不正确（无法解开云端账目数据）' };
+        // v17.2：数据密文解不开，但可能是【存量改密码账本】——校验器已是新密码、数据块还停留在旧密码。
+        // 此时若直接判"密码错误"，用户会永远进不去、账本无内存密码→同步永远跳过→"从未同步"死锁。
+        // 判定办法：查 verifier（本地优先、其次云端），能解开输入密码 = 用户当下的合法密码，放行并在
+        // 后台把云端数据块用该密码重加密自愈；verifier 也解不开 = 真密码错误，拒绝（不误伤）。
+        if (j.hasEncryptedData) {
+          let vfy = book.verifier || null;
+          if (!vfy) {
+            try {
+              const mf = j.manifest || await fetchFile(basePath(ctx) + '/manifest.json', ctx);
+              vfy = mf && mf.data && mf.data.verifier ? mf.data.verifier : null;
+            } catch (_) {}
+          }
+          let verifierOk = false;
+          if (vfy) { try { verifierOk = await Crypto2.verifyPassword(vfy, pwd); } catch (_) {} }
+          if (verifierOk) {
+            // 合法密码，但云端块仍是旧密码加密 → 放行。进入后 syncBook 的逐块兜底自愈
+            // 会用当前密码重推解不开的块（见 syncBook 中 remoteUnreadable 分支），并校正校验器。
+            const good = await Crypto2.makeVerifier(pwd);
+            try { await Store.updateBook(book.id, { verifier: good }); book.verifier = good; } catch (_) {}
+            return { ok: true, legacyRekey: true };
+          }
+          return { ok: false, error: '密码不正确（无法解开云端账目数据）' };
+        }
         // 无加密数据块（空账本/纯本机）→ 落到下方 verifier 回退
       } catch (_) { /* 网络异常 → 回退 verifier */ }
     }
@@ -4128,15 +4151,24 @@ body.pm-dark .pp-line b, body.pm-dark .pp-name { color: #e8e8ee; }
         const remote = await fetchFile(fp, ctx);
         let blockSha = remote ? remote.sha : (blocks[k] && blocks[k].sha) || null;
 
+        // v17.1：尝试用当前密码解云端块；解不开可能是"刚改密码、块还是旧密码"的中间态。
+        // 此时不中断同步，而是把该块当作"需要重加密覆盖"，用本地全量明文以新密码重推。
+        let remotePlain = null;
+        let remoteUnreadable = false;
         if (remote && remote.data) {
-          const plain = await decryptPart(remote.data, book);
-          if (plain) await Store.mergeRemotePartsApply(plain, cfg, book.id);
+          try {
+            remotePlain = await decryptPart(remote.data, book);
+          } catch (e) {
+            remoteUnreadable = true;
+          }
+          if (remotePlain) await Store.mergeRemotePartsApply(remotePlain, cfg, book.id);
         }
 
         const mergedPart = Store.exportParts(await Store.getLedgerOf(book.id))[k];
-        const remoteJson = remote && remote.data ? stableJson(await decryptPart(remote.data, book).catch(() => null)) : '';
+        const remoteJson = remoteUnreadable ? null : (remote && remote.data ? stableJson(remotePlain) : '');
         const localJson = stableJson(mergedPart);
-        const needPush = !remote || remoteJson !== localJson;
+        // 解不开的块强制视为需要推送（用新密码重加密覆盖）
+        const needPush = remoteUnreadable || !remote || remoteJson !== localJson;
 
         // 只读角色：仅拉取合并到本地，绝不推送（本地改动只本机保留，界面会提示无上传权限）
         if (needPush && readOnly) {
@@ -4214,6 +4246,104 @@ body.pm-dark .pp-line b, body.pm-dark .pp-name { color: #e8e8ee; }
     }
   }
 
+  // ================= v17.1 改密码：整本重新加密 =================
+  // 旧版改密码只换 verifier、不重加密数据块 → 新密码解不开旧块 → 同步永久卡死（"从未同步"）。
+  // 正确流程：① 用【当前内存里的旧密码】拉取并合并云端所有块（拿到最新全量明文）
+  //          ② 用【新密码】把本地全量明文重新加密并推送所有块
+  //          ③ 用新密码生成 verifier 写进 manifest
+  // 调用方必须在 rekey 成功后再 setBookPassword(newPwd)，确保步骤①能用旧密码解云端。
+  async function rekeyBook(bookId, newPwd) {
+    const cfg = await Store.getConfig();
+    const book = await Store.getBook(bookId);
+    if (!book) return { ok: false, error: '账本不存在' };
+    if (!book.encrypted) return { ok: false, error: '账本未加密，无需重加密' };
+    if (!newPwd || String(newPwd).length < 4) return { ok: false, error: '新密码至少 4 位' };
+    const ctx = ctxForBook(cfg, book);
+    if (!(ctx.github.owner && ctx.github.repo && ctx.github.token)) {
+      return { ok: false, error: '该账本未配置仓库，无法重加密云端', offline: true };
+    }
+    if (!navigator.onLine) return { ok: false, error: '离线，请联网后再改密码', offline: true };
+    // 防护1：内存必须已有旧密码（用户须先解锁进入账本再改密码），否则无法解云端旧块合并，
+    // 直接重推本地明文会覆盖掉云端其它设备的改动 → 拒绝，避免数据丢失。
+    if (!Store.hasBookPassword(book.id)) {
+      return { ok: false, error: '请先用当前密码解锁进入该账本，再修改密码（否则无法安全迁移云端数据）' };
+    }
+    const bp = basePath(ctx);
+
+    try {
+      // ① 拉取云端 manifest + 所有块，用当前旧密码解密合并到本地（拿到最新全量明文）
+      const manifest = await fetchFile(bp + '/manifest.json', ctx);
+      const mfData = manifest && manifest.data ? manifest.data : {};
+      const blocks = mfData.blocks || {};
+      let decryptedAny = 0, encCount = 0;
+      for (const k of Object.keys(blocks)) {
+        try {
+          const f = await fetchFile(bp + '/' + k + '.json', ctx);
+          if (f && f.data && f.data.__enc === 1) encCount++;
+          if (f && f.data) {
+            const plain = await decryptPart(f.data, book); // 用内存旧密码
+            if (plain && typeof plain === 'object') {
+              decryptedAny++;
+              await Store.mergeRemotePartsApply(plain, cfg, book.id);
+            }
+          }
+        } catch (e) {
+          // 单块用旧密码解不开：跳过该块合并（可能是损坏或被污染的块），不中断整本 rekey
+        }
+      }
+      // 防护2：云端有加密块但旧密码一个都解不开 → 旧密码不对/账本已被另一套密码改过，
+      // 此时用本地明文覆盖会丢数据。拒绝并提示用原始密码解锁后再改。
+      if (encCount > 0 && decryptedAny === 0) {
+        return { ok: false, error: '当前密码无法解开云端账目（可能账本已被其它设备改过密码）。请用原始密码解锁同步后，再修改密码。' };
+      }
+
+      // ② 用新密码把本地全量明文重新加密并推送所有块
+      const parts = Store.exportParts(await Store.getLedgerOf(book.id));
+      const newBlocks = {};
+      for (const k of Object.keys(parts)) {
+        const fp = bp + '/' + k + '.json';
+        const payload = await Crypto2.encrypt(parts[k], newPwd); // 显式用新密码
+        let sha = null;
+        const remote = await fetchFile(fp, ctx);
+        if (remote) sha = remote.sha;
+        let pushed = false;
+        for (let round = 0; round < 4; round++) {
+          try {
+            const wr = await writeFile(fp, ctx, payload, sha, '更换账本密码 · 重新加密 ' + k);
+            sha = wr.data.content.sha; pushed = true;
+            break;
+          } catch (e) {
+            if (e.code === 409) { const fresh = await fetchFile(fp, ctx); sha = fresh ? fresh.sha : null; continue; }
+            throw e;
+          }
+        }
+        if (!pushed) throw new Error('块 ' + k + ' 重加密推送失败');
+        newBlocks[k] = { sha, updatedAt: parts[k].updatedAt };
+      }
+
+      // ③ 写新 verifier 到 manifest（显式用新密码生成）
+      const verifier = await Crypto2.makeVerifier(newPwd);
+      const mf = makeManifest(ctx, newBlocks, book);
+      mf.encrypted = true; mf.verifier = verifier;
+      const freshMf = await fetchFile(bp + '/manifest.json', ctx);
+      let mfSha = freshMf ? freshMf.sha : null;
+      for (let round = 0; round < 4; round++) {
+        try {
+          await writeFile(bp + '/manifest.json', ctx, mf, mfSha, '更换账本密码 · 更新校验器');
+          break;
+        } catch (e) {
+          if (e.code === 409) { const f = await fetchFile(bp + '/manifest.json', ctx); mfSha = f ? f.sha : null; continue; }
+          throw e;
+        }
+      }
+      // ④ 更新本地 verifier（内存密码由调用方在成功后 setBookPassword）
+      await Store.updateBook(book.id, { verifier });
+      return { ok: true, verifier, blocks: Object.keys(newBlocks) };
+    } catch (e) {
+      return { ok: false, error: e.message || String(e) };
+    }
+  }
+
   // ================= 总同步入口：注册表 + 所有账本 =================
   async function sync(options) {
     options = options || {};
@@ -4282,7 +4412,7 @@ body.pm-dark .pp-line b, body.pm-dark .pp-name { color: #e8e8ee; }
     // v8.0 隐私与权限
     checkRepoAccess, listCollaborators, ROLE, ROLE_LABEL,
     // v16.9 删除账本密码校验 / v17 密码权威判据
-    verifyBookPassword, judgePasswordByCloudData,
+    verifyBookPassword, judgePasswordByCloudData, rekeyBook,
     // v16.11 删除账本 → 云端数据一并删除
     deleteBookRemote, pruneTreeEntries
   };
@@ -5236,6 +5366,7 @@ body.pm-dark .pp-line b, body.pm-dark .pp-name { color: #e8e8ee; }
 </script>
 <script>
 /* js/app.js 内联 */
+
 /* 轻账本 · 界面与交互 (app.js) v4 */
 (function () {
   'use strict';
@@ -5614,10 +5745,14 @@ body.pm-dark .pp-line b, body.pm-dark .pp-name { color: #e8e8ee; }
           book = Store.newBook(Object.assign({}, patch, { id: draftId, createdBy: cfg.deviceId }));
           await Store.addBook(book);
         }
-        if (encrypted && newPwd) {
+        // v17.2：区分"新建账本"与"给已有账本改密码"
+        // - 新建：直接把新密码设为内存密码 + 写 verifier（云端本来就是空的，无旧块需重加密）
+        // - 改密码：必须先 rekeyBook（用内存里的旧密码拉全量→新密码重加密推云端→写新 verifier），
+        //   成功后再切内存密码。若这里提前 setBookPassword(newPwd)，rekey 第一步就解不开云端旧块。
+        const isChangePwd = !!(exist && exist.encrypted && newPwd);
+        if (encrypted && newPwd && !isChangePwd) {
           Store.setBookPassword(book.id, newPwd);
-          // v16.14：verifier 必须持久化进账本元数据，否则刷新/换设备后本地无法验密，
-          // 只能依赖远程 manifest（离线就锁死，或旧逻辑干脆放行=密码形同虚设）
+          // v16.14：verifier 必须持久化进账本元数据，否则刷新/换设备后本地无法验密
           if (verifier) { book.verifier = verifier; await Store.updateBook(book.id, { verifier }); }
         }
         if (!exist) { await Store.switchBook(book.id); cfg = await Store.getConfig(); activeBook = book; ledger = await Store.getLedger(); refreshHeader(); }
@@ -5626,8 +5761,24 @@ body.pm-dark .pp-line b, body.pm-dark .pp-name { color: #e8e8ee; }
         // 2) 本地已完成 → 立即给成功反馈并关闭弹窗（不等网络）
         closeModal(); toast(exist ? '✅ 账本已更新' : '✅ 账本已创建'); renderBooks();
 
-        // 3) 远程阶段（慢，网络）放后台，串行：先写 verifier 再触发同步，失败单独提示，不影响"已创建"
+        // 3) 远程阶段（慢，网络）放后台
         (async () => {
+          if (isChangePwd) {
+            // 改密码：先整本重新加密（此时内存还是旧密码），成功后才切新密码
+            toast('🔐 正在用新密码重新加密全部账目并上传…');
+            const rr = await Sync.rekeyBook(book.id, newPwd);
+            if (rr.ok) {
+              Store.setBookPassword(book.id, newPwd); // 成功后切内存密码
+              const nb = await Store.getBook(book.id);
+              if (nb) nb.verifier = rr.verifier;
+              if (activeBook && activeBook.id === book.id) activeBook = nb || activeBook;
+              toast('✅ 密码已修改，全部账目已用新密码重新加密并同步');
+              triggerSync(true);
+            } else {
+              toast('⚠ 密码已改但云端重新加密失败：' + (rr.error || '未知错误') + '。请联网后点「立即同步」，或重新进入编辑再保存一次。');
+            }
+            return;
+          }
           if (encrypted && newPwd && verifier) {
             try {
               const c = await Store.getConfig(); const ctx = Sync.ctxForBook(c, book);
@@ -8466,12 +8617,11 @@ body.pm-dark .pp-line b, body.pm-dark .pp-name { color: #e8e8ee; }
       promptBookPassword(activeBook, () => { refreshCurrentPage(); refreshHeader(); triggerSync(true); });
     }
     if (Sync.configured(cfg)) setTimeout(() => triggerSync(), 600);
-    /* 单文件版：跳过外部 SW 注册 */
+    if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
   })();
 })();
-
 </script>
-<!-- v17.0：部署完整性自检——若 index.html 是新版但 js 还是旧文件（只传了首页没传 js/），
+<!-- v17.2：部署完整性自检——若 index.html 是新版但 js 还是旧文件（只传了首页没传 js/），
      立刻在页面顶部亮红条提示，避免"界面是新的、功能却是旧的"的隐形故障。 -->
 <script>
 (function () {
