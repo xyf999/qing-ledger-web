@@ -77,7 +77,8 @@ button { cursor: pointer; }
 .btn.ghost { background: #eef1f6; color: var(--text); }
 .btn.danger { background: #fee2e2; color: var(--danger); }
 .btn.small { width: auto; padding: 8px 12px; font-size: 13px; }
-.btn-row { display: flex; gap: 10px; }
+.btn-row { display: flex; gap: 10px; flex-wrap: wrap; }
+.btn-row > .btn { flex: 0 0 auto; min-width: 0; }
 
 /* 汇总卡 */
 .summary { background: linear-gradient(135deg, var(--primary), #4f76e8); color: #fff; }
@@ -745,6 +746,18 @@ body.pm-large .hint, body.pm-large .field, body.pm-large .pm-row { font-size: 15
 .pm-quick-btn.q-purchase { border-color: #d5d0ff; background: linear-gradient(150deg, #fff, #f4f2ff); }
 .pm-quick-btn.q-sale { border-color: #f5c9d6; background: linear-gradient(150deg, #fff, #fff4f7); color: #b1355a; }
 .pm-quick-btn.q-selfuse { border-color: #cfe3f7; background: linear-gradient(150deg, #fff, #f2f8ff); color: #2a6396; }
+/* v17.5 预充值消耗 / 销售额快捷按钮 */
+.pm-quick-btn.q-appconsume { border-color: #ffcfae; background: linear-gradient(150deg, #fff, #fff4ea); color: #b3541a; }
+.pm-quick-btn.q-appsale { border-color: #b8e0d0; background: linear-gradient(150deg, #fff, #eefaf4); color: #12724a; }
+/* v17.5 行内 修改/作废 操作按钮 */
+.pm-row-actions { float: right; display: inline-flex; gap: 6px; }
+.pm-row-actions button { border: 1px solid var(--line); background: #fff; color: var(--primary); border-radius: 6px; font-size: 11px; padding: 2px 8px; cursor: pointer; }
+.pm-row-actions button:hover { background: var(--primary); color: #fff; }
+/* v17.5 产品固定单价多行 */
+.pm-price-row { display: flex; gap: 6px; align-items: center; margin-bottom: 6px; }
+.pm-price-row .pp-label { flex: 1; }
+.pm-price-row .pp-price { width: 110px; }
+.pm-price-row .pp-del { flex: 0 0 auto; }
 /* 项目列表入口图标 */
 .pm-entry-icon { display: inline-grid; place-items: center; width: 26px; height: 26px; border-radius: 8px; background: #ede9fe; margin-right: 6px; vertical-align: middle; font-size: 15px; }
 /* 产品明细账户分组小计 */
@@ -808,6 +821,40 @@ body.pm-dark #pmSearchStats .pm-stats > div { background: #32323e; border-color:
 body.pm-dark .pm-switch-row { background: #32323e; border-color: #4a4560; }
 body.pm-dark .pm-config-card .field label, body.pm-dark .pm-search-card .field label { color: #b9aef5; }
 
+/* ===== v17.4 设置页：可折叠说明 / 关于 ===== */
+.setting-details, .about-history { margin: 8px 0; }
+.setting-details > summary, .about-history > summary {
+  cursor: pointer; font-size: 12px; color: var(--primary, #5b4fe9); font-weight: 600;
+  padding: 6px 0; list-style: none; user-select: none;
+}
+.setting-details > summary::-webkit-details-marker, .about-history > summary::-webkit-details-marker { display: none; }
+.setting-details > summary::before, .about-history > summary::before {
+  content: '▸ '; display: inline-block; transition: transform .15s;
+}
+.setting-details[open] > summary::before, .about-history[open] > summary::before { content: '▾ '; }
+.about-brief { font-size: 13px; color: var(--text); margin-bottom: 2px; }
+.about-history .muted { max-height: 320px; overflow: auto; }
+
+/* ===== v17.4 空账本引导条 ===== */
+.empty-book-guide {
+  margin: 12px 12px 0; padding: 14px; border-radius: var(--radius);
+  background: linear-gradient(135deg, #fff7ed, #fef3c7);
+  border: 1px solid #fcd34d; box-shadow: var(--shadow);
+}
+.empty-book-guide .ebg-title { font-weight: 700; font-size: 15px; color: #92400e; margin-bottom: 6px; }
+.empty-book-guide .ebg-desc { font-size: 12px; color: #78350f; line-height: 1.7; margin-bottom: 10px; }
+.empty-book-guide .btn-row { flex-wrap: wrap; }
+
+/* ===== v17.3 支付方式管理（设置页） ===== */
+.pm-manage-list { display: flex; flex-direction: column; gap: 6px; }
+.pm-manage-item {
+  display: flex; align-items: center; gap: 8px; padding: 7px 10px;
+  border: 1px solid var(--border); border-radius: 9px; background: #fafbfd;
+}
+.pm-manage-item .pm-name { flex: 1; font-weight: 600; word-break: break-all; }
+.pm-manage-item input.pm-edit { flex: 1; min-width: 0; }
+.pm-manage-empty { color: var(--muted); font-size: 13px; padding: 8px 0; }
+
 /* ===== v16.0 支付方式自选 + 公共产品库美化 ===== */
 /* 支付方式快捷 chips */
 .pm-pay-chips { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 8px; }
@@ -857,3 +904,82 @@ body.pm-dark .pm-pay-chip.on { background: var(--primary); color: #fff; }
 body.pm-dark .pm-prod-card { background: #262630; border-color: #4a4560; }
 body.pm-dark .pm-prod-stats > div { background: #32323e; border-color: #4a4560; }
 body.pm-dark .pp-line b, body.pm-dark .pp-name { color: #e8e8ee; }
+
+/* ============================================================
+   v16.6 响应式桌面布局：自动识别屏幕宽度，宽屏(>=900px)切换为桌面排版
+   手机 / 安卓 APP / iPhone PWA：视口 <900px，沿用上面的移动端样式，完全不变
+   电脑 / 平板横屏：视口 >=900px，启用下面的左侧导航 + 宽内容区排版
+   ============================================================ */
+@media (min-width: 900px) {
+  :root { --desk-side: 210px; --desk-max: 1120px; }
+
+  /* 页面容器：侧边栏贴左 + 内容区铺满右侧（避免居中容器与贴边侧栏割裂） */
+  html, body { height: 100%; }
+  body {
+    max-width: none; margin: 0;
+    padding-left: var(--desk-side);
+    background: var(--bg);
+  }
+
+  /* 顶栏：铺满内容区，内容再限宽居中 */
+  .topbar { padding: 14px 24px; border-radius: 0 0 14px 14px; }
+  .topbar-row, .topbar-subrow { max-width: var(--desk-max); margin: 0 auto; width: 100%; }
+  .topbar .logo { font-size: 20px; }
+
+  /* 底部 tabbar → 左侧竖排导航 */
+  .tabbar {
+    position: fixed; top: 0; bottom: 0; left: 0; right: auto;
+    transform: none; width: var(--desk-side); max-width: none;
+    flex-direction: column; justify-content: flex-start; gap: 4px;
+    padding: 18px 10px; border-top: 0; border-right: 1px solid var(--border);
+    background: #fff; box-shadow: 2px 0 16px rgba(30,45,80,.06);
+  }
+  .tabbar::before {
+    content: "▤ 轻账本"; display: block; font-size: 17px; font-weight: 800;
+    color: var(--primary); padding: 6px 12px 16px; letter-spacing: .5px;
+  }
+  .tabbar button {
+    flex: none; width: 100%; flex-direction: row; justify-content: flex-start;
+    gap: 12px; padding: 12px 14px; border-radius: 10px; font-size: 14px;
+  }
+  .tabbar button:hover { background: #f1f5f9; }
+  .tabbar button.active { background: #eef2ff; color: var(--primary); }
+  .tabbar .ic { font-size: 18px; width: 24px; text-align: center; }
+
+  /* 页面内容：限宽居中，去掉给底部导航预留的 84px 内边距 */
+  .page { max-width: var(--desk-max); margin: 0 auto; padding: 22px 26px 32px; }
+
+  /* 明细页：只看我的/查看全部 切换限宽，不铺满整行 */
+  .seg.seg-mine { max-width: 360px; }
+  /* 明细页：四宫格一行排开 */
+  .summary .stat-grid { grid-template-columns: repeat(4, 1fr); gap: 14px; }
+  .summary .stat-tile { padding: 18px; }
+  .summary .stat-tile .val { font-size: 22px; }
+
+  /* 筛选卡片：日期行与类型行在宽屏并排更紧凑 */
+  .filter-card .row { max-width: 100%; }
+
+  /* 卡片网格类内容在宽屏自动多列 */
+  .pm-prod-grid { grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); }
+
+  /* 悬浮按钮：贴内容区右下，不遮侧边栏 */
+  .fab, .fab-stack { right: 28px; bottom: 26px; }
+  .fab-stack { bottom: 26px; }
+
+  /* 弹窗：宽屏居中、圆角四边、更宽 */
+  .modal-mask { align-items: center; }
+  .modal { max-width: 620px; border-radius: 16px; max-height: 86vh; padding: 24px; }
+
+  /* toast 居中偏上，避免贴边 */
+  .toast { bottom: 32px; }
+
+  /* 智能录入底部弹窗在宽屏限宽居中 */
+  #aiSheet .sheet, .sheet { max-width: 620px; left: 50%; transform: translateX(-50%); border-radius: 16px 16px 0 0; }
+}
+
+/* 中等屏(600-899px，如平板竖屏)：仅放宽容器与四宫格，不挪导航，避免拥挤 */
+@media (min-width: 600px) and (max-width: 899px) {
+  body { max-width: 720px; }
+  .summary .stat-grid { grid-template-columns: repeat(4, 1fr); }
+  .modal { max-width: 640px; }
+}
