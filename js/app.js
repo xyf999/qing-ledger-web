@@ -23,6 +23,8 @@
   let selectedCategory = null;
   let atab = 'asset', loanFilter = 'lend';
   let mineFilter = 'mine'; // 明细页：mine=只看我的（本机创建），all=查看全部
+  // v17.5 项目流水显示偏好：默认不显示项目管理产生的流水，可勾选一起查看筛选。本机偏好，非业务数据。
+  let showProjectFlows = (() => { try { return localStorage.getItem('qing_show_project_flows') === '1'; } catch (e) { return false; } })();
   let aiMultiItems = [];   // 智能录入弹窗：解析出的多笔记录（可编辑）
   let syncTimer = null, toastTimer = null;
   // 分摊金额口径：personal=按个人份额，total=按全额（含他人分摊）。本机偏好。
@@ -46,6 +48,20 @@
 
   function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m])); }
   function toast(msg) { const el = $('toast'); el.textContent = msg; el.classList.add('show'); clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove('show'), 2800); }
+  // v17.4：无账本守卫——新设备/删光账本后不再有"幽灵账本"，写操作前先拦截并引导
+  async function requireBook() {
+    if (await Store.hasAnyBook()) return true;
+    toast('还没有账本：请到「设置 → 📚 我的账本」新建，或点「从 GitHub 恢复账本列表」');
+    go('settings');
+    setTimeout(() => { const b = $('bookEntryCard'); if (b) b.scrollIntoView({ behavior: 'smooth', block: 'center' }); }, 120);
+    return false;
+  }
+  // 空态引导条：无任何账本时显示，指向「新建账本」与「从 GitHub 恢复」
+  function renderEmptyBookGuide() {
+    const el = $('emptyBookGuide');
+    if (!el) return;
+    Store.hasAnyBook().then(has => { el.classList.toggle('hidden', has); });
+  }
   // v16.5：账本同名区分——同名账本在标题后追加"目录短标识"，避免多个"我的账本"无法分辨
   function bookTitle(b, books) {
     const nm = b.name || '未命名账本';
@@ -68,12 +84,20 @@
     'btnImport', 'btnImportCsv', 'btnImportCfg', 'btnNewBook', 'btnAddExpenseCat', 'btnAddIncomeCat'
   ]);
   document.addEventListener('click', e => {
-    if (!isReadOnly()) return;
     const t = e.target.closest('button, [data-del], [data-act]');
     if (!t) return;
     const id = t.id || '';
     const isWrite = WRITE_IDS.has(id) || t.hasAttribute('data-del') || (t.getAttribute('data-act') === 'edit');
     if (!isWrite) return;
+    // v16.14：加密账本未解锁 → 拦截一切增删改，并重新弹出解锁框。
+    // 这是覆盖所有录入入口的兜底：未解锁的账本绝不写入任何数据（那些数据也不会被同步）。
+    if (activeBook && activeBook.encrypted && !Store.hasBookPassword(activeBook.id)) {
+      e.stopPropagation(); e.preventDefault();
+      toast('🔒 该账本已加密且未解锁，请先输入正确密码');
+      if (!$('modalMask').classList.contains('show')) promptBookPassword(activeBook);
+      return;
+    }
+    if (!isReadOnly()) return;
     e.stopPropagation(); e.preventDefault();
     toast('你的角色是「只读」，无写入权限（由 GitHub 仓库权限决定）。如需修改请联系账本所有者。');
   }, true);
@@ -151,21 +175,36 @@
   }
   $('btnBookSwitch').onclick = openBookSwitcher;
   $('ledgerName').onclick = openBookSwitcher;
+  // v17.4 空态引导按钮
+  if ($('ebgNew')) $('ebgNew').onclick = () => { go('settings'); setTimeout(() => { const b = $('bookEntryCard'); if (b) b.scrollIntoView({ behavior: 'smooth', block: 'center' }); }, 120); };
+  if ($('ebgRestore')) $('ebgRestore').onclick = async () => {
+    go('settings');
+    const r = await Sync.restoreBooks();
+    toast(r.ok ? (r.found ? ('✅ 已恢复 ' + r.found + ' 个账本') : '主仓库暂无账本，请先新建并同步') : ('恢复失败：' + (r.error || '未知错误')));
+    if (r.ok && r.found) { await Store.switchBook((await Store.getBooks())[0].id); location.reload(); }
+  };
 
   async function doSwitchBook(id) {
+    const target = await Store.getBook(id);
+    if (!target) { toast('账本不存在'); return; }
+    // v16.14：加密账本必须先验密通过，才允许进入——取消或密码错误都留在原账本，绝不停在无密码的加密账本里
+    if (target.encrypted && !Store.hasBookPassword(target.id)) {
+      promptBookPassword(target, () => finishSwitchBook(id));
+      return;
+    }
+    await finishSwitchBook(id);
+  }
+  async function finishSwitchBook(id) {
     activeBook = await Store.switchBook(id);
     cfg = await Store.getConfig();
     ledger = await Store.getLedger();
     refreshHeader();
     closeModal();
     toast('已切换到「' + activeBook.name + '」');
-    // 加密账本若未解锁，提示输入密码
-    if (activeBook.encrypted && !Store.hasBookPassword(activeBook.id)) {
-      promptBookPassword(activeBook);
-    } else {
-      refreshCurrentPage();
-    }
+    refreshCurrentPage();
     refreshLocalClearNotice(); // 暂停标志是账本级，切换后需刷新
+    // 进入加密账本后本地如有待同步数据，立即后台补传
+    if (activeBook.encrypted && Store.hasBookPassword(activeBook.id)) triggerSync(true);
   }
   function refreshCurrentPage() {
     const active = document.querySelector('.page.active');
@@ -176,24 +215,29 @@
 
   function promptBookPassword(book, onUnlocked) {
     openModal(`<h3>🔒 解锁账本</h3>
-      <div class="hint">「${esc(book.name)}」已加密，请输入密码。密码只在本机内存使用，不会保存或上传。</div>
+      <div class="hint">「${esc(book.name)}」已加密，必须输入正确密码才能进入。密码只在本机内存使用，不会保存或上传。</div>
       <div class="field"><label>账本密码</label><input id="bkPwd" type="password" placeholder="输入密码"></div>
       <div id="bkPwdErr" class="status-line error hidden"><span class="dot"></span><span></span></div>
-      <div class="btn-row"><button class="btn ghost" id="bkCancel">取消</button><button class="btn" id="bkUnlock">解锁</button></div>`);
-    $('bkCancel').onclick = closeModal;
-    $('bkUnlock').onclick = async () => {
+      <div class="btn-row"><button class="btn ghost" id="bkCancel">取消（不进入）</button><button class="btn" id="bkUnlock">解锁并进入</button></div>`);
+    $('bkCancel').onclick = () => { closeModal(); toast('未解锁，未进入加密账本'); };
+    const doUnlock = async () => {
       const pwd = $('bkPwd').value;
       if (!pwd) { toast('请输入密码'); return; }
-      const verifier = await getRemoteVerifier(book);
-      if (verifier) {
-        const ok = await Crypto2.verifyPassword(verifier, pwd);
-        if (!ok) { $('bkPwdErr').classList.remove('hidden'); $('bkPwdErr').querySelector('span:last-child').textContent = '密码错误，请重试'; return; }
+      const btn = $('bkUnlock'); btn.disabled = true; btn.textContent = '校验中…';
+      // v16.14：统一走 verifyBookPassword——本地 verifier 优先，密码错一律拒绝，绝不"没有校验器就放行"
+      const v = await Sync.verifyBookPassword(book, pwd);
+      btn.disabled = false; btn.textContent = '解锁并进入';
+      if (!v.ok) {
+        $('bkPwdErr').classList.remove('hidden');
+        $('bkPwdErr').querySelector('span:last-child').textContent = v.error || '密码错误，请重试';
+        return;
       }
       Store.setBookPassword(book.id, pwd);
-      closeModal(); toast('已解锁');
+      closeModal(); toast('✅ 已解锁');
       if (onUnlocked) onUnlocked(); else refreshCurrentPage();
-      triggerSync(true);
     };
+    $('bkUnlock').onclick = doUnlock;
+    $('bkPwd').onkeydown = (e) => { if (e.key === 'Enter') doUnlock(); };
   }
   // 从远程 manifest 取 verifier（用于本地校验密码）
   async function getRemoteVerifier(book) {
@@ -242,6 +286,8 @@
     const cfgNow = cfg || {};
     const g = cfgNow.github || {};
     const b = exist || {};
+    // v16.7：新建时预生成真实账本 ID，避免把「新账本ID」占位符当成 basePath 存库
+    const draftId = Store.uuid();
     const defOwner = b.owner || g.owner || '';
     const defRepo = b.repo || g.repo || '';
     openModal(`<h3>${exist ? '编辑账本' : '新建账本'}</h3>
@@ -260,7 +306,7 @@
         <div class="field"><label>Owner</label><input id="bkOwner" value="${esc(defOwner)}" placeholder="用户名"></div>
         <div class="field"><label>Repo</label><input id="bkRepo" value="${esc(defRepo)}" placeholder="私有仓库"></div>
       </div>
-      <div class="field"><label>仓库内目录 basePath</label><input id="bkPath" value="${esc(b.basePath || ('books/' + (b.id || '新账本ID')))}"><div class="muted" style="margin-top:3px">不同账本用不同目录即可隔离。所有账本都放同一个私有仓库，不同目录互不影响；账本内容强制加密。</div></div>
+      <div class="field"><label>仓库内目录 basePath</label><input id="bkPath" value="${esc(b.basePath || ('books/' + draftId))}"><div class="muted" style="margin-top:3px">自动生成唯一目录，不同账本互不干扰。所有账本放同一个私有仓库即可，账本内容强制加密。</div></div>
       <div class="field"><label>该账本专用 Token（可选，留空用全局）</label><input id="bkToken" type="password" placeholder="留空继承设置里的 Token"></div>
       <div class="hint" style="margin:6px 0">🔐 隐私策略要求所有账本必须加密，密码不上传，换设备需重新输入。</div>
       <div class="field"><label>密码加密（强制）</label><select id="bkEnc" disabled>
@@ -279,13 +325,45 @@
     };
     $('bkCancel').onclick = closeModal;
     if (exist) $('bkDelete').onclick = async () => {
-      if (!confirm('确定删除账本「' + exist.name + '」？本地该账本数据将被删除，GitHub 上的文件不会被删除。')) return;
+      // v16.9：加密账本删除前必须验证密码——密码不对不给删
+      if (exist.encrypted && !Store.hasBookPassword(exist.id)) {
+        const pwd = prompt('账本「' + exist.name + '」已加密。\n请输入账本密码以确认删除（密码不对将拒绝删除）：');
+        if (pwd === null) return;
+        const v = await Sync.verifyBookPassword(exist, pwd);
+        if (!v.ok) { toast('❌ 无法删除：' + v.error); return; }
+      }
+      // v16.11：删除语义升级——账本里的所有数据（本机 + 其他设备 + GitHub 云端）全部一起删除
+      // v16.12：旧版占位路径（books/新账本ID，v16.7 修复前创建）额外警示，防止误删共用目录
+      const bp = exist.basePath || '';
+      const legacy = /新账本ID/.test(bp);
+      let legacyWarn = '';
+      if (legacy) {
+        const same = (await Store.getBooks()).filter(x => x.id !== exist.id && (x.basePath || '') === bp);
+        legacyWarn = '\n· ⚠ 该账本云目录是旧版占位路径 ' + bp + '（v16.7 修复前创建）' +
+          (same.length ? '，另有 ' + same.length + ' 个账本共用同一目录——删除会连带清掉它们的云端数据！' : '，删除将清空该目录下的全部云端文件');
+      }
+      if (!confirm('⚠ 危险操作，请再次确认！\n\n删除账本「' + exist.name + '」将：\n· 从【本机与所有其他设备】移除该账本及其全部数据（对方同步后生效）\n· 删除 GitHub 仓库上的 ' + (bp || '') + '/ 目录下【全部数据文件】（一次提交完成，可在提交历史回溯找回）' + legacyWarn + '\n\n此操作不可撤销（仅可从 GitHub 提交历史手动找回），确定删除？')) return;
+      const delBtn = $('bkDelete');
+      delBtn.disabled = true; delBtn.textContent = '删除中…'; toast('正在删除账本与云端数据…');
+      // 1) 先删云端：整个目录一次提交删除
+      const rr = await Sync.deleteBookRemote(exist);
+      let remoteMsg = '';
+      if (!rr.ok) {
+        const goOn = confirm('云端数据删除失败：' + rr.error + '\n\n仍要从本机删除该账本吗？\n（云端文件将保留，可稍后在账本列表重试，或到仓库手动删除 ' + (exist.basePath || '') + ' 目录）');
+        if (!goOn) { delBtn.disabled = false; delBtn.textContent = '删除账本'; toast('已取消删除'); return; }
+        remoteMsg = '；⚠ 云端删除失败：' + rr.error;
+      }
+      // 2) 本地删除（写墓碑，注册表同步后其他设备也会移除）
       await Store.deleteBook(exist.id);
       const books = await Store.getBooks();
       const c = await Store.getConfig();
       if (c.activeBookId === exist.id && books.length) await Store.switchBook(books[0].id);
       cfg = await Store.getConfig(); activeBook = await Store.getActiveBook(); ledger = await Store.getLedger();
-      refreshHeader(); closeModal(); toast('账本已删除'); renderBooks();
+      refreshHeader(); closeModal(); renderEmptyBookGuide();
+      toast(rr.ok && rr.removed ? '✅ 账本已删除（云端共移除 ' + rr.removed + ' 个文件' + remoteMsg + '）' : '✅ 账本已删除' + remoteMsg);
+      renderBooks();
+      // 3) 立即推送墓碑，让其他设备尽快移除该账本
+      triggerSync(true);
     };
     $('bkSave').onclick = async () => {
       const saveBtn = $('bkSave');
@@ -296,6 +374,10 @@
       // 新建、或把未加密账本升级为加密时，必须设置密码；已加密账本留空则保持原密码
       const needPwd = !exist || !b.encrypted || !!newPwd;
       if (needPwd && newPwd.length < 4) { toast('请设置至少 4 位的加密密码'); return; }
+      // v16.7：仓库信息为空时明确提示（允许纯本地账本，但用户需知情）
+      const repoVal = $('bkRepo').value.trim();
+      const ownerVal = $('bkOwner').value.trim();
+      if (!ownerVal || !repoVal) toast('⚠ 未填 Owner/Repo，账本仅存本机、不会同步；如需同步请补全仓库信息');
 
       // v16.5：点完立即反馈，杜绝"创建过程没反应"
       const origText = saveBtn.textContent;
@@ -309,18 +391,24 @@
         const patch = {
           name, type: typeSel.value, shared: sharedSel.value === '1', encrypted,
           owner: $('bkOwner').value.trim(), repo: $('bkRepo').value.trim(),
-          basePath: $('bkPath').value.trim().replace(/^\/+|\/+$/g, '') || ('books/' + (exist ? exist.id : Store.uuid())),
+          basePath: $('bkPath').value.trim().replace(/^\/+|\/+$/g, '') || ('books/' + (exist ? exist.id : draftId)),
           token: $('bkToken').value.trim() || (exist ? exist.token : '')
         };
         let book;
         if (exist) { book = await Store.updateBook(exist.id, patch); }
         else {
-          book = Store.newBook(Object.assign({}, patch, { createdBy: cfg.deviceId }));
+          book = Store.newBook(Object.assign({}, patch, { id: draftId, createdBy: cfg.deviceId }));
           await Store.addBook(book);
         }
-        if (encrypted && newPwd) {
+        // v17.1：区分"新建账本"与"给已有账本改密码"
+        // - 新建：直接把新密码设为内存密码 + 写 verifier（云端本来就是空的，无旧块需重加密）
+        // - 改密码：必须先 rekeyBook（用内存里的旧密码拉全量→新密码重加密推云端→写新 verifier），
+        //   成功后再切内存密码。若这里提前 setBookPassword(newPwd)，rekey 第一步就解不开云端旧块。
+        const isChangePwd = !!(exist && exist.encrypted && newPwd);
+        if (encrypted && newPwd && !isChangePwd) {
           Store.setBookPassword(book.id, newPwd);
-          if (verifier) book._verifierPending = verifier;
+          // v16.14：verifier 必须持久化进账本元数据，否则刷新/换设备后本地无法验密
+          if (verifier) { book.verifier = verifier; await Store.updateBook(book.id, { verifier }); }
         }
         if (!exist) { await Store.switchBook(book.id); cfg = await Store.getConfig(); activeBook = book; ledger = await Store.getLedger(); refreshHeader(); }
         else if (activeBook && activeBook.id === book.id) { activeBook = book; refreshHeader(); }
@@ -328,8 +416,24 @@
         // 2) 本地已完成 → 立即给成功反馈并关闭弹窗（不等网络）
         closeModal(); toast(exist ? '✅ 账本已更新' : '✅ 账本已创建'); renderBooks();
 
-        // 3) 远程阶段（慢，网络）放后台，串行：先写 verifier 再触发同步，失败单独提示，不影响"已创建"
+        // 3) 远程阶段（慢，网络）放后台
         (async () => {
+          if (isChangePwd) {
+            // 改密码：先整本重新加密（此时内存还是旧密码），成功后才切新密码
+            toast('🔐 正在用新密码重新加密全部账目并上传…');
+            const rr = await Sync.rekeyBook(book.id, newPwd);
+            if (rr.ok) {
+              Store.setBookPassword(book.id, newPwd); // 成功后切内存密码
+              const nb = await Store.getBook(book.id);
+              if (nb) nb.verifier = rr.verifier;
+              if (activeBook && activeBook.id === book.id) activeBook = nb || activeBook;
+              toast('✅ 密码已修改，全部账目已用新密码重新加密并同步');
+              triggerSync(true);
+            } else {
+              toast('⚠ 密码已改但云端重新加密失败：' + (rr.error || '未知错误') + '。请联网后点「立即同步」，或重新进入编辑再保存一次。');
+            }
+            return;
+          }
           if (encrypted && newPwd && verifier) {
             try {
               const c = await Store.getConfig(); const ctx = Sync.ctxForBook(c, book);
@@ -339,7 +443,7 @@
               obj.encrypted = true; obj.verifier = verifier; obj.schemaVersion = Store.SCHEMA;
               await Sync.writeFile(bp + '/manifest.json', ctx, obj, mf ? mf.sha : null, '启用账本加密');
             } catch (e) {
-              toast('账本已创建，但远程加密校验器写入失败（联网同步时会重试）：' + (e && e.message ? e.message : String(e)));
+              toast('✅ 账本已建（本地可用）。远程同步暂失败：' + (e && e.message ? e.message : String(e)) + '。请核对设置里的仓库名/PAT 后点「同步」。');
             }
           }
           triggerSync(true);
@@ -525,6 +629,7 @@
   });
 
   $('btnSave').onclick = async () => {
+    if (!(await requireBook())) return;
     const amount = calcAmount();
     if (!isFinite(amount) || amount <= 0) { toast('请输入有效金额'); return; }
     const meta = { mode: inputMode };
@@ -547,26 +652,37 @@
       meta.splitTotal = Math.round(total * 100); meta.personalAmount = each;
       note = (note ? note + ' · ' : '') + `全额¥${total.toFixed(2)}·${people.length}人分摊，每人¥${(each / 100).toFixed(2)}`;
     }
-    // v16.0 支付方式：保存所选，并记住为上次选择（新名称自动加入候选，同步到所有设备）
+    // v16.7 记账 0 延迟：一次本地落盘（含记住支付方式），立即渲染明细，同步走后台，不阻塞前端
     let pmName = ($('paymentMethod')?.value || '').trim();
-    if (pmName) {
-      await Store.rememberPaymentMethod(pmName, cfg);
-      ledger = await Store.getLedger(); // 刷新内存，使下次进入默认带出上次选择
+    // 先即时反馈 + 清空输入，点击后立刻有反应
+    const saveBtn = $('btnSave'); const saveTxt = saveBtn ? saveBtn.textContent : '';
+    if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = '录入中…'; }
+    try {
+      await Store.addRecord({
+        type: currentType, amount, category: $('category').value,
+        date: $('date').value || today(), note, accountId: $('account').value || null,
+        paymentMethod: pmName, ...meta
+      }, cfg, { rememberPayment: pmName }); // 支付记忆并入本次落盘，省一次读写
+      if (inputMode === 'xianyu') {
+        const rate = parseFloat($('xyFeeRate').value) || 0;
+        if (rate !== (ledger.feeRate || 1.6)) { await Store.setLedgerMeta({ feeRate: rate }, cfg); }
+      }
+      ['amount', 'note', 'unitPrice', 'unitQty', 'xyAmount', 'spAmount'].forEach(id => { if ($(id)) $(id).value = ''; });
+      selectedPeople = new Set(['我']);
+      updateCalc();
+      // 立即切回明细并渲染（本地数据已落盘，renderList 从 IndexedDB 读，毫秒级）
+      go('list');
+      // v16.15：明确告知同步状态——有网且已配置时提示"正在后台同步"，否则提示数据只在本机
+      const _cfgNow = await Store.getConfig();
+      if (Sync.configured(_cfgNow) && navigator.onLine) toast('✅ 已记录 · 正在后台同步');
+      else toast('✅ 已记录（离线/未配置，数据暂存在本机，联网后自动同步）');
+    } catch (e) {
+      toast('❌ 录入失败：' + (e && e.message ? e.message : String(e)));
+    } finally {
+      if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = saveTxt || '保存'; }
     }
-    await Store.addRecord({
-      type: currentType, amount, category: $('category').value,
-      date: $('date').value || today(), note, accountId: $('account').value || null,
-      paymentMethod: pmName, ...meta
-    }, cfg);
-    if (inputMode === 'xianyu') {
-      const rate = parseFloat($('xyFeeRate').value) || 0;
-      if (rate !== (ledger.feeRate || 1.6)) { await Store.setLedgerMeta({ feeRate: rate }, cfg); ledger = await Store.getLedger(); }
-    }
-    ['amount', 'note', 'unitPrice', 'unitQty', 'xyAmount', 'spAmount'].forEach(id => { if ($(id)) $(id).value = ''; });
-    selectedPeople = new Set(['我']);
-    updateCalc();
-    toast('已记录，等待同步'); triggerSync();
-    go('list'); // 视频式：记完返回明细
+    // 同步完全后台化：不 await、不阻塞界面；失败只在状态条体现，不影响已录入的明细
+    setTimeout(() => triggerSync(), 0);
   };
 
   // ---------- 明细 / 分析 ----------
@@ -622,7 +738,10 @@
     const from = $('filterFrom').value || rbFrom, to = $('filterTo').value || rbTo;
     const ftype = $('filterType').value, fcat = fc.value, kw = ($('filterKeyword').value || '').trim().toLowerCase();
     const myId = (cfg && cfg.deviceId) || (ledger && ledger.deviceId);
+    if ($('filterShowProjectFlows')) $('filterShowProjectFlows').checked = showProjectFlows;
     const inRange = recs.filter(r => {
+      // v17.5 项目流水默认隐藏：项目管理模块产生的流水默认不进总账明细，勾选"显示项目流水"后一起筛选
+      if (!showProjectFlows && r.sourceModule === 'project_mgmt') return false;
       if (mineFilter === 'mine' && r.createdBy && r.createdBy !== myId) return false; // 只看我的：排除其他设备创建的
       if (from && r.date < from) return false;
       if (to && r.date > to) return false;
@@ -701,11 +820,18 @@
     renderList();
   });
   ['filterFrom', 'filterTo', 'filterType', 'filterCategory', 'filterKeyword', 'sortOrder'].forEach(id => { $(id).onchange = renderList; });
+  if ($('filterShowProjectFlows')) $('filterShowProjectFlows').onchange = function () {
+    showProjectFlows = this.checked;
+    try { localStorage.setItem('qing_show_project_flows', showProjectFlows ? '1' : '0'); } catch (e) {}
+    renderList();
+  };
   $('btnResetFilter').onclick = () => {
     listRange = 'all';
     document.querySelectorAll('#rangeSeg button').forEach(x => x.classList.toggle('active', x.dataset.range === 'all'));
     $('filterFrom').value = ''; $('filterTo').value = ''; $('filterType').value = 'all';
     $('filterCategory').value = 'all'; $('filterKeyword').value = ''; $('sortOrder').value = 'date_desc';
+    if ($('filterShowProjectFlows')) $('filterShowProjectFlows').checked = false;
+    showProjectFlows = false; try { localStorage.setItem('qing_show_project_flows', '0'); } catch (e) {}
     renderList();
   };
 
@@ -1302,14 +1428,101 @@
     };
   }
 
+  // v17.3 支付方式管理（设置页）：改名/删除均内联确认，不依赖系统 prompt/confirm（安卓 WebView 兼容）
+  let pmEditName = '', pmDelName = '';
+  async function renderPaymentManage() {
+    const l = await Store.getLedger();
+    ledger = l;
+    const box = $('pmManageList');
+    if (!box) return;
+    const bn = $('pmManageBookName');
+    if (bn) bn.textContent = l.displayName || '当前账本';
+    const methods = (l.paymentMethods || []).slice();
+    if (!methods.length) {
+      box.innerHTML = '<div class="pm-manage-empty">暂无支付方式，在下方添加一个。</div>';
+    } else {
+      box.innerHTML = methods.map(m => {
+        const em = esc(m);
+        if (pmEditName === m) {
+          return `<div class="pm-manage-item">
+            <input class="pm-edit" id="pmEditInput" type="text" maxlength="40" value="${em}">
+            <button type="button" class="btn small" data-pm-act="rename-ok" data-pm-name="${em}">保存</button>
+            <button type="button" class="btn small ghost" data-pm-act="cancel">取消</button>
+          </div>`;
+        }
+        if (pmDelName === m) {
+          return `<div class="pm-manage-item">
+            <span class="pm-name">确认删除「${em}」？历史账单不受影响。</span>
+            <button type="button" class="btn small danger" data-pm-act="delete-ok" data-pm-name="${em}">确认删除</button>
+            <button type="button" class="btn small ghost" data-pm-act="cancel">取消</button>
+          </div>`;
+        }
+        return `<div class="pm-manage-item">
+          <span class="pm-name">${PAY_ICONS[m] || '💳'} ${em}</span>
+          <button type="button" class="btn small ghost" data-pm-act="rename" data-pm-name="${em}">改名</button>
+          <button type="button" class="btn small danger" data-pm-act="delete" data-pm-name="${em}">删除</button>
+        </div>`;
+      }).join('');
+      const inp = $('pmEditInput');
+      if (inp) { try { inp.focus(); inp.select(); } catch (_) { } }
+    }
+    if (!renderPaymentManage.bound) {
+      renderPaymentManage.bound = true;
+      box.addEventListener('click', async e => {
+        const btn = e.target.closest('[data-pm-act]');
+        if (!btn) return;
+        const act = btn.dataset.pmAct, name = btn.dataset.pmName;
+        if (act === 'rename') { pmEditName = name; pmDelName = ''; renderPaymentManage(); return; }
+        if (act === 'delete') { pmDelName = name; pmEditName = ''; renderPaymentManage(); return; }
+        if (act === 'cancel') { pmEditName = ''; pmDelName = ''; renderPaymentManage(); return; }
+        if (act === 'rename-ok') {
+          const ii = $('pmEditInput');
+          const nn = ((ii && ii.value) || '').trim();
+          if (!nn) { toast('名称不能为空'); return; }
+          const r = await Store.renamePaymentMethod(name, nn, cfg);
+          if (!r.ok) { toast(r.error || '改名失败'); return; }
+          pmEditName = '';
+          toast('已改名' + (r.recordsChanged ? '，同步更新 ' + r.recordsChanged + ' 笔历史账单' : ''));
+          await renderPaymentManage(); renderPaymentMethods(); renderList(); triggerSync();
+          return;
+        }
+        if (act === 'delete-ok') {
+          const r = await Store.deletePaymentMethod(name, cfg);
+          if (!r.ok) { toast(r.error || '删除失败'); return; }
+          pmDelName = '';
+          toast('已删除「' + name + '」');
+          await renderPaymentManage(); renderPaymentMethods(); triggerSync();
+          return;
+        }
+      });
+      const add = async () => {
+        const ii = $('pmNewName');
+        const nm = ((ii && ii.value) || '').trim();
+        if (!nm) { toast('请输入名称'); return; }
+        const r = await Store.addPaymentMethod(nm, cfg);
+        if (!r.ok) { toast(r.error || '添加失败'); return; }
+        if (ii) ii.value = '';
+        toast('已添加「' + nm + '」');
+        await renderPaymentManage(); renderPaymentMethods(); triggerSync();
+      };
+      $('btnPmAdd').onclick = add;
+      $('pmNewName').onkeydown = e => { if (e.key === 'Enter') add(); };
+    }
+  }
+
   async function renderSettings() {
     cfg = await Store.getConfig();
     renderCatManager();
+    renderPaymentManage();
     $('cfgOwner').value = cfg.github.owner || ''; $('cfgRepo').value = cfg.github.repo || '';
     $('cfgBranch').value = cfg.github.branch || 'main';
     $('cfgRegistryPath').value = cfg.registryPath || 'registry/books.json';
     $('cfgToken').value = cfg.github.token || ''; $('cfgDeviceName').value = cfg.deviceName || '';
     $('cfgAuto').value = cfg.autoSync ? '1' : '0'; $('cfgInterval').value = String(cfg.intervalSec || 60);
+    // v16.15：回填时明确回显"已保存"，并高亮当前快捷档，让设置状态一眼可见
+    const hint = $('intervalSavedHint');
+    if (hint) { hint.textContent = '✅ 当前已保存：' + fmtInterval(cfg.intervalSec || 60); hint.style.color = '#16a34a'; }
+    document.querySelectorAll('#intervalChips .btn').forEach(b => b.classList.toggle('active', Number(b.dataset.sec) === (cfg.intervalSec || 60)));
     $('lastSyncText').textContent = cfg.sync.lastSyncAt ? new Date(cfg.sync.lastSyncAt).toLocaleString('zh-CN') : '从未同步';
     $('layoutText').textContent = '多账本 · 分块 v4 · schema v' + Store.SCHEMA;
     refreshEnvNotice();
@@ -1332,6 +1545,59 @@
     await Store.saveConfig(c); cfg = c; toast('配置已保存'); applyTimer();
     if (Sync.configured(cfg)) triggerSync(true);
   };
+  // v16.10：自动同步开关/间隔改为【即改即存】。
+  // 之前问题：下拉框改动只存在表单里，必须点「保存配置」才落库；期间任何一次
+  // 同步有变化或切到设置页都会 renderSettings() 重渲染表单，把未保存的「关闭」
+  // 重置回数据库里的「开启」，看起来就像「关掉后自己又打开了」。
+  $('cfgAuto').onchange = async () => {
+    const c = await Store.getConfig();
+    c.autoSync = $('cfgAuto').value === '1';
+    await Store.saveConfig(c); cfg = c; applyTimer();
+    toast(c.autoSync ? '自动同步已开启' : '自动同步已关闭（仅手动同步）');
+  };
+  // v16.11：同步间隔改为自由输入（最短 15 秒、最长 1 天），失焦/回车即改即存
+  function normInterval(v) { const n = parseInt(v, 10); if (!n || n < 15) return 15; if (n > 86400) return 86400; return n; }
+  function fmtInterval(sec) { return sec % 60 === 0 && sec >= 60 ? (sec / 60) + ' 分钟' : sec + ' 秒'; }
+  async function saveInterval() {
+    const sec = normInterval($('cfgInterval').value);
+    $('cfgInterval').value = String(sec);
+    const c = await Store.getConfig();
+    c.intervalSec = sec;
+    await Store.saveConfig(c); cfg = c; applyTimer();
+    const hint = $('intervalSavedHint');
+    if (hint) { hint.textContent = '✅ 已保存为 ' + fmtInterval(sec); hint.style.color = '#16a34a'; }
+    toast('✅ 同步间隔已保存为 ' + fmtInterval(sec));
+  }
+  // v16.15：三重保险——①显式「确定」按钮；②oninput 防抖即存（手机输入法不用点失焦）；③onchange 失焦即存
+  $('cfgInterval').onchange = saveInterval;
+  let _intervalTimer = null;
+  $('cfgInterval').oninput = () => {
+    const hint = $('intervalSavedHint');
+    if (hint) { hint.textContent = '输入中…点「确定」或稍等自动保存'; hint.style.color = '#d97706'; }
+    clearTimeout(_intervalTimer);
+    _intervalTimer = setTimeout(saveInterval, 600); // 停手 0.6 秒自动保存，不用点确定
+  };
+  if ($('btnApplyInterval')) $('btnApplyInterval').onclick = () => { clearTimeout(_intervalTimer); saveInterval(); };
+  // 快捷档：点击即存
+  document.querySelectorAll('#intervalChips .btn').forEach(chip => {
+    chip.onclick = () => {
+      clearTimeout(_intervalTimer);
+      $('cfgInterval').value = chip.dataset.sec;
+      saveInterval();
+      // 高亮当前档
+      document.querySelectorAll('#intervalChips .btn').forEach(b => b.classList.toggle('active', b === chip));
+    };
+  });
+  // v16.11：设置页手动同步按钮——自动同步关闭时也能随时拉一轮完整同步
+  $('btnManualSync').onclick = async () => {
+    const btn = $('btnManualSync');
+    if (!Sync.configured(cfg)) { toast('请先填齐 Owner / Repo / Token'); return; }
+    btn.disabled = true; btn.textContent = '同步中…'; toast('正在同步…');
+    try { await triggerSync(true); toast('✅ 同步完成'); }
+    catch (e) { toast('❌ 同步失败：' + (e.message || e)); }
+    btn.disabled = false; btn.textContent = '⟳ 立即同步';
+    await renderSettings();
+  };
   $('btnTestCfg').onclick = async () => {
     // 用户手势中主动申请持久化存储（iOS 添加到主屏幕后通常可获批）
     Store.requestPersistence().then(granted => { if (granted) refreshEnvNotice(); });
@@ -1347,7 +1613,17 @@
     st.className = 'status-line ' + (r.ok ? 'ok' : 'error');
     if (r.ok) {
       const priv = r.private === true ? '私有✓' : (r.private === false ? '公开✗' : '未知');
-      st.querySelector('span:last-child').textContent = '连接成功 · 账号 ' + r.user + ' · 仓库' + priv + ' · 角色「' + r.roleLabel + '」';
+      let msg = '连接成功 · 账号 ' + r.user + ' · 仓库' + priv + ' · 角色「' + r.roleLabel + '」';
+      // v16.8：Owner 与 Token 账号不一致且仓库探测失败 → 基本是 Owner 填错（如 xyf vs xyf999），自动纠正
+      if (r.private == null && cfg.github.owner && cfg.github.owner !== r.user) {
+        const wrong = cfg.github.owner;
+        cfg.github.owner = r.user;
+        await Store.saveConfig(cfg);
+        $('cfgOwner').value = r.user;
+        msg = '⚠ 检测到 Owner 填错了：你填「' + wrong + '」，但 Token 属于「' + r.user + '」，仓库应在「' + r.user + '」名下。已自动改为 ' + r.user + '，请再点一次「测试连接」确认仓库私有✓后再同步。';
+        st.className = 'status-line error';
+      }
+      st.querySelector('span:last-child').textContent = msg;
     } else {
       st.querySelector('span:last-child').textContent = r.error;
     }
@@ -1366,22 +1642,40 @@
     if (!Sync.configured(c)) { st.className = 'status-line'; st.querySelector('span:last-child').textContent = '未配置 GitHub 仓库'; return; }
     const ctx = Sync.ctxForBook(c, null);
     const acc = await Sync.checkRepoAccess(ctx);
-    if (!acc.ok) { st.className = 'status-line error'; st.querySelector('span:last-child').textContent = '权限检测失败：' + acc.error; return; }
+    if (!acc.ok) {
+      st.className = 'status-line error';
+      const hint = /404|不存在/.test(acc.error || '')
+        ? '（多为 Owner/Repo 填错或仓库未创建：Owner 必须是 Token 所属账号名，如 xyf999，而不是别的写法）'
+        : (/401|Token/.test(acc.error || '') ? '（请重新生成 Fine-grained PAT 并勾选 Contents 读写）' : '');
+      st.querySelector('span:last-child').textContent = '权限检测失败：' + acc.error + hint;
+      return;
+    }
     const privOk = acc.private === true;
     const enc = await Store.getBooks();
     const unenc = enc.filter(b => !b.encrypted).length;
     st.className = 'status-line ' + (privOk ? 'ok' : 'error');
-    st.querySelector('span:last-child').textContent =
+    // v16.13：这里必须用 innerHTML——roleBadge() 返回的是 <span> 标签，
+    // 之前误用 textContent 导致徽章被当成纯文本显示成
+    // 「<span class="role-badge role-owner">所有者</span>」。
+    st.querySelector('span:last-child').innerHTML =
       '仓库' + (privOk ? '私有✓' : '公开✗（拒绝同步）') + ' · 你的角色' + roleBadge(acc.role) +
       (unenc ? ' · ⚠ ' + unenc + ' 个账本未加密' : ' · 全部账本已加密✓');
   }
   $('btnCheckAccess').onclick = async () => { await renderPrivacy(); toast('已刷新权限检测'); };
-  $('btnManageMembers').onclick = () => {
-    const c = cfg || {}; const g = c.github || {};
+  $('btnManageMembers').onclick = async () => {
+    const c = await Store.getConfig(); const g = c.github || {};
     if (!(g.owner && g.repo)) { toast('请先填写并保存 GitHub 仓库'); return; }
     const url = 'https://github.com/' + encodeURIComponent(g.owner) + '/' + encodeURIComponent(g.repo) + '/settings/access';
-    if (window.open) window.open(url, '_blank', 'noopener');
-    else toast('请用浏览器打开：' + url);
+    // v16.7：安卓 WebView 内 window.open 被拦截，优先走原生桥调系统浏览器
+    if (window.QingNative && typeof QingNative.openUrl === 'function') {
+      try { QingNative.openUrl(url); toast('已用浏览器打开 GitHub 成员管理页'); return; }
+      catch (e) { /* 桥失败则降级 */ }
+    }
+    const w = window.open(url, '_blank', 'noopener');
+    if (w) return;
+    // 最终降级：复制到剪贴板，提示手动打开
+    try { await navigator.clipboard.writeText(url); toast('已复制 GitHub 成员管理链接，请用浏览器打开'); }
+    catch (e) { toast('请用浏览器打开：' + url); }
   };
   $('btnRefreshMembers').onclick = async () => {
     const el = $('memberList'); if (!el) return;
@@ -1390,7 +1684,13 @@
     el.innerHTML = '<div class="desc">读取成员列表…</div>';
     const ctx = Sync.ctxForBook(c, null);
     const r = await Sync.listCollaborators(ctx);
-    if (!r.ok) { el.innerHTML = '<div class="desc">读取失败：' + esc(r.error) + '（需要所有者权限）</div>'; return; }
+    if (!r.ok) {
+      const hint = /404|不存在/.test(r.error || '')
+        ? '。请核对 Owner（应为 Token 所属账号名）/Repo 拼写，并确认仓库已创建'
+        : '。成员列表需要「所有者」权限的 Token';
+      el.innerHTML = '<div class="desc">读取失败：' + esc(r.error) + hint + '</div>';
+      return;
+    }
     el.innerHTML = r.members.length ? r.members.map(m =>
       '<div class="member-item"><span class="member-login">@' + esc(m.login) + '</span>' + roleBadge(m.role) + '</div>'
     ).join('') : '<div class="empty">无成员或权限不足</div>';
@@ -1625,16 +1925,25 @@
   async function triggerSync(force) {
     const c = await Store.getConfig();
     if (!Sync.configured(c)) { setStatus('', '未配置'); return; }
-    await Sync.sync({ onStatus: (kind, text) => setStatus(kind, text) });
+    const out = await Sync.sync({ onStatus: (kind, text) => setStatus(kind, text) });
     cfg = await Store.getConfig(); activeBook = await Store.getActiveBook();
     refreshHeader();
-    refreshCurrentPage();
+    // v16.9：本轮同步【云端和本地都没有任何变化】时不刷新页面，避免每分钟闪动打扰；
+    // 只有真的拉到了数据/推送了数据/恢复出了账本/出错时才重渲染当前页。
+    const changed = (out && out.registry && (out.registry.added > 0 || out.registry.pushed))
+      || ((out && out.books) || []).some(r => r.ok === false || r.migrated
+        || (Array.isArray(r.pushed) && r.pushed.length) || (Array.isArray(r.pulled) && r.pulled.length));
+    if (changed || force) refreshCurrentPage();
     const res = await Store.getConfig();
     if (!res.sync.lastError && (await Store.getLocalDirHandle())) Store.mirrorToLocalDir(res).catch(() => {});
   }
   $('btnSync').onclick = () => triggerSync(true);
-  window.addEventListener('online', () => triggerSync(true));
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) triggerSync(); });
+  // v16.10：自动同步关闭时，切回前台 / 网络恢复不再自动触发同步；手动点「立即同步」始终可用
+  window.addEventListener('online', async () => { const c = await Store.getConfig(); if (c.autoSync) triggerSync(true); });
+  document.addEventListener('visibilitychange', async () => {
+    if (document.hidden) return;
+    const c = await Store.getConfig(); if (c.autoSync) triggerSync();
+  });
 
   // ================= 智能录入弹窗（一句话多笔 + 语音 + 自动识别项目交易） =================
   function openAiSheet() {
@@ -1883,6 +2192,8 @@
   function pmCfg() { return (ledger && ledger.pmConfig) || Store.defaultPMConfig(); }
   // v11.0 项目类型：recharge 预充值收益 / trade 低买高卖 / batch 批量分销 / general 通用
   function pmCurProject() { return (ledger.projects || []).find(p => p.id === pmActiveProjectId && !p.deleted) || null; }
+  // v17.5 预充值平台项目：ptype=recharge 的按"平台预充值→消耗→加价卖出"链路运作
+  function pmIsRechargePlatform() { return pmType() === 'recharge'; }
   function pmType() { return (pmCurProject()?.ptype) || 'general'; }
   function pmTypeName(t) { return (Store.PROJECT_TYPES || {})[t] || '通用项目'; }
   function pmProjName(id) { return ((ledger.projects || []).find(p => p.id === id && !p.deleted) || {}).name || ''; }
@@ -1977,8 +2288,10 @@
       ? ('库存共用「' + srcName + '」：销售/出库时自动优先用它的货，成本划归本项目，对方自动生成调拨出库留痕（设置随项目同步到所有设备）。')
       : (proj.note || '功能：' + f.map(x => (PM_FEATURE_LABELS[x] || x).split('（')[0]).join('、'));
     // 子 tabs 按功能生成
+    const isRP = pmIsRechargePlatform();
     const tabs = [['board', '看板']];
     if (f.includes('flow')) tabs.push(['flow', '流水']);
+    if (isRP) tabs.push(['apprecharge', '消耗·销售']);
     if (f.includes('purchase')) tabs.push(['purchase', '采购']);
     if (f.includes('inventory')) tabs.push(['inventory', '库存']);
     if (f.includes('sale')) tabs.push(['sale', '销售']);
@@ -1987,7 +2300,7 @@
     if (!tabs.some(t => t[0] === pmtab)) pmtab = 'board';
     $('pmDetailTabs').innerHTML = tabs.map(([k, label]) => `<button data-pmtab="${k}" class="${k === pmtab ? 'active' : ''}">${label}</button>`).join('');
     $('pmDetailTabs').querySelectorAll('[data-pmtab]').forEach(b => b.onclick = () => { pmtab = b.dataset.pmtab; renderPmDetail(); });
-    ['board', 'flow', 'purchase', 'inventory', 'sale', 'search', 'config'].forEach(t => {
+    ['board', 'flow', 'apprecharge', 'purchase', 'inventory', 'sale', 'search', 'config'].forEach(t => {
       const el = $('pmtab-' + t); if (el) el.classList.toggle('hidden', t !== pmtab);
     });
     // 快捷操作按功能显隐
@@ -1996,10 +2309,14 @@
     $('btnPmAddPurchase').style.display = f.includes('purchase') ? '' : 'none';
     $('btnPmAddSale').style.display = f.includes('sale') ? '' : 'none';
     $('btnPmAddSelfUse').style.display = f.includes('inventory') ? '' : 'none';
+    // v17.5 预充值平台快捷按钮：仅 recharge 项目显示
+    const rpBtns = ['btnPmAppConsume', 'btnPmAppSale'];
+    rpBtns.forEach(id => { const el = $(id); if (el) el.style.display = isRP ? '' : 'none'; });
     $('pmQuickHint').textContent = '只显示本项目启用的功能；想增删功能点右上「编辑」。';
     // 渲染各区块
     renderPmBoard();
     if (f.includes('flow')) renderPmFlows();
+    if (isRP) renderAppRecharge();
     renderPmPurchases();
     renderPmAccounts();
     renderPmInventory();
@@ -2175,6 +2492,182 @@
   }
   $('btnPmAddIncome').onclick = pmIncomeForm;
 
+  // ===== v17.5 预充值平台：录入消耗 / 录入销售额 =====
+  const yuan2 = v => '¥' + (Number(v || 0) / 100).toFixed(2);
+  function rpAccounts() { return (ledger.prepaid || []).filter(x => !x.deleted && x.kind === 'account'); }
+  function rpAccountOptions(sel, selected) {
+    const list = rpAccounts();
+    sel.innerHTML = list.map(a => `<option value="${a.id}" ${a.id === selected ? 'selected' : ''}>${esc(a.platform)}（余额 ${yuan2(a.balance || 0)}）</option>`).join('') || '<option value="">请先记充值创建平台账户</option>';
+  }
+  function rpProductOptions(sel, selected) {
+    const list = (ledger.products || []).filter(p => !p.deleted);
+    sel.innerHTML = list.map(p => `<option value="${p.id}" ${p.id === selected ? 'selected' : ''}>${esc(p.name)}</option>`).join('') || '<option value="">请先添加产品</option>';
+  }
+  // 产品累计消耗数量 / 单价（默认第一条固定单价）
+  function rpProductConsumedQty(productId, accountId) {
+    return (ledger.appConsumes || []).filter(x => !x.deleted && x.productId === productId && (!accountId || x.accountId === accountId))
+      .reduce((s, x) => s + (x.qty || 0), 0);
+  }
+  function rpDefaultPrice(productId) {
+    const p = (ledger.products || []).find(x => x.id === productId && !x.deleted);
+    const opts = (p && p.priceOptions) || [];
+    return opts.length ? opts[0].price : null;
+  }
+
+  // 录入消耗：选产品带出固定单价（默认第一条，可改），填数量；只扣平台余额，不进账本明细
+  function pmAppConsumeForm(id) {
+    const edit = id ? (ledger.appConsumes || []).find(x => x.id === id && !x.deleted) : null;
+    const accts = rpAccounts();
+    if (!accts.length) { toast('请先在「记充值」里创建预充值平台账户'); return; }
+    const prods = (ledger.products || []).filter(p => !p.deleted);
+    if (!prods.length) { toast('请先添加产品'); return; }
+    const defProd = edit?.productId || prods[0].id;
+    const defPrice = edit?.unitPrice != null ? edit.unitPrice : (rpDefaultPrice(defProd) != null ? rpDefaultPrice(defProd) : 0);
+    openModal(`<h3>${edit ? '编辑消耗' : '录入消耗'}</h3>
+      <div class="hint">金额 = 数量 × 单价；只扣预充值平台余额，不进账本明细（充值已记支出、销售额记收入，净额即利润）。</div>
+      <div class="field"><label>预充值平台</label><select id="acfAccount"></select></div>
+      <div class="row"><div class="field"><label>产品</label><select id="acfProduct">${prods.map(p => `<option value="${p.id}" ${p.id === defProd ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></div>
+      <div class="field"><label>单价（元，自动带出固定单价可改）</label><input id="acfPrice" type="number" step="0.01" value="${(defPrice / 100).toFixed(2)}"></div></div>
+      <div class="row"><div class="field"><label>数量</label><input id="acfQty" type="number" step="1" min="1" value="${edit?.qty || 1}"></div>
+      <div class="field"><label>金额（元，自动算）</label><input id="acfAmount" type="number" step="0.01" readonly value="${((edit?.amount != null ? edit.amount : defPrice) / 100).toFixed(2)}"></div></div>
+      <div class="row"><div class="field"><label>日期</label><input id="acfDate" type="date" value="${edit?.date || today()}"></div>
+      <div class="field"><label>备注</label><input id="acfNote" value="${esc(edit?.note || '')}" placeholder="可留空"></div></div>
+      <div class="card" style="margin:6px 0"><div class="pm-calc" id="acfCalc"></div></div>
+      <div class="btn-row"><button class="btn ghost" id="acfCancel">取消</button><button class="btn" id="acfSave">${edit ? '保存修改' : '确认消耗'}</button></div>`);
+    rpAccountOptions($('acfAccount'), edit?.accountId || pmCfg().lastUsed?.rpAccount || '');
+    const recalc = () => {
+      const q = parseInt($('acfQty').value, 10) || 0;
+      const price = Math.round(parseFloat($('acfPrice').value || 0) * 100);
+      $('acfAmount').value = (Math.round(q * price) / 100).toFixed(2);
+      const acc = rpAccounts().find(a => a.id === $('acfAccount').value);
+      const after = acc ? (acc.balance || 0) - Math.round(q * price) : 0;
+      $('acfCalc').innerHTML = `平台余额 <b>${yuan2(acc?.balance || 0)}</b> · 本次消耗 <b>${yuan2(Math.round(q * price))}</b> · 消耗后余额 <b class="${after < 0 ? 'down' : ''}">${yuan2(after)}</b>`;
+    };
+    $('acfProduct').onchange = () => {
+      const dp = rpDefaultPrice($('acfProduct').value);
+      if (dp != null) $('acfPrice').value = (dp / 100).toFixed(2);
+      recalc();
+    };
+    ['acfQty', 'acfPrice', 'acfAccount'].forEach(k => { const el = $(k); if (el) { el.oninput = recalc; el.onchange = recalc; } });
+    recalc();
+    $('acfCancel').onclick = closeModal;
+    $('acfSave').onclick = async () => {
+      const accountId = $('acfAccount').value;
+      const acc = rpAccounts().find(a => a.id === accountId);
+      if (!acc) { toast('请选择平台'); return; }
+      const qty = parseInt($('acfQty').value, 10) || 0;
+      const price = Math.round(parseFloat($('acfPrice').value || 0) * 100);
+      if (qty <= 0 || price <= 0) { toast('请填有效数量和单价'); return; }
+      const amount = Math.round(qty * price);
+      if (!edit && (acc.balance || 0) < amount) { toast('平台余额不足（需 ' + yuan2(amount) + '）'); return; }
+      const prod = (ledger.products || []).find(p => p.id === $('acfProduct').value);
+      // store 业务函数入参金额单位为「元」（内部 fen 转分），这里 price 是分，需 /100
+      const payload = { accountId, productId: $('acfProduct').value, productName: prod?.name || '', qty, unitPrice: price / 100, amount: amount / 100,
+        date: $('acfDate').value, note: $('acfNote').value.trim(), projectId: pmActiveProjectId || '' };
+      if (edit) {
+        // 编辑：先按旧值回退余额，再写新值差额（金额固定=数量×单价，走 store 的新增逻辑需先撤销旧影响）
+        await Store.pmEditAppConsume(edit.id, payload, cfg);
+      } else {
+        await Store.pmAppConsume(payload, cfg);
+      }
+      await Store.pmConfig({ lastUsed: Object.assign({}, pmCfg().lastUsed, { rpAccount: accountId }) }, cfg);
+      closeModal(); await renderProject(); toast(edit ? '消耗已更新' : '已录入消耗（只扣平台余额）'); if (Sync.configured(cfg)) triggerSync();
+    };
+  }
+  $('btnPmAppConsume').onclick = () => pmAppConsumeForm();
+  $('btnPmAppConsume2').onclick = () => pmAppConsumeForm();
+
+  // 录入销售额：选产品按累计消耗数量×单价自动预填，可改；只记收入，不计算差额
+  function pmAppSaleForm(id) {
+    const edit = id ? (ledger.appSales || []).find(x => x.id === id && !x.deleted) : null;
+    const accts = rpAccounts();
+    const prods = (ledger.products || []).filter(p => !p.deleted);
+    if (!prods.length) { toast('请先添加产品'); return; }
+    const defProd = edit?.productId || prods[0].id;
+    const consumed = rpProductConsumedQty(defProd, edit?.accountId || '');
+    const price = edit?.unitPrice != null ? edit.unitPrice : (rpDefaultPrice(defProd) != null ? rpDefaultPrice(defProd) : 0);
+    const incomeCats = (ledger.categories?.income || []).map(c => typeof c === 'string' ? c : c.name);
+    openModal(`<h3>${edit ? '编辑销售额' : '录入销售额'}</h3>
+      <div class="hint">只录入销售数字，不计算差额；按该产品累计消耗数量×单价自动预填销售额（可改），作为收入进账本明细。</div>
+      <div class="row"><div class="field"><label>产品</label><select id="asfProduct">${prods.map(p => `<option value="${p.id}" ${p.id === defProd ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></div>
+      <div class="field"><label>预充值平台（可留空）</label><select id="asfAccount"><option value="">不限</option>${accts.map(a => `<option value="${a.id}" ${a.id === edit?.accountId ? 'selected' : ''}>${esc(a.platform)}</option>`).join('')}</select></div></div>
+      <div class="row"><div class="field"><label>累计消耗数量</label><input id="asfQty" type="number" step="1" value="${edit?.qty != null ? edit.qty : consumed}" readonly></div>
+      <div class="field"><label>单价（元，自动带出）</label><input id="asfPrice" type="number" step="0.01" value="${(price / 100).toFixed(2)}"></div></div>
+      <div class="field"><label>销售额（元，自动预填可改）</label><input id="asfAmount" type="number" step="0.01" value="${(edit?.amount != null ? edit.amount : Math.round(consumed * price)) / 100}"></div>
+      <div class="row"><div class="field"><label>收入分类</label><select id="asfCat"><option value="">请选择</option>${incomeCats.map(c => `<option value="${esc(c)}" ${c === (edit?.category || cfgNowIncomeCat()) ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></div>
+      <div class="field"><label>日期</label><input id="asfDate" type="date" value="${edit?.date || today()}"></div></div>
+      <div class="field"><label>备注</label><input id="asfNote" value="${esc(edit?.note || '')}"></div>
+      <div class="btn-row"><button class="btn ghost" id="asfCancel">取消</button><button class="btn" id="asfSave">${edit ? '保存修改' : '保存销售额'}</button></div>`);
+    function cfgNowIncomeCat() { return (pmCfg().defaults?.incomeCategory || '兼职'); }
+    const refreshAuto = (overwriteAmount) => {
+      const accId = $('asfAccount').value;
+      const q = rpProductConsumedQty($('asfProduct').value, accId);
+      $('asfQty').value = q;
+      const p = Math.round(parseFloat($('asfPrice').value || 0) * 100);
+      if (overwriteAmount) $('asfAmount').value = (Math.round(q * p) / 100).toFixed(2);
+    };
+    $('asfProduct').onchange = () => { const dp = rpDefaultPrice($('asfProduct').value); if (dp != null) $('asfPrice').value = (dp / 100).toFixed(2); refreshAuto(true); };
+    $('asfAccount').onchange = () => refreshAuto(true);
+    $('asfPrice').oninput = () => refreshAuto(true);
+    $('asfCancel').onclick = closeModal;
+    $('asfSave').onclick = async () => {
+      const amount = Math.round(parseFloat($('asfAmount').value || 0) * 100);
+      if (amount <= 0) { toast('销售额必须大于 0'); return; }
+      const prod = (ledger.products || []).find(p => p.id === $('asfProduct').value);
+      const acc = rpAccounts().find(a => a.id === $('asfAccount').value);
+      // store 入参金额单位为「元」
+      const payload = { productId: $('asfProduct').value, productName: prod?.name || '', accountId: $('asfAccount').value || '',
+        platformName: acc?.platform || '', qty: parseInt($('asfQty').value, 10) || 0,
+        unitPrice: parseFloat($('asfPrice').value || 0), amount: amount / 100,
+        date: $('asfDate').value, note: $('asfNote').value.trim(), category: $('asfCat').value || '其他', projectId: pmActiveProjectId || '' };
+      if (edit) await Store.pmEditAppSale(edit.id, payload, cfg);
+      else await Store.pmAppSale(payload, cfg);
+      closeModal(); await renderProject(); toast(edit ? '销售额已更新' : '销售额已记入账本明细'); if (Sync.configured(cfg)) triggerSync();
+    };
+  }
+  $('btnPmAppSale').onclick = () => pmAppSaleForm();
+  $('btnPmAppSale2').onclick = () => pmAppSaleForm();
+
+  // 预充值平台明细：消耗列表 + 销售额列表
+  function renderAppRecharge() {
+    const pid = pmActiveProjectId;
+    const accName = id => (rpAccounts().find(a => a.id === id) || {}).platform || '—';
+    const prodName = id => ((ledger.products || []).find(p => p.id === id && !p.deleted) || {}).name || '—';
+    const consumes = (ledger.appConsumes || []).filter(x => !x.deleted && (!pid || x.projectId === pid))
+      .sort((a, b) => String(b.date).localeCompare(String(a.date)));
+    const cSum = consumes.reduce((s, x) => s + (x.amount || 0), 0);
+    $('pmAppConsumeList').innerHTML = `<div class="pm-stats pm-stats-3" style="margin-bottom:8px">
+        <div><div class="k">消耗笔数</div><div class="v">${consumes.length}</div></div>
+        <div><div class="k">消耗总量</div><div class="v">${consumes.reduce((s, x) => s + (x.qty || 0), 0)}</div></div>
+        <div><div class="k">消耗总额</div><div class="v down">${yuan2(cSum)}</div></div></div>` +
+      (consumes.length ? consumes.map(x =>
+        `<div class="pm-item" data-rpc="${x.id}"><div class="t">${esc(prodName(x.productId))} ×${x.qty} · ${yuan2(x.amount)}</div>
+          <div class="s">${esc(x.date)} · ${esc(accName(x.accountId))} · 单价 ${yuan2(x.unitPrice)}${x.note ? ' · ' + esc(x.note) : ''} <span class="pm-row-actions"><button data-rpcedit="${x.id}">改</button><button data-rpcdel="${x.id}">作废</button></span></div></div>`
+      ).join('') : '<div class="empty">暂无消耗记录</div>');
+    const sales = (ledger.appSales || []).filter(x => !x.deleted && (!pid || x.projectId === pid))
+      .sort((a, b) => String(b.date).localeCompare(String(a.date)));
+    const sSum = sales.reduce((s, x) => s + (x.amount || 0), 0);
+    const cTotal = consumes.reduce((s, x) => s + (x.amount || 0), 0);
+    $('pmAppSaleList').innerHTML = `<div class="pm-stats pm-stats-3" style="margin-bottom:8px">
+        <div><div class="k">销售额合计</div><div class="v up">${yuan2(sSum)}</div></div>
+        <div><div class="k">消耗成本</div><div class="v down">${yuan2(cTotal)}</div></div>
+        <div><div class="k">净额（售−耗）</div><div class="v ${sSum - cTotal >= 0 ? 'up' : 'down'}">${yuan2(sSum - cTotal)}</div></div></div>` +
+      (sales.length ? sales.map(x =>
+        `<div class="pm-item" data-rps="${x.id}"><div class="t">${esc(prodName(x.productId))} · 销售额 ${yuan2(x.amount)}</div>
+          <div class="s">${esc(x.date)} · 数量 ${x.qty} · 单价 ${yuan2(x.unitPrice)}${x.note ? ' · ' + esc(x.note) : ''} <span class="pm-row-actions"><button data-rpsedit="${x.id}">改</button><button data-rpsdel="${x.id}">作废</button></span></div></div>`
+      ).join('') : '<div class="empty">暂无销售额记录</div>');
+    $('pmAppConsumeList').querySelectorAll('[data-rpcedit]').forEach(b => b.onclick = e => { e.stopPropagation(); pmAppConsumeForm(b.dataset.rpcedit); });
+    $('pmAppConsumeList').querySelectorAll('[data-rpcdel]').forEach(b => b.onclick = async e => {
+      e.stopPropagation(); if (!confirm('作废这条消耗？平台余额将按金额退回。')) return;
+      await Store.pmVoidAppConsume(b.dataset.rpcdel, cfg); await renderProject(); toast('消耗已作废');
+    });
+    $('pmAppSaleList').querySelectorAll('[data-rpsedit]').forEach(b => b.onclick = e => { e.stopPropagation(); pmAppSaleForm(b.dataset.rpsedit); });
+    $('pmAppSaleList').querySelectorAll('[data-rpsdel]').forEach(b => b.onclick = async e => {
+      e.stopPropagation(); if (!confirm('作废这条销售额？对应账本收入流水将一并删除。')) return;
+      await Store.pmVoidAppSale(b.dataset.rpsdel, cfg); await renderProject(); toast('销售额已作废');
+    });
+  }
+
   // 库存批次明细：点产品查看每一笔入库记录
   async function pmInventoryDetail(productId) {
     const p = (ledger.products || []).find(x => x.id === productId && !x.deleted);
@@ -2325,10 +2818,10 @@
         <div class="mi-pm-fields" style="margin-top:6px">${featBoxes}</div>
         <div class="hint" style="margin-top:6px">收支流水=记充值/录入收益；采购入库/库存出库/销售记账=低买高卖链路；多维检索=按时间/类型查全部成本利润。随时可回来增删。</div>
       </div>
-      <div class="field" id="pmfInvWrap" style="display:none"><label>库存来源</label><select id="pmfInvSource">
+      <div class="field" id="pmfInvWrap" style="display:none"><label>库存来源 / 挪用采购项目产品为自用</label><select id="pmfInvSource">
         <option value="">我自己采购入库</option>
-        ${otherProjects.map(x => `<option value="${x.id}" ${p?.invSource === x.id ? 'selected' : ''}>共用「${esc(x.name)}」采购入库的库存</option>`).join('')}
-      </select><div class="hint" style="margin-top:4px">选共用后，本项目销售/出库时自动优先使用对方项目入库的货，<b>无需每笔手填</b>；成本按批次实际价自动划归本项目，对方项目自动生成「调拨出库」留痕记录。一次配置长期复用，该设置随项目同步。</div></div>
+        ${otherProjects.map(x => `<option value="${x.id}" ${p?.invSource === x.id ? 'selected' : ''}>挪用「${esc(x.name)}」采购的产品（为本项目自用/销售）</option>`).join('')}
+      </select><div class="hint" style="margin-top:4px">选择某个采购项目后，本项目出库/自用时可直接使用对方入库的货，<b>无需每笔手填</b>；这部分<b>消耗成本自动划归本项目</b>，对方项目同步生成「调拨出库」留痕。本项目需要另外付费的部分，用快捷操作里的「记充值 / 录入收益 / 录入支出」直接录入，不涉及预付款与采购变动，会同步到账本明细。一次配置长期复用。</div></div>
       <div class="row"><div class="field"><label>分类</label><input id="pmfCat" value="${esc(p?.category || '')}" placeholder="副业/爱好/家庭"></div>
       <div class="field"><label>状态</label><select id="pmfStatus">
         <option value="active" ${(p?.status || 'active') === 'active' ? 'selected' : ''}>进行中</option>
@@ -2414,9 +2907,36 @@
         <div class="hint" style="margin-top:4px">填写与充值/收益时相同的账户名，该账户的充值、收益流水就会显示在「产品明细」里。</div>
       </div>
       <div class="field"><label>默认供应商</label><input id="pdfSupplier" value="${esc(p?.defaultSupplier || '')}"></div>
+      <div class="field"><label>固定单价（预充值录入消耗时自动带出，可固定多条，默认用第一条）</label>
+        <div id="pdfPriceRows"></div>
+        <button type="button" class="btn ghost small" id="pdfAddPrice" style="margin-top:6px">+ 添加一条固定单价</button>
+        <div class="hint" style="margin-top:4px">例如「售价 / 批发价 / 零售价」各一条。录入消耗时默认取第一条的金额，可临时改。</div>
+      </div>
       <div class="field"><label>别名/关键字（逗号分隔）</label><input id="pdfAlias" value="${esc((p?.aliasKeywords || []).join(','))}"></div>
       <div class="field"><label>标签（逗号分隔）</label><input id="pdfTags" value="${esc((p?.tags || []).join(','))}"></div>
       <div class="btn-row">${p ? '<button class="btn danger" id="pdfDel">删除</button>' : ''}<button class="btn ghost" id="pdfCancel">取消</button><button class="btn" id="pdfSave">保存</button></div>`);
+    // v17.5 固定单价多行：渲染 + 增删
+    const priceRows = $('pdfPriceRows');
+    let draftPrices = (Array.isArray(p?.priceOptions) ? p.priceOptions : []).map(o => ({ label: o.label || '', price: o.price || 0 }));
+    const collectPriceRows = () => Array.from(priceRows.querySelectorAll('.pm-price-row')).map(row => ({
+      label: row.querySelector('.pp-label').value.trim(),
+      price: Math.round(parseFloat(row.querySelector('.pp-price').value || 0) * 100)
+    })).filter(o => o.price > 0);
+    const renderPriceRows = () => {
+      priceRows.innerHTML = draftPrices.map((o, i) =>
+        `<div class="pm-price-row" data-i="${i}">
+           <input class="pp-label" value="${esc(o.label || '')}" placeholder="名称，如 售价">
+           <input class="pp-price" type="number" step="0.01" value="${o.price > 0 ? (o.price / 100).toFixed(2) : ''}" placeholder="单价">
+           <button type="button" class="btn ghost small pp-del">×</button>
+         </div>`).join('') || '<div class="muted" style="font-size:12px">暂无固定单价，点下方按钮添加</div>';
+      priceRows.querySelectorAll('.pp-del').forEach(b => b.onclick = () => {
+        draftPrices = collectPriceRows();
+        draftPrices.splice(+b.closest('.pm-price-row').dataset.i, 1);
+        renderPriceRows();
+      });
+    };
+    renderPriceRows();
+    $('pdfAddPrice').onclick = () => { draftPrices = collectPriceRows(); draftPrices.push({ label: '', price: 0 }); renderPriceRows(); };
     $('pdfCancel').onclick = closeModal;
     if (p) $('pdfDel').onclick = async () => {
       if (!confirm('删除产品「' + p.name + '」？历史单据不受影响。')) return;
@@ -2430,6 +2950,7 @@
         spec: $('pdfSpec').value.trim(), refCost: $('pdfRef').value ? Math.round(parseFloat($('pdfRef').value) * 100) : null,
         accountName: $('pdfAccount').value.trim(),
         defaultSupplier: $('pdfSupplier').value.trim(),
+        priceOptions: collectPriceRows(),
         aliasKeywords: $('pdfAlias').value.split(/[,，]/).map(s => s.trim()).filter(Boolean),
         tags: $('pdfTags').value.split(/[,，]/).map(s => s.trim()).filter(Boolean)
       };
@@ -2519,11 +3040,48 @@
     $('pmPurchaseList').innerHTML = list.length ? list.map(p => {
       const prod = (ledger.products || []).find(x => x.id === p.productId && !x.deleted)?.name || '—';
       const pay = p.payType === 'balance' ? '余额' : (p.payType === 'card' ? '银行卡' : '现金');
-      return `<div class="pm-item" data-pmpurchase="${p.id}"><div class="t">${esc(prod)} ×${p.qty} · ${yuan(p.total)}</div>
-        <div class="s">${esc(p.date)} · ${pay} · 供应商 ${esc(p.supplier || '—')} · 单位成本 ${yuan(p.unitCost)}</div></div>`;
+      return `<div class="pm-item"><div class="t">${esc(prod)} ×${p.qty} · ${yuan(p.total)}</div>
+        <div class="s">${esc(p.date)} · ${pay} · 供应商 ${esc(p.supplier || '—')} · 单位成本 ${yuan(p.unitCost)}
+          <span class="pm-row-actions"><button data-pmpedit="${p.id}">修改</button><button data-pmpvoid="${p.id}">作废</button></span></div></div>`;
     }).join('') : '<div class="empty">暂无采购单</div>';
-    $('pmPurchaseList').querySelectorAll('[data-pmpurchase]').forEach(el => el.onclick = () => toast('采购单详情：点「采购」页查看，修改请重新录入（保留审计）'));
+    $('pmPurchaseList').querySelectorAll('[data-pmpedit]').forEach(b => b.onclick = e => { e.stopPropagation(); pmPurchaseEditForm(b.dataset.pmpedit); });
+    $('pmPurchaseList').querySelectorAll('[data-pmpvoid]').forEach(b => b.onclick = async e => {
+      e.stopPropagation();
+      if (!confirm('作废这张采购单？对应库存将回退、账本支出流水将删除；若已被出库/销售消耗则不能作废。')) return;
+      try { await Store.pmVoidPurchase(b.dataset.pmpvoid, cfg); await renderProject(); toast('采购单已作废，库存已回退'); if (Sync.configured(cfg)) triggerSync(); }
+      catch (err) { toast(err.message || '作废失败'); }
+    });
   }
+
+  // 编辑采购单：批次未消耗可改数量/金额并同步库存与流水；已消耗只允许改供应商/备注/日期
+  function pmPurchaseEditForm(id) {
+    const p = (ledger.purchases || []).find(x => x.id === id && !x.deleted);
+    if (!p) return;
+    const batches = (ledger.inventory || []).filter(b => !b.deleted && b.purchaseId === id);
+    const locked = batches.some(b => (b.inQty || 0) !== (b.remainQty || 0));
+    openModal(`<h3>修改采购单</h3>
+      ${locked ? `<div class="hint" style="background:rgba(255,150,0,.1);border-left:3px solid #f90;padding:8px 10px">该批次已被出库/销售消耗，<b>数量与金额不可修改</b>（避免库存错乱）；只能改供应商 / 备注 / 日期。如需调整请作废未消耗部分或重新录入。</div>` : ''}
+      <div class="row"><div class="field"><label>数量</label><input id="pueQty" type="number" step="1" min="1" value="${p.qty}" ${locked ? 'disabled' : ''}></div>
+      <div class="field"><label>总额（元）</label><input id="pueTotal" type="number" step="0.01" value="${(p.total / 100).toFixed(2)}" ${locked ? 'disabled' : ''}></div></div>
+      <div class="row"><div class="field"><label>运费（元）</label><input id="pueFreight" type="number" step="0.01" value="${((p.freight || 0) / 100).toFixed(2)}" ${locked ? 'disabled' : ''}></div>
+      <div class="field"><label>日期</label><input id="pueDate" type="date" value="${p.date}"></div></div>
+      <div class="field"><label>供应商</label><input id="pueSupplier" value="${esc(p.supplier || '')}"></div>
+      <div class="field"><label>备注</label><input id="pueNote" value="${esc(p.note || '')}"></div>
+      <div class="btn-row"><button class="btn ghost" id="pueCancel">取消</button><button class="btn" id="pueSave">保存修改</button></div>`);
+    $('pueCancel').onclick = closeModal;
+    $('pueSave').onclick = async () => {
+      const patch = { date: $('pueDate').value, supplier: $('pueSupplier').value.trim(), note: $('pueNote').value.trim() };
+      if (!locked) {
+        patch.qty = parseInt($('pueQty').value, 10) || 0;
+        patch.total = parseFloat($('pueTotal').value) || 0;
+        patch.freight = parseFloat($('pueFreight').value) || 0;
+        if (patch.qty <= 0) { toast('数量必须大于 0'); return; }
+      }
+      try { await Store.pmEditPurchase(id, patch, cfg); closeModal(); await renderProject(); toast('采购单已更新'); if (Sync.configured(cfg)) triggerSync(); }
+      catch (err) { toast(err.message || '修改失败'); }
+    };
+  }
+
   function pmPurchaseForm() {
     const cfgNow = pmCfg();
     const d = cfgNow.defaults || {};
@@ -2675,9 +3233,42 @@
       let dir = '';
       if (u.usageType === 'transfer_out') dir = ' → 调拨给「' + pmProjName(u.toProjectId) + '」（成本已划归对方）';
       else if (Array.isArray(u.fromProjectIds) && u.fromProjectIds.length) dir = ' · 来自「' + u.fromProjectIds.map(pmProjName).join('」「') + '」库存';
-      return `<div class="pm-item"><div class="t">${esc(name)} ×${u.qty} · ${typeName}${esc(dir)}</div><div class="s">${esc(u.date)} · 成本 ${yuan(u.cost)}${u.expenseCategory ? ' · 分类 ' + esc(u.expenseCategory) : ''}</div></div>`;
+      // v17.5 手动出库可改/作废；自动调拨留痕不提供（由上游作废时自动处理）
+      const actions = u.usageType === 'transfer_out' ? '' :
+        `<span class="pm-row-actions"><button data-pmuedit="${u.id}">修改</button><button data-pmuvoid="${u.id}">作废</button></span>`;
+      return `<div class="pm-item"><div class="t">${esc(name)} ×${u.qty} · ${typeName}${esc(dir)}</div><div class="s">${esc(u.date)} · 成本 ${yuan(u.cost)}${u.expenseCategory ? ' · 分类 ' + esc(u.expenseCategory) : ''}${actions}</div></div>`;
     }).join('') : '<div class="empty">暂无出库记录</div>';
+    $('pmUsageList').querySelectorAll('[data-pmuedit]').forEach(b => b.onclick = e => { e.stopPropagation(); pmUsageEditForm(b.dataset.pmuedit); });
+    $('pmUsageList').querySelectorAll('[data-pmuvoid]').forEach(b => b.onclick = async e => {
+      e.stopPropagation();
+      if (!confirm('作废这条出库？库存将加回，对应自用支出流水将删除。')) return;
+      try { await Store.pmVoidUsage(b.dataset.pmuvoid, cfg); await renderProject(); toast('出库已作废，库存已退回'); if (Sync.configured(cfg)) triggerSync(); }
+      catch (err) { toast(err.message || '作废失败'); }
+    });
   }
+
+  // 编辑出库：只允许改日期/分类/备注，数量与成本锁定（要改请作废后重录）
+  function pmUsageEditForm(id) {
+    const u = (ledger.usage || []).find(x => x.id === id && !x.deleted);
+    if (!u) return;
+    const expenseCats = (ledger.categories?.expense || []).map(c => typeof c === 'string' ? c : c.name);
+    const name = (ledger.products || []).find(p => p.id === u.productId)?.name || '—';
+    openModal(`<h3>修改出库记录</h3>
+      <div class="hint">数量与成本锁定（避免库存错乱）；如需修改请作废后重新出库。这里只改日期 / 分类 / 备注。</div>
+      <div class="hint">产品：${esc(name)} ×${u.qty} · 用途 ${{ self_use: '自用', sale: '销售出库', loss: '损耗' }[u.usageType] || u.usageType} · 成本 ${yuan(u.cost)}</div>
+      <div class="row"><div class="field"><label>日期</label><input id="uueDate" type="date" value="${u.date}"></div>
+      <div class="field"><label>支出分类（自用）</label><select id="uueCat"><option value="">不修改</option>${expenseCats.map(c => `<option value="${esc(c)}" ${c === u.expenseCategory ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></div></div>
+      <div class="field"><label>备注</label><input id="uueNote" value="${esc(u.note || '')}"></div>
+      <div class="btn-row"><button class="btn ghost" id="uueCancel">取消</button><button class="btn" id="uueSave">保存修改</button></div>`);
+    $('uueCancel').onclick = closeModal;
+    $('uueSave').onclick = async () => {
+      const patch = { date: $('uueDate').value, note: $('uueNote').value.trim() };
+      if ($('uueCat').value) patch.expenseCategory = $('uueCat').value;
+      try { await Store.pmEditUsage(id, patch, cfg); closeModal(); await renderProject(); toast('出库记录已更新'); if (Sync.configured(cfg)) triggerSync(); }
+      catch (err) { toast(err.message || '修改失败'); }
+    };
+  }
+
   function pmUsageForm(defaultType) {
     const proj = pmCurProject();
     const srcName = proj?.invSource ? ((ledger.projects || []).find(x => x.id === proj.invSource && !x.deleted)?.name || '') : '';
@@ -3044,6 +3635,7 @@
     activeBook = await Store.getActiveBook();
     $('date').value = today();
     refreshHeader();
+    renderEmptyBookGuide();
     renderCategories(); renderAccountOptions(); renderPaymentMethods();
     // 默认打开即渲染明细页（视频式：进入就是明细列表）
     await renderList();
@@ -3052,7 +3644,9 @@
     setStatus('', Sync.configured(cfg) ? (cfg.sync.lastSyncAt ? '已同步' : '待同步') : '未配置');
     applyTimer();
     if (activeBook && activeBook.encrypted && !Store.hasBookPassword(activeBook.id)) {
-      // 不自动弹密码，等用户点同步或切换时提示；这里仅标注
+      // v16.14：打开 APP 时当前账本是加密且未解锁 — 必须强制锁屏，绝不留在可录入状态。
+      // 必须有正确密码才能进入；密码只存内存、不落地。
+      promptBookPassword(activeBook, () => { refreshCurrentPage(); refreshHeader(); triggerSync(true); });
     }
     if (Sync.configured(cfg)) setTimeout(() => triggerSync(), 600);
     if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});

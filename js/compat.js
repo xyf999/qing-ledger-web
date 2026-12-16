@@ -171,14 +171,17 @@
     // v14.0：恢复项目管理数据（本系统扩展字段，本地APP会忽略，共享版间迁移可自动重建项目与默认值）
     const pm = p.pm;
     if (pm && typeof pm === 'object') {
-      ['projects', 'products', 'prepaid', 'purchases', 'inventory', 'usage', 'sales', 'pmRules'].forEach(k => {
+      ['projects', 'products', 'prepaid', 'purchases', 'inventory', 'usage', 'sales', 'pmRules',
+        'appConsumes', 'appSales'].forEach(k => {
         if (Array.isArray(pm[k])) l[k] = pm[k].slice();
       });
       if (pm.pmConfig && typeof pm.pmConfig === 'object') l.pmConfig = pm.pmConfig;
       if (typeof pm.pmSeeded === 'boolean') l.pmSeeded = pm.pmSeeded;
-      // v16.0 支付方式列表与上次选择随导入恢复
+      // v16.0 支付方式列表与上次选择随导入恢复；v17.3 连删除墓碑与添加时间一起恢复
       if (Array.isArray(pm.paymentMethods) && pm.paymentMethods.length) l.paymentMethods = pm.paymentMethods.slice();
       if (typeof pm.lastPaymentMethod === 'string') l.lastPaymentMethod = pm.lastPaymentMethod;
+      if (Array.isArray(pm.paymentMethodTombstones)) l.paymentMethodTombstones = pm.paymentMethodTombstones.slice();
+      if (pm.paymentMethodAddedAt && typeof pm.paymentMethodAddedAt === 'object') l.paymentMethodAddedAt = pm.paymentMethodAddedAt;
     }
 
     // 补齐本系统字段
@@ -189,6 +192,8 @@
     l.feeRate = num(l.feeRate, 1.6);
     if (!Array.isArray(l.paymentMethods)) l.paymentMethods = ['现金', '支付宝', '微信', '银行卡', '信用卡'];
     if (typeof l.lastPaymentMethod !== 'string') l.lastPaymentMethod = '';
+    if (!Array.isArray(l.paymentMethodTombstones)) l.paymentMethodTombstones = [];
+    if (!l.paymentMethodAddedAt || typeof l.paymentMethodAddedAt !== 'object') l.paymentMethodAddedAt = {};
     l.conflicts = l.conflicts || [];
     l.updatedAt = isoNow;
     return l;
@@ -268,12 +273,16 @@
         inventory: (ledger.inventory || []).slice(),
         usage: (ledger.usage || []).slice(),
         sales: (ledger.sales || []).slice(),
+        appConsumes: (ledger.appConsumes || []).slice(),
+        appSales: (ledger.appSales || []).slice(),
         pmRules: (ledger.pmRules || []).slice(),
         pmConfig: ledger.pmConfig || null,
         pmSeeded: !!ledger.pmSeeded,
-        // v16.0 支付方式列表与上次选择，随导出迁移到新APP
+        // v16.0 支付方式列表与上次选择，随导出迁移到新APP；v17.3 带删除墓碑，换机后删除不复活
         paymentMethods: (ledger.paymentMethods || []).slice(),
-        lastPaymentMethod: ledger.lastPaymentMethod || ''
+        lastPaymentMethod: ledger.lastPaymentMethod || '',
+        paymentMethodTombstones: (ledger.paymentMethodTombstones || []).slice(),
+        paymentMethodAddedAt: ledger.paymentMethodAddedAt || {}
       }
     };
 
