@@ -141,8 +141,18 @@
       usage: [],          // 出库/用途记录（self_use/sale/loss）
       sales: [],          // 销售单
       // v17.5 预充值消耗/销售额（recharge 平台加价转卖链路）
-      appConsumes: [],    // 预充值消耗：{ id, projectId, accountId, productId, qty, unitPrice(分), amount(分), date, note }
-      appSales: [],       // 预充值销售额：{ id, projectId, accountId, productId, qty, unitPrice(分), amount(分), date, note }
+      appConsumes: [],    // 预充值消耗：{ id, accountId, itemId, productId, qty, unitPrice(分), amount(分), date, note }
+      appSales: [],       // 预充值销售额：{ id, accountId, itemId, productId, qty, unitPrice(分), amount(分), date, note }
+      // v17.6 消耗产品（v17.8 提升为独立板块「消耗产品」，全局可编辑，项目/平台通过 itemRefs 引用）
+      // { id, projectId(仅记录创建来源，可为空), name, mode:'fixed'|'variable', prices:[{label,price}],
+      //   salePrices:[{label,price}], sourceType:'custom'|'inventory'|'project', sourceId, note }
+      projectItems: [],
+      // v17.8 充值记录（权威实体）：与账本明细 records、平台余额流水 prepaid(kind=txn) 三方联动
+      // { id, accountId, projectId, platformName, amount, fee, date, note, category, flowRecordId, txnId }
+      recharges: [],
+      // v17.9 收益记录（权威实体）：项目「录入收益」与预充值平台共用同一份单据，双向联动
+      // { id, accountId, projectId, platformName, amount, date, note, category, flowRecordId, txnId }
+      platformIncomes: [],
       pmRules: [],        // 智能录入规则（学习/手动）
       pmConfig: null      // 字段自定义与公式配置（单对象）— 默认见 defaultPMConfig()
     };
@@ -163,6 +173,62 @@
       fontSize: 'normal',
       customTemplates: []    // v12.0 用户保存的自定义项目模板 [{id,name,features}]
     };
+  }
+
+  // v17.8 历史充值桥接（幂等）：把旧版记充值产生的余额流水生成为权威「充值记录」实体。
+  // 只新增派生实体，绝不修改/删除任何历史账单、流水或余额，保证已录入数据安全。
+  function bridgeLegacyRecharges(l) {
+    const txns = (l.prepaid || []).filter(t => !t.deleted && t.kind === 'txn' && t.type === 'recharge');
+    if (!txns.length) return;
+    l.recharges = l.recharges || [];
+    const used = new Set(l.recharges.map(x => x.flowRecordId).filter(Boolean));
+    txns.forEach(t => {
+      if (l.recharges.some(x => x.id === 'rg-' + t.id || x.txnId === t.id)) return;
+      const acc = (l.prepaid || []).find(a => a.id === t.accountId && !a.deleted);
+      const platformName = (acc && acc.platform) || '';
+      const want = (t.amount || 0) + (t.fee || 0);
+      // 历史账单的 sourceId 是账户 id，无法精确关联：按 账户名+日期+金额 匹配且未被其它充值占用
+      const rec = (l.records || []).find(r => !r.deleted && !used.has(r.id) &&
+        (r.flowKind === 'recharge' || r.sourceType === 'recharge') &&
+        (r.accountName || '') === platformName && r.date === t.date && r.amount === want);
+      if (rec) used.add(rec.id);
+      l.recharges.push({
+        id: 'rg-' + t.id, createdAt: t.createdAt || nowISO(), updatedAt: t.updatedAt || nowISO(),
+        updatedBy: t.updatedBy || null, deleted: false,
+        accountId: t.accountId || '', projectId: (rec && rec.projectId) || '',
+        platformName, amount: t.amount || 0, fee: t.fee || 0,
+        date: t.date || '', note: t.note || '', category: (rec && rec.category) || '其他',
+        flowRecordId: (rec && rec.id) || '', txnId: t.id, bridged: true, unitFixed: true
+      });
+    });
+  }
+
+  // v17.9 历史收益桥接（幂等）：把旧版「录入收益」产生的账本收入明细生成为权威「收益记录」实体。
+  // 同样只新增派生实体，绝不改动任何历史账单、流水或余额。
+  function bridgeLegacyIncomes(l) {
+    const recs = (l.records || []).filter(r => !r.deleted &&
+      (r.flowKind === 'platform_income' || r.sourceType === 'platform_income'));
+    if (!recs.length) return;
+    l.platformIncomes = l.platformIncomes || [];
+    const usedTxn = new Set(l.platformIncomes.map(x => x.txnId).filter(Boolean));
+    recs.forEach(r => {
+      if (l.platformIncomes.some(x => x.id === 'pi-' + r.id || x.flowRecordId === r.id)) return;
+      const acc = (l.prepaid || []).find(a => !a.deleted && a.kind === 'account' &&
+        (a.platform === r.accountName || a.id === r.sourceId));
+      const txn = acc ? (l.prepaid || []).find(t => !t.deleted && t.kind === 'txn' &&
+        t.type === 'income' && t.accountId === acc.id && !usedTxn.has(t.id) &&
+        t.date === r.date && t.amount === r.amount) : null;
+      if (txn) usedTxn.add(txn.id);
+      l.platformIncomes.push({
+        id: 'pi-' + r.id, createdAt: r.createdAt || nowISO(), updatedAt: r.updatedAt || nowISO(),
+        updatedBy: r.updatedBy || null, deleted: false,
+        accountId: acc ? acc.id : '', projectId: r.projectId || (acc && acc.projectId) || '',
+        platformName: (acc && acc.platform) || r.accountName || '',
+        amount: r.amount || 0, date: r.date || '', note: r.note || '',
+        category: r.category || '其他', flowRecordId: r.id, txnId: txn ? txn.id : '',
+        bridged: true, unitFixed: true
+      });
+    });
   }
 
   function migrate(l) {
@@ -201,13 +267,51 @@
     l.conflicts = l.conflicts || [];
     // 项目管理实体（v9.0）：惰性初始化，老账本升级后自动补齐
     ['projects', 'products', 'prepaid', 'purchases', 'inventory', 'usage', 'sales', 'pmRules',
-      'appConsumes', 'appSales'].forEach(k => {
+      'appConsumes', 'appSales', 'projectItems', 'recharges', 'platformIncomes'].forEach(k => {
       if (!Array.isArray(l[k])) l[k] = [];
+    });
+    // v17.8 引用配置：项目与预充值平台各自独立引用消耗产品，默认都不引用
+    // v17.9 关联绑定：项目可关联多个平台、平台可关联一个项目（默认都不关联，仅用于双向对账联动）
+    (l.projects || []).forEach(p => {
+      if (!Array.isArray(p.itemRefs)) p.itemRefs = [];
+      if (!Array.isArray(p.platformRefs)) p.platformRefs = [];
+    });
+    (l.prepaid || []).forEach(a => {
+      if (a && a.kind === 'account') {
+        if (!Array.isArray(a.itemRefs)) a.itemRefs = [];
+        if (typeof a.projectId !== 'string') a.projectId = '';
+      }
+    });
+    // v17.9 配对字段惰性补齐：历史消耗/销售额不带配对 id，不影响任何已有金额与数量
+    (l.appConsumes || []).forEach(x => {
+      if (typeof x.projectId !== 'string') x.projectId = '';
+      if (typeof x.platformName !== 'string') x.platformName = '';
+      if (typeof x.saleId !== 'string') x.saleId = '';
+      if (typeof x.salePrice !== 'number') x.salePrice = 0;
+    });
+    (l.appSales || []).forEach(x => {
+      if (typeof x.projectId !== 'string') x.projectId = '';
+      if (typeof x.platformName !== 'string') x.platformName = '';
+      if (typeof x.consumeId !== 'string') x.consumeId = '';
     });
     // v17.5 产品固定单价列表：惰性补齐，历史产品不改动（默认空，录入消耗时手填单价）
     (l.products || []).forEach(p => {
       if (!Array.isArray(p.priceOptions)) p.priceOptions = [];
     });
+    // v17.6 项目级消耗产品字段惰性补齐：历史记录不改动，只补缺省属性
+    (l.projectItems || []).forEach(it => {
+      if (typeof it.projectId !== 'string') it.projectId = '';
+      if (it.mode !== 'fixed' && it.mode !== 'variable') it.mode = 'variable';
+      if (!Array.isArray(it.prices)) it.prices = [];
+      // v17.8 固定销售单价（可多档，默认第一条）：录入销售额时自动匹配
+      if (!Array.isArray(it.salePrices)) it.salePrices = [];
+      if (typeof it.sourceType !== 'string') it.sourceType = 'custom';
+      if (typeof it.sourceId !== 'string') it.sourceId = '';
+    });
+    // v17.8 历史充值桥接：既有的 prepaid(kind=txn,type=recharge) 生成对应权威充值记录，
+    // 不改动任何历史实体（只新增派生实体，id 稳定幂等），使老充值立即可编辑/作废并与明细联动
+    bridgeLegacyRecharges(l);
+    bridgeLegacyIncomes(l);
     if (!l.pmConfig || typeof l.pmConfig !== 'object') l.pmConfig = defaultPMConfig();
     else l.pmConfig = Object.assign(defaultPMConfig(), l.pmConfig);
     if (!Array.isArray(l.pmConfig.customTemplates)) l.pmConfig.customTemplates = [];
@@ -512,6 +616,124 @@
     return { list: [...map.values()], conflicts, changed };
   }
 
+  // ============ v17.8 业务单据 ↔ 账本明细 双向联动 ============
+  // 账本明细是「对外口径」，充值记录/销售额/销售单是「业务口径」，任何一侧改动都同步另一侧。
+  function pmLinkedRecharge(l, rec) {
+    if (!rec || (rec.flowKind !== 'recharge' && rec.sourceType !== 'recharge')) return null;
+    return (l.recharges || []).find(x => !x.deleted && (x.id === rec.sourceId || x.flowRecordId === rec.id)) || null;
+  }
+  function pmLinkedAppSale(l, rec) {
+    if (!rec || (rec.flowKind !== 'app_sale' && rec.sourceType !== 'app_sale')) return null;
+    return (l.appSales || []).find(x => !x.deleted && (x.id === rec.sourceId || x.flowRecordId === rec.id)) || null;
+  }
+  function pmLinkedSale(l, rec) {
+    if (!rec || (rec.flowKind !== 'sale' && rec.sourceType !== 'sale')) return null;
+    return (l.sales || []).find(x => !x.deleted && x.id === rec.sourceId) || null;
+  }
+  // 录入收益若指定了账户名，会同时写一条余额流水；明细改动时同步它
+  function pmLinkedIncomeTxn(l, rec) {
+    if (!rec || (rec.flowKind !== 'platform_income' && rec.sourceType !== 'platform_income') || !rec.accountName) return null;
+    const acc = (l.prepaid || []).find(a => !a.deleted && a.kind === 'account' && a.platform === rec.accountName);
+    if (!acc) return null;
+    return (l.prepaid || []).find(t => !t.deleted && t.kind === 'txn' && t.type === 'income' &&
+      t.accountId === acc.id && t.date === rec.date && t.amount === rec.amount) || null;
+  }
+  // v17.9 收益权威实体：账本明细里改/删「录入收益」，反查到同一份单据
+  function pmLinkedIncome(l, rec) {
+    if (!rec || (rec.flowKind !== 'platform_income' && rec.sourceType !== 'platform_income')) return null;
+    return (l.platformIncomes || []).find(x => !x.deleted && (x.flowRecordId === rec.id || x.id === rec.sourceId)) || null;
+  }
+  // v17.9 作废收益：回退平台余额 + 软删余额流水 + 软删账本收入流水 + 软删收益实体
+  function voidIncomeInLedger(l, inc, cfg) {
+    const ts = nowISO();
+    if (inc.txnId || inc.accountId) {
+      (l.prepaid || []).forEach(t => {
+        if (!t.deleted && t.kind === 'txn' && (t.id === inc.txnId || t.sourceId === inc.id || (inc.txnId && t.id === inc.txnId))) {
+          const acc = (l.prepaid || []).find(a => a.id === t.accountId && !a.deleted && a.kind === 'account');
+          if (acc) { acc.balance = (acc.balance || 0) - (t.amount || 0); acc.updatedAt = ts; acc.updatedBy = cfg.deviceId; }
+          t.deleted = true; t.updatedAt = ts; t.updatedBy = cfg.deviceId;
+        }
+      });
+    }
+    const rec = (l.records || []).find(x => !x.deleted && (x.id === inc.flowRecordId || x.sourceId === inc.id));
+    if (rec) { rec.deleted = true; rec.updatedAt = ts; rec.updatedBy = cfg.deviceId; }
+    inc.deleted = true; inc.updatedAt = ts; inc.updatedBy = cfg.deviceId;
+  }
+  // v17.9 消耗 ⇄ 销售额配对：作废一侧时把配对侧与相关余额/明细一并回退
+  function pmPairedConsume(l, sale) {
+    if (!sale || !sale.consumeId) return null;
+    return (l.appConsumes || []).find(x => x.id === sale.consumeId && !x.deleted) || null;
+  }
+  function pmPairedSale(l, consume) {
+    if (!consume || !consume.saleId) return null;
+    return (l.appSales || []).find(x => x.id === consume.saleId && !x.deleted) || null;
+  }
+  function voidConsumeInLedger(l, c, cfg) {
+    const ts = nowISO();
+    const acc = (l.prepaid || []).find(a => a.id === c.accountId && !a.deleted && a.kind === 'account');
+    if (acc) { acc.balance = (acc.balance || 0) + (c.amount || 0); acc.updatedAt = ts; acc.updatedBy = cfg.deviceId; }
+    (l.prepaid || []).forEach(t => {
+      if (!t.deleted && t.kind === 'txn' && t.sourceId === c.id) { t.deleted = true; t.updatedAt = ts; t.updatedBy = cfg.deviceId; }
+    });
+    c.deleted = true; c.updatedAt = ts; c.updatedBy = cfg.deviceId;
+  }
+  function voidAppSaleInLedger(l, sale, cfg) {
+    const ts = nowISO();
+    const flow = (l.records || []).find(r => !r.deleted &&
+      (r.id === sale.flowRecordId || (r.sourceType === 'app_sale' && r.sourceId === sale.id)));
+    if (flow) { flow.deleted = true; flow.updatedAt = ts; flow.updatedBy = cfg.deviceId; }
+    const c = pmPairedConsume(l, sale);
+    if (c) voidConsumeInLedger(l, c, cfg);
+    sale.deleted = true; sale.updatedAt = ts; sale.updatedBy = cfg.deviceId;
+  }
+  function voidAppConsumeInLedger(l, c, cfg) {
+    const ts = nowISO();
+    voidConsumeInLedger(l, c, cfg);
+    const s = pmPairedSale(l, c);
+    if (s) {
+      const flow = (l.records || []).find(r => !r.deleted &&
+        (r.id === s.flowRecordId || (r.sourceType === 'app_sale' && r.sourceId === s.id)));
+      if (flow) { flow.deleted = true; flow.updatedAt = ts; flow.updatedBy = cfg.deviceId; }
+      s.deleted = true; s.updatedAt = ts; s.updatedBy = cfg.deviceId;
+    }
+  }
+  // 作废充值：回退平台余额 + 软删余额流水 + 软删账本支出流水 + 软删充值记录
+  function voidRechargeInLedger(l, rch, cfg) {
+    const ts = nowISO();
+    if (rch.accountId) {
+      const acc = (l.prepaid || []).find(a => a.id === rch.accountId && !a.deleted);
+      if (acc) { acc.balance = (acc.balance || 0) - (rch.amount || 0); acc.updatedAt = ts; acc.updatedBy = cfg.deviceId; }
+    }
+    (l.prepaid || []).forEach(t => {
+      if (!t.deleted && t.kind === 'txn' && (t.id === rch.txnId || t.sourceId === rch.id)) {
+        t.deleted = true; t.updatedAt = ts; t.updatedBy = cfg.deviceId;
+      }
+    });
+    const rec = (l.records || []).find(x => !x.deleted && (x.id === rch.flowRecordId || x.sourceId === rch.id));
+    if (rec) { rec.deleted = true; rec.updatedAt = ts; rec.updatedBy = cfg.deviceId; }
+    rch.deleted = true; rch.updatedAt = ts; rch.updatedBy = cfg.deviceId;
+  }
+  // 作废销售单：回退库存 + 清出库留痕 + 软删收入流水 + 软删销售单
+  function voidSaleInLedger(l, sale, cfg) {
+    const ts = nowISO();
+    const qty = sale.qty || 0;
+    if (qty > 0) {
+      const unitCost = Math.round((sale.cost || 0) / qty);
+      (l.inventory = l.inventory || []).push(Object.assign(baseEntity({}, cfg), {
+        productId: sale.productId, projectId: sale.projectId || '', purchaseId: '',
+        inQty: qty, remainQty: qty, unitCost, inDate: sale.date || nowISO().slice(0, 10),
+        unitFixed: true, note: '作废销售回退'
+      }));
+    }
+    (l.usage || []).forEach(u => {
+      if (!u.deleted && u.usageType === 'sale' && u.productId === sale.productId &&
+        u.date === sale.date && u.qty === qty) { u.deleted = true; u.updatedAt = ts; u.updatedBy = cfg.deviceId; }
+    });
+    const rec = (l.records || []).find(x => !x.deleted && x.sourceType === 'sale' && x.sourceId === sale.id);
+    if (rec) { rec.deleted = true; rec.updatedAt = ts; rec.updatedBy = cfg.deviceId; }
+    sale.deleted = true; sale.updatedAt = ts; sale.updatedBy = cfg.deviceId;
+  }
+
   // ---------- 账目 ----------
   async function addRecord(input, cfg, options) {
     options = options || {};
@@ -586,6 +808,59 @@
     };
     applyDelta(old.accountId, old.amount, old.type, -1);
     applyDelta(merged.accountId, merged.amount, merged.type, 1);
+    // v17.8 明细改动 → 反向同步业务单据（充值记录 / 销售额 / 销售单），保证其它对应地方自动更改
+    const ts = nowISO();
+    const rch = pmLinkedRecharge(l, old);
+    if (rch) {
+      // 明细金额口径 = 本金 + 手续费；差额全部计入本金，手续费保持不变
+      let newAmt = merged.amount - (rch.fee || 0);
+      if (newAmt < 0) { newAmt = merged.amount; rch.fee = 0; }
+      const delta = newAmt - (rch.amount || 0);
+      if (rch.accountId) {
+        const acc = (l.prepaid || []).find(a => a.id === rch.accountId && !a.deleted);
+        if (acc) { acc.balance = (acc.balance || 0) + delta; acc.updatedAt = ts; acc.updatedBy = cfg.deviceId; }
+      }
+      const txn = (l.prepaid || []).find(t => !t.deleted && t.kind === 'txn' && (t.id === rch.txnId || t.sourceId === rch.id));
+      if (txn) { txn.amount = newAmt; txn.date = merged.date; txn.updatedAt = ts; txn.updatedBy = cfg.deviceId; }
+      rch.amount = newAmt; rch.date = merged.date; rch.category = merged.category;
+      rch.note = merged.note || rch.note; rch.projectId = merged.projectId || rch.projectId;
+      rch.updatedAt = ts; rch.updatedBy = cfg.deviceId;
+    }
+    const as = pmLinkedAppSale(l, old);
+    if (as) {
+      as.amount = merged.amount; as.date = merged.date; as.category = merged.category;
+      as.note = merged.note || as.note; as.updatedAt = ts; as.updatedBy = cfg.deviceId;
+      // v17.9 配对消耗的日期与备注同步（金额口径不同，消耗金额不随销售额变动）
+      const pc = pmPairedConsume(l, as);
+      if (pc) { pc.date = merged.date; pc.note = merged.note || pc.note; pc.updatedAt = ts; pc.updatedBy = cfg.deviceId; }
+    }
+    const sl = pmLinkedSale(l, old);
+    if (sl) {
+      sl.income = merged.amount; sl.date = merged.date; sl.category = merged.category;
+      sl.profit = merged.amount - (sl.cost || 0) - (sl.freight || 0);
+      sl.updatedAt = ts; sl.updatedBy = cfg.deviceId;
+    }
+    const inc = pmLinkedIncome(l, old);
+    if (inc) {
+      const delta = merged.amount - (inc.amount || 0);
+      const txn = (l.prepaid || []).find(t => !t.deleted && t.kind === 'txn' && (t.id === inc.txnId || t.sourceId === inc.id));
+      if (txn) {
+        const acc = (l.prepaid || []).find(a => a.id === txn.accountId && !a.deleted && a.kind === 'account');
+        if (acc) { acc.balance = (acc.balance || 0) + delta; acc.updatedAt = ts; acc.updatedBy = cfg.deviceId; }
+        txn.amount = merged.amount; txn.date = merged.date; txn.updatedAt = ts; txn.updatedBy = cfg.deviceId;
+      }
+      inc.amount = merged.amount; inc.date = merged.date; inc.category = merged.category;
+      inc.note = merged.note || inc.note; inc.projectId = merged.projectId || inc.projectId;
+      inc.updatedAt = ts; inc.updatedBy = cfg.deviceId;
+    } else {
+      // 老数据没有收益实体时，仍兼容旧余额流水同步
+      const itx = pmLinkedIncomeTxn(l, old);
+      if (itx) {
+        const acc = (l.prepaid || []).find(a => a.id === itx.accountId && !a.deleted);
+        if (acc) { acc.balance = (acc.balance || 0) + merged.amount - old.amount; acc.updatedAt = ts; acc.updatedBy = cfg.deviceId; }
+        itx.amount = merged.amount; itx.date = merged.date; itx.updatedAt = ts; itx.updatedBy = cfg.deviceId;
+      }
+    }
     l.records[i] = merged;
     await saveLedger(l, cfg); await markPending(cfg);
     return merged;
@@ -599,12 +874,30 @@
       const acc = l.accounts.find(a => a.id === r.accountId && !a.deleted);
       if (acc) { acc.balance = (acc.balance || 0) + (r.type === 'income' ? -r.amount : r.amount); acc.updatedAt = nowISO(); acc.updatedBy = cfg.deviceId; }
     }
+    // v17.8 明细删除 → 关联业务单据同步作废，该回退的回退、该删的删
+    const rch = pmLinkedRecharge(l, r);
+    if (rch) voidRechargeInLedger(l, rch, cfg);
+    const as = pmLinkedAppSale(l, r);
+    if (as) voidAppSaleInLedger(l, as, cfg);
+    const sl = pmLinkedSale(l, r);
+    if (sl) voidSaleInLedger(l, sl, cfg);
+    const inc = pmLinkedIncome(l, r);
+    if (inc) voidIncomeInLedger(l, inc, cfg);
+    else {
+      // 老数据没有收益实体时，兼容旧余额流水回退
+      const itx = pmLinkedIncomeTxn(l, r);
+      if (itx) {
+        const acc = (l.prepaid || []).find(a => a.id === itx.accountId && !a.deleted);
+        if (acc) { acc.balance = (acc.balance || 0) - (itx.amount || 0); acc.updatedAt = nowISO(); acc.updatedBy = cfg.deviceId; }
+        itx.deleted = true; itx.updatedAt = nowISO(); itx.updatedBy = cfg.deviceId;
+      }
+    }
     r.deleted = true; r.updatedAt = nowISO(); r.updatedBy = cfg.deviceId;
     await saveLedger(l, cfg); await markPending(cfg);
   }
 
   // ================= v9.0 项目管理 =================
-  const PM_KEYS = ['projects', 'products', 'prepaid', 'purchases', 'inventory', 'usage', 'sales', 'pmRules', 'appConsumes', 'appSales'];
+  const PM_KEYS = ['projects', 'products', 'prepaid', 'purchases', 'inventory', 'usage', 'sales', 'pmRules', 'appConsumes', 'appSales', 'projectItems', 'recharges', 'platformIncomes'];
   // 通用实体 upsert/remove（带 id 的实体走实体级合并，删除用墓碑）
   async function pmUpsert(coll, input, cfg) {
     const l = await getLedger();
@@ -802,15 +1095,195 @@
     return { consumed, cost, parts };
   }
 
-  // ============ v17.5 预充值平台业务（消耗 / 销售额 / 采购出库编辑作废）============
-  // 设计原则：只写新增集合，历史实体与流水除用户主动操作的那一笔外一律不动。
-  // 消耗只扣平台余额、不进账本明细；充值已记支出、销售额记收入 → 净额即利润，口径自洽。
+  // ============ v17.8 充值记录（权威实体）与销售单编辑/作废 ============
+  // 充值记录 ↔ 平台余额流水(prepaid txn) ↔ 账本支出流水(records) 一次写入、三向关联，
+  // 任一侧编辑/删除都可反向联动，且不影响任何历史数据。
+  async function pmAddRecharge(input, cfg) {
+    const l = await getLedger();
+    const link0 = pmResolveLink(l, input);
+    const acc = link0.acc;
+    if (!acc) throw new Error('请选择预充值平台');
+    const amount = fen(input.amount), fee = fen(input.fee);
+    if (amount <= 0) throw new Error('充值金额必须大于 0');
+    const date = input.date || nowISO().slice(0, 10);
+    const ts = nowISO();
+    const rch = Object.assign(baseEntity({}, cfg), {
+      accountId: acc.id, projectId: input.projectId || link0.projectId || '', platformName: acc.platform || '',
+      amount, fee, date, note: String(input.note || '').trim(), category: input.category || '其他',
+      flowRecordId: '', txnId: '', unitFixed: true
+    });
+    const txn = Object.assign(baseEntity({}, cfg), {
+      kind: 'txn', accountId: acc.id, type: 'recharge', amount, fee, date,
+      sourceId: rch.id, projectId: rch.projectId, note: '预充值 · ' + acc.platform, unitFixed: true
+    });
+    const rec = Object.assign(baseEntity({}, cfg), {
+      type: 'expense', amount: amount + fee, category: rch.category,
+      note: rch.note || ('预充值 ' + acc.platform), date,
+      sourceModule: 'project_mgmt', sourceType: 'recharge', sourceId: rch.id,
+      projectId: rch.projectId, flowKind: 'recharge', accountName: acc.platform || '', unitFixed: true
+    });
+    rch.flowRecordId = rec.id; rch.txnId = txn.id;
+    (l.recharges = l.recharges || []).push(rch);
+    (l.prepaid = l.prepaid || []).push(txn);
+    (l.records = l.records || []).push(rec);
+    acc.balance = (acc.balance || 0) + amount; acc.updatedAt = ts; acc.updatedBy = cfg.deviceId;
+    await saveLedger(l, cfg); await markPending(cfg);
+    return rch;
+  }
 
-  // 录入消耗：选产品带固定单价、填数量；金额=数量×单价；只扣预充值平台余额，不进账本明细
+  // 编辑充值：金额/手续费/日期/平台/项目/分类/备注全量同步到余额流水与账本明细
+  async function pmEditRecharge(id, input, cfg) {
+    const l = await getLedger();
+    const rch = (l.recharges || []).find(x => x.id === id && !x.deleted);
+    if (!rch) throw new Error('充值记录不存在或已作废');
+    const amount = fen(input.amount), fee = fen(input.fee);
+    if (amount <= 0) throw new Error('充值金额必须大于 0');
+    const link0 = pmResolveLink(l, input);
+    const newAcc = (l.prepaid || []).find(a => a.id === input.accountId && !a.deleted && a.kind === 'account');
+    if (!newAcc) throw new Error('请选择预充值平台');
+    const effProj = input.projectId || link0.projectId || '';
+    const ts = nowISO(), date = input.date || rch.date;
+    const oldAcc = (l.prepaid || []).find(a => a.id === rch.accountId && !a.deleted);
+    if (oldAcc) { oldAcc.balance = (oldAcc.balance || 0) - (rch.amount || 0); oldAcc.updatedAt = ts; oldAcc.updatedBy = cfg.deviceId; }
+    newAcc.balance = (newAcc.balance || 0) + amount; newAcc.updatedAt = ts; newAcc.updatedBy = cfg.deviceId;
+    const txn = (l.prepaid || []).find(t => !t.deleted && t.kind === 'txn' && (t.id === rch.txnId || t.sourceId === id));
+    if (txn) {
+      txn.accountId = newAcc.id; txn.amount = amount; txn.fee = fee; txn.date = date;
+      txn.projectId = effProj; txn.updatedAt = ts; txn.updatedBy = cfg.deviceId;
+    }
+    const rec = (l.records || []).find(x => !x.deleted && (x.id === rch.flowRecordId || x.sourceId === id));
+    if (rec) {
+      rec.amount = amount + fee; rec.date = date; rec.category = input.category || '其他';
+      rec.note = String(input.note || '').trim() || ('预充值 ' + newAcc.platform);
+      rec.accountName = newAcc.platform || ''; rec.projectId = effProj;
+      rec.updatedAt = ts; rec.updatedBy = cfg.deviceId;
+    }
+    Object.assign(rch, {
+      accountId: newAcc.id, platformName: newAcc.platform || '', projectId: effProj,
+      amount, fee, date, note: String(input.note || '').trim(), category: input.category || '其他',
+      updatedAt: ts, updatedBy: cfg.deviceId
+    });
+    await saveLedger(l, cfg); await markPending(cfg);
+    return rch;
+  }
+
+  async function pmVoidRecharge(id, cfg) {
+    const l = await getLedger();
+    const rch = (l.recharges || []).find(x => x.id === id && !x.deleted);
+    if (!rch) throw new Error('充值记录不存在或已作废');
+    voidRechargeInLedger(l, rch, cfg);
+    await saveLedger(l, cfg); await markPending(cfg);
+    return { ok: true };
+  }
+
+  // 编辑销售单：数量与成本锁定（避免库存错乱），其余字段与账本收入流水同步重算
+  async function pmEditSale(id, patch, cfg) {
+    const l = await getLedger();
+    const s = (l.sales || []).find(x => x.id === id && !x.deleted);
+    if (!s) throw new Error('销售单不存在或已作废');
+    const ts = nowISO();
+    const price = patch.price != null ? fen(patch.price) : s.price;
+    const fee = patch.fee != null ? fen(patch.fee) : s.fee;
+    const freight = patch.freight != null ? fen(patch.freight) : s.freight;
+    const sales = Math.round((s.qty || 0) * price);
+    const income = Math.max(0, sales - fee);
+    Object.assign(s, {
+      price, fee, freight, income,
+      profit: patch.profit != null ? fen(patch.profit) : (income - (s.cost || 0) - freight),
+      date: patch.date || s.date, category: patch.category || s.category,
+      platform: patch.platform !== undefined ? patch.platform : s.platform,
+      buyer: patch.buyer !== undefined ? patch.buyer : s.buyer,
+      note: patch.note !== undefined ? String(patch.note).trim() : s.note,
+      updatedAt: ts, updatedBy: cfg.deviceId
+    });
+    const rec = (l.records || []).find(x => !x.deleted && x.sourceType === 'sale' && x.sourceId === id);
+    if (rec) {
+      rec.amount = income; rec.date = s.date; rec.category = s.category || '兼职';
+      rec.updatedAt = ts; rec.updatedBy = cfg.deviceId;
+    }
+    await saveLedger(l, cfg); await markPending(cfg);
+    return s;
+  }
+
+  async function pmVoidSale(id, cfg) {
+    const l = await getLedger();
+    const s = (l.sales || []).find(x => x.id === id && !x.deleted);
+    if (!s) throw new Error('销售单不存在或已作废');
+    voidSaleInLedger(l, s, cfg);
+    await saveLedger(l, cfg); await markPending(cfg);
+    return { ok: true };
+  }
+
+  // ============ v17.9 预充值平台业务（消耗 ⇄ 销售额配对 / 收益权威实体）============
+  // 归属原则：平台侧「记充值 / 录入消耗 / 录入销售额 / 录入收益」仅归属平台；
+  // 项目侧快捷操作仅归属项目。项目与平台可通过「关联绑定」共享同一份业务单据，
+  // 任一侧编辑/作废都同步另一侧，弹框口径一致；历史实体一律不改动。
+  // 消耗只扣平台余额、不进账本明细；销售额与收益记收入进账本明细。
+
+  // 由关联绑定自动补齐单据的 accountId / projectId（不强制归属，用户仍可手选）
+  function pmResolveLink(l, input) {
+    let accountId = input.accountId || '';
+    let projectId = input.projectId || '';
+    if (accountId && !projectId) {
+      const acc = (l.prepaid || []).find(a => a.id === accountId && !a.deleted && a.kind === 'account');
+      if (acc && acc.projectId) projectId = acc.projectId;
+    }
+    if (!accountId && projectId) {
+      const proj = (l.projects || []).find(p => p.id === projectId && !p.deleted);
+      if (proj && Array.isArray(proj.platformRefs)) {
+        accountId = proj.platformRefs.find(id =>
+          (l.prepaid || []).some(a => a.id === id && !a.deleted && a.kind === 'account')) || '';
+      }
+    }
+    const acc = (l.prepaid || []).find(a => a.id === accountId && !a.deleted && a.kind === 'account');
+    return { accountId, projectId, acc, platformName: (acc && acc.platform) || '' };
+  }
+
+  // 内部：创建一条与消耗配对的销售额（含账本收入流水），并把双方 id 互指
+  function createPairedSale(l, c, cfg, opts) {
+    opts = opts || {};
+    const amount = opts.saleAmount != null ? opts.saleAmount : Math.round((c.qty || 0) * (c.salePrice || 0));
+    if (!(amount > 0)) return null;
+    const ts = nowISO();
+    const s = Object.assign(baseEntity({}, cfg), {
+      accountId: c.accountId || '', itemId: c.itemId || '', productId: c.productId || '',
+      projectId: c.projectId || '', productName: c.productName || '', platformName: c.platformName || '',
+      qty: c.qty || 0, unitPrice: c.salePrice || 0, amount,
+      date: c.date || ts.slice(0, 10), note: opts.note || c.note || '销售额',
+      category: opts.category || c.category || '其他', consumeId: c.id, unitFixed: true
+    });
+    const flow = Object.assign(baseEntity({}, cfg), {
+      type: 'income', amount, category: s.category,
+      note: '销售 ' + (s.productName || '') + (s.qty ? ' ×' + s.qty : ''), date: s.date,
+      sourceModule: 'project_mgmt', sourceType: 'app_sale', sourceId: s.id,
+      projectId: s.projectId, flowKind: 'app_sale', accountName: s.platformName || undefined,
+      unitFixed: true
+    });
+    s.flowRecordId = flow.id;
+    (l.appSales = l.appSales || []).push(s);
+    (l.records = l.records || []).push(flow);
+    c.saleId = s.id;
+    return s;
+  }
+  // 内部：同步配对销售额实体的账本收入流水
+  function syncSaleFlow(l, s, cfg) {
+    const ts = nowISO();
+    const flow = (l.records || []).find(r => !r.deleted &&
+      (r.id === s.flowRecordId || (r.sourceType === 'app_sale' && r.sourceId === s.id)));
+    if (flow) {
+      flow.amount = s.amount; flow.date = s.date; flow.category = s.category || '其他';
+      flow.note = '销售 ' + (s.productName || '') + (s.qty ? ' ×' + s.qty : '');
+      flow.accountName = s.platformName || undefined; flow.projectId = s.projectId;
+      flow.updatedAt = ts; flow.updatedBy = cfg.deviceId;
+    }
+    s.updatedAt = ts; s.updatedBy = cfg.deviceId;
+  }
+
+  // 录入消耗（单条）：项目/平台关联自动补齐 projectId，携带销售单价与配对位
   async function pmAppConsume(input, cfg) {
     const l = await getLedger();
-    const accId = input.accountId || '';
-    const acc = (l.prepaid || []).find(a => a.id === accId && !a.deleted && a.kind === 'account');
+    const link = pmResolveLink(l, input);
+    const acc = link.acc;
     if (!acc) throw new Error('请选择预充值平台账户');
     const qty = Math.max(0, Number(input.qty) || 0);
     if (qty <= 0) throw new Error('数量必须大于 0');
@@ -818,116 +1291,510 @@
     const amount = Math.round(qty * unitPrice);
     if ((acc.balance || 0) < amount) throw new Error('平台余额不足（需 ' + (amount / 100).toFixed(2) + ' 元）');
     const date = input.date || nowISO().slice(0, 10);
+    const salePrice = input.salePrice != null ? fen(input.salePrice) : 0;
     const ent = Object.assign(baseEntity(input, cfg), {
-      projectId: input.projectId || '', accountId: accId, productId: input.productId || '',
-      qty, unitPrice, amount, date, note: (input.note || '').trim() || '消耗', unitFixed: true
+      accountId: acc.id, projectId: link.projectId, platformName: link.platformName,
+      itemId: input.itemId || '', productId: input.productId || '', productName: input.productName || '',
+      qty, unitPrice, amount, date, note: (input.note || '').trim() || '消耗',
+      salePrice, saleId: '', unitFixed: true
     });
     (l.appConsumes = l.appConsumes || []).push(ent);
     acc.balance = (acc.balance || 0) - amount; acc.updatedAt = nowISO(); acc.updatedBy = cfg.deviceId;
     (l.prepaid = l.prepaid || []).push(Object.assign(baseEntity({}, cfg), {
-      kind: 'txn', accountId: accId, type: 'consume', amount, date, sourceId: ent.id,
-      note: '消耗 ' + (input.productName || '') + ' ×' + qty, unitFixed: true
+      kind: 'txn', accountId: acc.id, type: 'consume', amount, date, sourceId: ent.id,
+      projectId: ent.projectId, note: '消耗 ' + (input.productName || '') + ' ×' + qty, unitFixed: true
     }));
     await saveLedger(l, cfg); await markPending(cfg);
     return ent;
   }
 
-  // 录入销售额：只记收入数字，不计算差额；进账本明细（flowKind=app_sale）
+  // v17.9 一次录入「消耗 + 配对销售额」：用户确认两个金额后同步生成两条单据
+  async function pmAddConsumeWithSale(input, cfg) {
+    const l = await getLedger();
+    const link = pmResolveLink(l, input);
+    const acc = link.acc;
+    if (!acc) throw new Error('请选择预充值平台账户');
+    const qty = Math.max(0, Number(input.qty) || 0);
+    if (qty <= 0) throw new Error('数量必须大于 0');
+    const unitPrice = fen(input.unitPrice);
+    const amount = Math.round(qty * unitPrice);
+    if ((acc.balance || 0) < amount) throw new Error('平台余额不足（需 ' + (amount / 100).toFixed(2) + ' 元）');
+    const date = input.date || nowISO().slice(0, 10);
+    const salePrice = input.salePrice != null ? fen(input.salePrice) : 0;
+    const saleAmount = input.saleAmount != null ? fen(input.saleAmount) : Math.round(qty * salePrice);
+    const c = Object.assign(baseEntity({}, cfg), {
+      accountId: acc.id, projectId: link.projectId, platformName: link.platformName,
+      itemId: input.itemId || '', productId: input.productId || '', productName: input.productName || '',
+      qty, unitPrice, amount, date, note: (input.note || '').trim() || '消耗',
+      salePrice, saleId: '', category: input.category || '其他', unitFixed: true
+    });
+    (l.appConsumes = l.appConsumes || []).push(c);
+    acc.balance = (acc.balance || 0) - amount; acc.updatedAt = nowISO(); acc.updatedBy = cfg.deviceId;
+    (l.prepaid = l.prepaid || []).push(Object.assign(baseEntity({}, cfg), {
+      kind: 'txn', accountId: acc.id, type: 'consume', amount, date, sourceId: c.id,
+      projectId: c.projectId, note: '消耗 ' + (c.productName || '') + ' ×' + qty, unitFixed: true
+    }));
+    let s = null;
+    if (input.createSale !== false && saleAmount > 0) {
+      s = createPairedSale(l, c, cfg, { saleAmount, category: input.saleCategory || input.category || '其他', note: input.note || '' });
+    }
+    await saveLedger(l, cfg); await markPending(cfg);
+    return { consume: c, sale: s };
+  }
+
+  // 录入销售额（单条）：支持逐笔对应某个消耗记录 consumeId，配对后双向联动
   async function pmAppSale(input, cfg) {
     const l = await getLedger();
     const amount = fen(input.amount);
     if (amount <= 0) throw new Error('销售额必须大于 0');
     const date = input.date || nowISO().slice(0, 10);
+    const link = pmResolveLink(l, input);
     const ent = Object.assign(baseEntity(input, cfg), {
-      projectId: input.projectId || '', accountId: input.accountId || '', productId: input.productId || '',
+      accountId: link.accountId, projectId: link.projectId, platformName: link.platformName,
+      itemId: input.itemId || '', productId: input.productId || '', productName: input.productName || '',
       qty: Number(input.qty) || 0, unitPrice: fen(input.unitPrice), amount,
-      date, note: (input.note || '').trim() || '销售额', unitFixed: true
+      date, note: (input.note || '').trim() || '销售额', category: input.category || '其他',
+      consumeId: input.consumeId || '', unitFixed: true
     });
     (l.appSales = l.appSales || []).push(ent);
     const flow = Object.assign(baseEntity({}, cfg), {
-      type: 'income', amount, category: input.category || '其他',
+      type: 'income', amount, category: ent.category,
       note: '销售 ' + (input.productName || '') + (input.qty ? ' ×' + input.qty : ''),
       date, sourceModule: 'project_mgmt', sourceType: 'app_sale', sourceId: ent.id,
-      projectId: ent.projectId, flowKind: 'app_sale', accountName: (input.platformName || '').trim() || undefined,
+      projectId: ent.projectId, flowKind: 'app_sale', accountName: link.platformName || undefined,
       unitFixed: true
     });
     ent.flowRecordId = flow.id;
     (l.records = l.records || []).push(flow);
+    if (ent.consumeId) {
+      const c = (l.appConsumes || []).find(x => x.id === ent.consumeId && !x.deleted);
+      if (c && !c.saleId) { c.saleId = ent.id; c.updatedAt = nowISO(); c.updatedBy = cfg.deviceId; }
+    }
     await saveLedger(l, cfg); await markPending(cfg);
     return ent;
   }
 
-  // 编辑消耗：金额=数量×单价，按差额调整平台余额，并更新对应余额流水
+  // 编辑消耗：金额=数量×消耗单价，按差额调整平台余额；配对销售额自动同步更新
   async function pmEditAppConsume(id, input, cfg) {
     const l = await getLedger();
     const e = (l.appConsumes || []).find(x => x.id === id && !x.deleted);
     if (!e) throw new Error('消耗记录不存在');
-    const acc = (l.prepaid || []).find(a => a.id === input.accountId && !a.deleted);
+    const link = pmResolveLink(l, input);
+    const acc = link.acc;
     if (!acc) throw new Error('请选择平台');
     const qty = Math.max(0, Number(input.qty) || 0);
-    const amount = Math.round(qty * fen(input.unitPrice));
-    if (e.accountId === input.accountId) {
-      acc.balance = (acc.balance || 0) + (e.amount || 0) - amount; // 退回旧、扣新
-    } else {
+    const unitPrice = fen(input.unitPrice);
+    const amount = Math.round(qty * unitPrice);
+    const oldAmount = e.amount || 0;
+    if (e.accountId === acc.id) acc.balance = (acc.balance || 0) + oldAmount - amount;
+    else {
       const oldAcc = (l.prepaid || []).find(a => a.id === e.accountId && !a.deleted);
-      if (oldAcc) oldAcc.balance = (oldAcc.balance || 0) + (e.amount || 0);
+      if (oldAcc) oldAcc.balance = (oldAcc.balance || 0) + oldAmount;
       acc.balance = (acc.balance || 0) - amount;
     }
-    e.accountId = input.accountId; e.productId = input.productId; e.qty = qty;
-    e.unitPrice = fen(input.unitPrice); e.amount = amount;
-    e.date = input.date || e.date; e.note = (input.note || '').trim();
-    e.updatedAt = nowISO(); e.updatedBy = cfg.deviceId;
-    // 同步对应余额流水（按 type=consume + sourceId）
+    acc.updatedAt = nowISO(); acc.updatedBy = cfg.deviceId;
+    const salePrice = input.salePrice != null ? fen(input.salePrice) : (e.salePrice || 0);
+    const saleAmount = input.saleAmount != null ? fen(input.saleAmount) : Math.round(qty * salePrice);
+    Object.assign(e, {
+      accountId: acc.id, projectId: input.projectId || link.projectId || '',
+      platformName: link.platformName || '', itemId: input.itemId || '',
+      productId: input.productId || '', productName: input.productName || e.productName || '',
+      qty, unitPrice, amount, salePrice,
+      date: input.date || e.date, note: (input.note || '').trim(),
+      updatedAt: nowISO(), updatedBy: cfg.deviceId
+    });
     const txn = (l.prepaid || []).find(t => !t.deleted && t.kind === 'txn' && t.sourceId === id);
-    if (txn) { txn.accountId = input.accountId; txn.amount = amount; txn.date = e.date; txn.updatedAt = nowISO(); }
+    if (txn) { txn.accountId = acc.id; txn.amount = amount; txn.date = e.date; txn.projectId = e.projectId; txn.updatedAt = nowISO(); }
+    // 配对销售额：存在则同步，勾选新建则补建，取消勾选则作废配对
+    let s = pmPairedSale(l, e);
+    if (s) {
+      if (input.createSale === false) {
+        // 只作废配对销售额与其收入流水，消耗本身与平台余额保持原样
+        const flow = (l.records || []).find(r => !r.deleted &&
+          (r.id === s.flowRecordId || (r.sourceType === 'app_sale' && r.sourceId === s.id)));
+        if (flow) { flow.deleted = true; flow.updatedAt = nowISO(); flow.updatedBy = cfg.deviceId; }
+        s.deleted = true; s.updatedAt = nowISO(); s.updatedBy = cfg.deviceId;
+        e.saleId = ''; s = null;
+      } else {
+        Object.assign(s, {
+          accountId: e.accountId, projectId: e.projectId, platformName: e.platformName,
+          itemId: e.itemId, productId: e.productId, productName: e.productName,
+          qty, unitPrice: salePrice, amount: saleAmount, date: e.date,
+          note: input.note || s.note, category: input.saleCategory || input.category || s.category || '其他'
+        });
+        syncSaleFlow(l, s, cfg);
+      }
+    } else if (input.createSale !== false && saleAmount > 0) {
+      s = createPairedSale(l, e, cfg, { saleAmount, category: input.saleCategory || input.category || '其他', note: input.note || '' });
+    }
     await saveLedger(l, cfg); await markPending(cfg);
-    return e;
+    return { consume: e, sale: s };
   }
 
-  // 作废消耗：按金额退回平台余额，软删消耗与余额流水
   async function pmVoidAppConsume(id, cfg) {
     const l = await getLedger();
     const e = (l.appConsumes || []).find(x => x.id === id && !x.deleted);
     if (!e) throw new Error('消耗记录不存在或已作废');
-    const acc = (l.prepaid || []).find(a => a.id === e.accountId && !a.deleted);
-    if (acc) { acc.balance = (acc.balance || 0) + (e.amount || 0); acc.updatedAt = nowISO(); acc.updatedBy = cfg.deviceId; }
-    (l.prepaid || []).forEach(t => { if (!t.deleted && t.kind === 'txn' && t.sourceId === id) { t.deleted = true; t.updatedAt = nowISO(); } });
-    e.deleted = true; e.updatedAt = nowISO(); e.updatedBy = cfg.deviceId;
+    voidAppConsumeInLedger(l, e, cfg);
     await saveLedger(l, cfg); await markPending(cfg);
     return { ok: true };
   }
 
-  // 编辑销售额：软更新实体 + 对应账本收入流水
+  // 编辑销售额：同步账本收入流水；数量变化或改选对应消耗时，配对消耗与平台余额同步
   async function pmEditAppSale(id, input, cfg) {
     const l = await getLedger();
     const e = (l.appSales || []).find(x => x.id === id && !x.deleted);
     if (!e) throw new Error('销售额记录不存在');
     const amount = fen(input.amount);
-    e.accountId = input.accountId || ''; e.productId = input.productId; e.qty = Number(input.qty) || 0;
-    e.unitPrice = fen(input.unitPrice); e.amount = amount;
-    e.date = input.date || e.date; e.note = (input.note || '').trim();
-    e.updatedAt = nowISO(); e.updatedBy = cfg.deviceId;
-    const acc = (l.prepaid || []).find(a => a.id === input.accountId && !a.deleted);
-    const flow = (l.records || []).find(r => (r.id === e.flowRecordId || (r.sourceType === 'app_sale' && r.sourceId === id)) && !r.deleted);
-    if (flow) {
-      flow.amount = amount; flow.date = e.date; flow.category = input.category || '其他';
-      flow.note = '销售 ' + (input.productName || '') + (input.qty ? ' ×' + input.qty : '');
-      flow.accountName = (input.platformName || acc?.platform || '').trim() || undefined; flow.updatedAt = nowISO();
+    const link = pmResolveLink(l, input);
+    const qty = Number(input.qty) || 0;
+    Object.assign(e, {
+      accountId: link.accountId, projectId: input.projectId || link.projectId || '',
+      platformName: link.platformName || '', itemId: input.itemId || '',
+      productId: input.productId || '', productName: input.productName || e.productName || '',
+      category: input.category || e.category || '其他', qty,
+      unitPrice: fen(input.unitPrice), amount,
+      date: input.date || e.date, note: (input.note || '').trim(),
+      updatedAt: nowISO(), updatedBy: cfg.deviceId
+    });
+    // 配对关系：改选对应消耗时先解除旧配对
+    const wantConsumeId = input.consumeId !== undefined ? (input.consumeId || '') : (e.consumeId || '');
+    if (wantConsumeId !== e.consumeId) {
+      const oldC = (l.appConsumes || []).find(x => x.id === e.consumeId && !x.deleted);
+      if (oldC) { oldC.saleId = ''; oldC.updatedAt = nowISO(); }
     }
+    e.consumeId = wantConsumeId;
+    const c = wantConsumeId ? (l.appConsumes || []).find(x => x.id === wantConsumeId && !x.deleted) : null;
+    if (c) {
+      c.saleId = e.id; c.updatedAt = nowISO(); c.updatedBy = cfg.deviceId;
+      // 数量变化 → 消耗数量与消耗金额按消耗单价重算，平台余额与余额流水同步
+      if (qty > 0 && qty !== c.qty) {
+        const newCAmount = Math.round(qty * (c.unitPrice || 0));
+        const acc = (l.prepaid || []).find(a => a.id === c.accountId && !a.deleted && a.kind === 'account');
+        if (acc) { acc.balance = (acc.balance || 0) + (c.amount || 0) - newCAmount; acc.updatedAt = nowISO(); acc.updatedBy = cfg.deviceId; }
+        const txn = (l.prepaid || []).find(t => !t.deleted && t.kind === 'txn' && t.sourceId === c.id);
+        if (txn) { txn.amount = newCAmount; txn.updatedAt = nowISO(); }
+        c.qty = qty; c.amount = newCAmount; c.updatedAt = nowISO();
+      }
+      c.date = e.date; c.projectId = e.projectId; c.platformName = e.platformName;
+      c.itemId = e.itemId; c.productName = e.productName; c.updatedAt = nowISO();
+    }
+    syncSaleFlow(l, e, cfg);
     await saveLedger(l, cfg); await markPending(cfg);
     return e;
   }
 
-  // 作废销售额：软删实体与对应账本收入流水
   async function pmVoidAppSale(id, cfg) {
     const l = await getLedger();
     const e = (l.appSales || []).find(x => x.id === id && !x.deleted);
     if (!e) throw new Error('销售额记录不存在或已作废');
-    const flow = (l.records || []).find(r => (r.id === e.flowRecordId || (r.sourceType === 'app_sale' && r.sourceId === id)) && !r.deleted);
-    if (flow) { flow.deleted = true; flow.updatedAt = nowISO(); flow.updatedBy = cfg.deviceId; }
-    e.deleted = true; e.updatedAt = nowISO(); e.updatedBy = cfg.deviceId;
+    voidAppSaleInLedger(l, e, cfg);
     await saveLedger(l, cfg); await markPending(cfg);
     return { ok: true };
+  }
+
+  // ============ v17.9 收益记录（权威实体）：项目录入收益 ↔ 平台余额/明细双向联动 ============
+  async function pmAddPlatformIncome(input, cfg) {
+    const l = await getLedger();
+    const amount = fen(input.amount);
+    if (amount <= 0) throw new Error('收益金额必须大于 0');
+    const date = input.date || nowISO().slice(0, 10);
+    const link = pmResolveLink(l, input);
+    const inc = Object.assign(baseEntity({}, cfg), {
+      accountId: link.accountId, projectId: input.projectId || link.projectId || '',
+      platformName: link.platformName || input.platformName || '',
+      amount, date, note: String(input.note || '').trim(), category: input.category || '其他',
+      flowRecordId: '', txnId: '', unitFixed: true
+    });
+    const flow = Object.assign(baseEntity({}, cfg), {
+      type: 'income', amount, category: inc.category,
+      note: inc.note || ('平台收益' + (inc.platformName ? ' · ' + inc.platformName : '')), date,
+      sourceModule: 'project_mgmt', sourceType: 'platform_income', sourceId: inc.id,
+      projectId: inc.projectId, flowKind: 'platform_income',
+      accountName: inc.platformName || undefined, unitFixed: true
+    });
+    inc.flowRecordId = flow.id;
+    (l.platformIncomes = l.platformIncomes || []).push(inc);
+    (l.records = l.records || []).push(flow);
+    if (link.acc) {
+      link.acc.balance = (link.acc.balance || 0) + amount; link.acc.updatedAt = nowISO(); link.acc.updatedBy = cfg.deviceId;
+      const txn = Object.assign(baseEntity({}, cfg), {
+        kind: 'txn', accountId: link.acc.id, type: 'income', amount, date,
+        sourceId: inc.id, projectId: inc.projectId, note: '平台收益到账 · ' + link.acc.platform, unitFixed: true
+      });
+      inc.txnId = txn.id;
+      (l.prepaid = l.prepaid || []).push(txn);
+    }
+    await saveLedger(l, cfg); await markPending(cfg);
+    return inc;
+  }
+
+  async function pmEditPlatformIncome(id, input, cfg) {
+    const l = await getLedger();
+    const inc = (l.platformIncomes || []).find(x => x.id === id && !x.deleted);
+    if (!inc) throw new Error('收益记录不存在或已作废');
+    const amount = fen(input.amount);
+    if (amount <= 0) throw new Error('收益金额必须大于 0');
+    const date = input.date || inc.date, ts = nowISO();
+    const delta = amount - (inc.amount || 0);
+    // 旧平台余额回退
+    if (inc.txnId) {
+      const oldTxn = (l.prepaid || []).find(t => t.id === inc.txnId && !t.deleted);
+      if (oldTxn) {
+        const oldAcc = (l.prepaid || []).find(a => a.id === oldTxn.accountId && !a.deleted);
+        if (oldAcc) { oldAcc.balance = (oldAcc.balance || 0) - (oldTxn.amount || 0); oldAcc.updatedAt = ts; }
+        oldTxn.deleted = true; oldTxn.updatedAt = ts;
+      }
+    }
+    const link = pmResolveLink(l, input);
+    if (link.acc) {
+      link.acc.balance = (link.acc.balance || 0) + amount; link.acc.updatedAt = ts; link.acc.updatedBy = cfg.deviceId;
+      const txn = Object.assign(baseEntity({}, cfg), {
+        kind: 'txn', accountId: link.acc.id, type: 'income', amount, date,
+        sourceId: inc.id, projectId: input.projectId || link.projectId || '',
+        note: '平台收益到账 · ' + link.acc.platform, unitFixed: true
+      });
+      inc.txnId = txn.id;
+      (l.prepaid = l.prepaid || []).push(txn);
+    } else inc.txnId = '';
+    const flow = (l.records || []).find(r => !r.deleted && (r.id === inc.flowRecordId || r.sourceId === inc.id));
+    if (flow) {
+      flow.amount = amount; flow.date = date; flow.category = input.category || '其他';
+      flow.note = String(input.note || '').trim() || ('平台收益' + (link.platformName ? ' · ' + link.platformName : ''));
+      flow.accountName = link.platformName || undefined; flow.projectId = input.projectId || link.projectId || '';
+      flow.updatedAt = ts; flow.updatedBy = cfg.deviceId;
+    }
+    Object.assign(inc, {
+      accountId: link.accountId, projectId: input.projectId || link.projectId || '',
+      platformName: link.platformName || '', amount, date,
+      note: String(input.note || '').trim(), category: input.category || '其他',
+      updatedAt: ts, updatedBy: cfg.deviceId
+    });
+    await saveLedger(l, cfg); await markPending(cfg);
+    return inc;
+  }
+
+  async function pmVoidPlatformIncome(id, cfg) {
+    const l = await getLedger();
+    const inc = (l.platformIncomes || []).find(x => x.id === id && !x.deleted);
+    if (!inc) throw new Error('收益记录不存在或已作废');
+    voidIncomeInLedger(l, inc, cfg);
+    await saveLedger(l, cfg); await markPending(cfg);
+    return { ok: true };
+  }
+  // ============ v18.1 统一口径计算（纯函数：不写库、不改动任何历史实体） ============
+  // 口径：
+  // ① 关联平台的项目：只有「充值」计为消费；消耗扣的是平台余额，不二次计费；
+  // ② 项目收益合计 = 销售额 − 消耗额；平台收益合计 = 销售额 − 累计充值；
+  // ③ v18.1 总投入 = 所有计费项 = 充值(含手续费) + 采购(含运费) + 采购自用成本；手续费单列展示；
+  // ④ v18.1 毛利率 = 收益合计 ÷ 总投入（原为 ÷ 消耗额，分母改为全部计费项）；
+  // ⑤ 看板/卡片/操作流水/平台详情全部由这里实时算，录入、编辑、作废后自动更新。
+  function pmLinkedPlatformIds(l, projectId) {
+    const ids = [];
+    const accounts = (l.prepaid || []).filter(a => !a.deleted && a.kind === 'account');
+    const proj = (l.projects || []).find(p => p.id === projectId && !p.deleted);
+    (proj && Array.isArray(proj.platformRefs) ? proj.platformRefs : []).forEach(id => {
+      if (accounts.some(a => a.id === id) && !ids.includes(id)) ids.push(id);
+    });
+    accounts.forEach(a => { if (a.projectId === projectId && !ids.includes(a.id)) ids.push(a.id); });
+    return ids;
+  }
+
+  function pmProjectMetrics(l, projectId) {
+    const platformIds = pmLinkedPlatformIds(l, projectId);
+    const linked = platformIds.length > 0;
+    // 严格按 projectId 归属：平台自己的单据不会被算进项目（平台功能仅归属平台）
+    const own = x => !x.deleted && x.projectId === projectId;
+    const sum = (arr, f) => arr.reduce((s, x) => s + (f ? (f(x) || 0) : (x.amount || 0)), 0);
+    const recharges = (l.recharges || []).filter(own);
+    const consumes = (l.appConsumes || []).filter(own);
+    const appSales = (l.appSales || []).filter(own);
+    const incomes = (l.platformIncomes || []).filter(own);
+    const purchases = (l.purchases || []).filter(own);
+    const sales = (l.sales || []).filter(own);
+    const usages = (l.usage || []).filter(own);
+    const recharge = sum(recharges, x => (x.amount || 0) + (x.fee || 0)); // 含手续费
+    const rechargeFee = sum(recharges, x => x.fee || 0);                 // 手续费（单列展示，已含在 recharge 内）
+    const consume = sum(consumes);
+    const appSale = sum(appSales);
+    const manualIncome = sum(incomes);
+    const purchaseCost = sum(purchases, x => (x.total || 0) + (x.freight || 0));
+    const saleIncome = sum(sales, x => x.income || 0);
+    const saleProfit = sum(sales, x => x.profit || 0);
+    const selfUseCost = sum(usages.filter(u => u.usageType === 'self_use'), u => u.cost || 0);
+    const income = linked ? (appSale - consume) : manualIncome;    // 累计收益 / 收益合计
+    const gross = linked ? income : saleProfit;                     // 毛利
+    // v18.1 总投入 = 所有计费项：充值(含手续费) + 采购(含运费) + 采购自用成本；手续费已含在 recharge 内、另单列展示
+    const totalCost = linked ? (recharge + purchaseCost + selfUseCost) : purchaseCost;
+    const totalIncome = linked ? appSale : saleIncome;              // 总收入
+    // v18.1 毛利率 = 收益合计 ÷ 总投入（旧版为 ÷ 消耗额，分母改为全部计费项）
+    const marginBase = linked ? totalCost : purchaseCost;
+    const margin = marginBase > 0 ? gross / marginBase : 0;
+    const net = linked ? (appSale - recharge) : (manualIncome - recharge); // 净收益
+    const balance = platformIds.reduce((s, id) => {
+      const a = (l.prepaid || []).find(x => x.id === id && !x.deleted); return s + (a?.balance || 0);
+    }, 0);
+    return {
+      linked, platformIds, recharge, rechargeFee, consume, appSale, manualIncome,
+      purchaseCost, saleIncome, saleProfit, selfUseCost, income, totalCost, totalIncome,
+      gross, margin, net, balance,
+      counts: {
+        recharge: recharges.length, consume: consumes.length, appSale: appSales.length,
+        income: incomes.length, purchase: purchases.length, sale: sales.length
+      },
+      recharges, consumes, appSales, incomes
+    };
+  }
+
+  function pmPlatformMetrics(l, accountId) {
+    const own = x => !x.deleted && x.accountId === accountId;
+    const sum = (arr, f) => arr.reduce((s, x) => s + (f ? (f(x) || 0) : (x.amount || 0)), 0);
+    const acc = (l.prepaid || []).find(a => a.id === accountId && !a.deleted && a.kind === 'account');
+    const recharge = sum((l.recharges || []).filter(own), x => (x.amount || 0) + (x.fee || 0));
+    const consume = sum((l.appConsumes || []).filter(own));
+    const appSale = sum((l.appSales || []).filter(own));
+    const manualIncome = sum((l.platformIncomes || []).filter(own));
+    return {
+      balance: acc?.balance || 0, recharge, consume, appSale, manualIncome,
+      income: appSale - recharge,        // 平台收益合计 = 销售额 − 累计充值
+      projectIncome: appSale - consume,  // 项目参考口径 = 销售额 − 消耗额
+      counts: {
+        recharge: (l.recharges || []).filter(own).length,
+        consume: (l.appConsumes || []).filter(own).length,
+        appSale: (l.appSales || []).filter(own).length,
+        income: (l.platformIncomes || []).filter(own).length
+      }
+    };
+  }
+
+  // ============ v18.2 孤儿数据扫描与清理（脏数据修复，绝不碰有效数据） ============
+  // 背景：删除项目/平台时只软删主体，其下业务单据仍留在各集合；账本明细删了，
+  //       「全部项目检索」仍能翻出这些「孤儿单据」（如截图里「调拨给『』」项目名已空）。
+  // 安全不变量：
+  //   ① 单据只要有任一宿主（项目/平台）存活 → 一律不动；
+  //   ② 完全没有宿主引用的单据（独立数据） → 一律不动；
+  //   ③ 非项目来源的正常账本记录 → 一律不动；
+  //   ④ 只软删（写墓碑时间），随分块同步传播，不会被旧设备同步回来复活。
+  function pmLiveHosts(l) {
+    const liveProjects = new Set((l.projects || []).filter(x => !x.deleted).map(x => x.id));
+    const liveAccounts = new Set((l.prepaid || []).filter(x => !x.deleted && x.kind === 'account').map(x => x.id));
+    const accByName = {}; // 含已删，用于判断 accountName 指向的宿主是否还在
+    (l.prepaid || []).filter(x => x.kind === 'account').forEach(a => {
+      if (!accByName[a.platform] || a.deleted !== true) accByName[a.platform] = a.id;
+    });
+    return { liveProjects, liveAccounts, accByName };
+  }
+  // 'live'=有存活宿主 / 'none'=无宿主引用 / 'orphan'=宿主全删
+  function pmHostState(refs, hosts) {
+    const real = (refs || []).filter(r => r && r.id);
+    if (!real.length) return 'none';
+    for (const r of real) {
+      const live = r.t === 'project' ? hosts.liveProjects.has(r.id) : hosts.liveAccounts.has(r.id);
+      if (live) return 'live';
+    }
+    return 'orphan';
+  }
+  function pmEntityState(e, hosts) {
+    return pmHostState([
+      { t: 'project', id: e.projectId },
+      { t: 'account', id: e.accountId },
+      { t: 'project', id: e.toProjectId },
+      ...(Array.isArray(e.fromProjectIds) ? e.fromProjectIds.map(id => ({ t: 'project', id })) : [])
+    ], hosts);
+  }
+  function pmRecordState(r, hosts) {
+    return pmHostState([
+      { t: 'project', id: r.projectId },
+      { t: 'account', id: r.accountName ? hosts.accByName[r.accountName] : '' }
+    ], hosts);
+  }
+  // 关联流水只认精确 id 关联，且关联记录自身不指向存活宿主才联动清理
+  function pmLinkedFlowIds(l, e, hosts) {
+    const recs = [], txns = [];
+    (l.records || []).forEach(r => {
+      if (r.deleted) return;
+      if ((e.flowRecordId && r.id === e.flowRecordId) || (e.id && r.sourceId === e.id)) {
+        if (pmRecordState(r, hosts) !== 'live') recs.push(r.id);
+      }
+    });
+    (l.prepaid || []).forEach(t => {
+      if (t.deleted || t.kind !== 'txn') return;
+      if ((e.txnId && t.id === e.txnId) || (e.id && t.sourceId === e.id)) txns.push(t.id);
+    });
+    return { recs, txns };
+  }
+  function pmScanOrphansIn(l) {
+    const hosts = pmLiveHosts(l);
+    const groups = [];
+    const add = (key, label, coll, list, descOf, amountOf) => {
+      const items = list.map(e => {
+        const lk = pmLinkedFlowIds(l, e, hosts);
+        return {
+          id: e.id, date: e.date || e.inDate || '', amount: amountOf(e),
+          desc: descOf(e), linkedRecords: lk.recs, linkedTxns: lk.txns
+        };
+      });
+      if (items.length) groups.push({ key, label, coll, count: items.length, items });
+    };
+    const orphan = e => pmEntityState(e, hosts) === 'orphan';
+    add('purchases', '采购单', 'purchases', (l.purchases || []).filter(x => !x.deleted && orphan(x)),
+      e => '采购' + (e.productName ? ' · ' + e.productName : ''), e => (e.total || 0) + (e.freight || 0));
+    add('sales', '销售单', 'sales', (l.sales || []).filter(x => !x.deleted && orphan(x)),
+      e => '销售' + (e.productName ? ' · ' + e.productName : ''), e => e.income || 0);
+    add('usage', '出入库 / 调拨', 'usage', (l.usage || []).filter(x => !x.deleted && orphan(x)),
+      e => (e.usageType === 'transfer_out' ? '调拨' : e.usageType === 'self_use' ? '自用' : e.usageType === 'sale' ? '销售出库' : '出库') + (e.expenseCategory ? ' · ' + e.expenseCategory : ''),
+      e => e.cost || 0);
+    add('appConsumes', '消耗记录', 'appConsumes', (l.appConsumes || []).filter(x => !x.deleted && orphan(x)),
+      e => '消耗' + (e.productName ? ' · ' + e.productName : ''), e => e.amount || 0);
+    add('appSales', '销售额记录', 'appSales', (l.appSales || []).filter(x => !x.deleted && orphan(x)),
+      e => '销售额' + (e.productName ? ' · ' + e.productName : ''), e => e.amount || 0);
+    add('recharges', '充值记录', 'recharges', (l.recharges || []).filter(x => !x.deleted && orphan(x)),
+      e => '充值' + (e.platformName ? ' · ' + e.platformName : ''), e => (e.amount || 0) + (e.fee || 0));
+    add('platformIncomes', '收益记录', 'platformIncomes', (l.platformIncomes || []).filter(x => !x.deleted && orphan(x)),
+      e => '收益' + (e.platformName ? ' · ' + e.platformName : ''), e => e.amount || 0);
+    add('prepaidTxn', '平台余额流水', 'prepaid', (l.prepaid || []).filter(x => !x.deleted && x.kind === 'txn' && orphan(x)),
+      e => (e.type === 'recharge' ? '充值' : e.type === 'income' ? '收益' : '余额') + (e.note ? ' · ' + e.note : ''), e => e.amount || 0);
+    // 残留项目账本流水：检索会从 records(recharge/platform_income) 读到，宿主已删则清
+    const recItems = (l.records || []).filter(r => !r.deleted &&
+      ['recharge', 'platform_income', 'app_sale'].indexOf(r.flowKind) >= 0 &&
+      pmRecordState(r, hosts) === 'orphan'
+    ).map(r => ({
+      id: r.id, date: r.date || '', amount: r.amount || 0,
+      desc: (r.flowKind === 'recharge' ? '充值' : r.flowKind === 'platform_income' ? '收益' : '销售额') + (r.accountName ? ' · ' + r.accountName : ''),
+      linkedRecords: [], linkedTxns: []
+    }));
+    if (recItems.length) groups.push({ key: 'projectRecords', label: '残留项目账本流水', coll: 'records', count: recItems.length, items: recItems });
+    return { groups, total: groups.reduce((s, g) => s + g.count, 0) };
+  }
+  // 纯读扫描：不写任何数据，供 UI 先预览
+  async function pmScanOrphans() {
+    return pmScanOrphansIn(await getLedger());
+  }
+  // 按勾选类别软删孤儿及联动流水；只改被确认的实体，写墓碑随同步传播
+  async function pmCleanOrphans(keys, cfg) {
+    const l = await getLedger();
+    const scan = pmScanOrphansIn(l);
+    const chosen = Array.isArray(keys) && keys.length ? new Set(keys) : new Set(scan.groups.map(g => g.key));
+    const ts = nowISO();
+    const stat = {};
+    let total = 0;
+    const mark = (coll, id) => {
+      const e = (l[coll] || []).find(x => x.id === id);
+      if (e && !e.deleted) { e.deleted = true; e.updatedAt = ts; e.updatedBy = cfg.deviceId; return 1; }
+      return 0;
+    };
+    scan.groups.forEach(g => {
+      if (!chosen.has(g.key)) return;
+      let n = 0;
+      g.items.forEach(it => {
+        n += mark(g.coll, it.id);
+        (it.linkedRecords || []).forEach(rid => { n += mark('records', rid); });
+        (it.linkedTxns || []).forEach(tid => { n += mark('prepaid', tid); });
+      });
+      if (n > 0) { stat[g.key] = n; total += n; }
+    });
+    if (total > 0) { await saveLedger(l, cfg); await markPending(cfg); }
+    return { stat, total };
   }
 
   // 作废采购单：回退库存并清流水；批次已被消耗则拒绝，避免库存为负
@@ -1209,7 +2076,7 @@
   const PART_KEYS = [
     'records', 'accounts', 'liabilities', 'loans', 'goldTrades',
     'projects', 'products', 'prepaid', 'purchases', 'inventory', 'usage', 'sales', 'pmRules',
-    'appConsumes', 'appSales'
+    'appConsumes', 'appSales', 'projectItems', 'recharges', 'platformIncomes'
   ];
 
   function exportParts(l) {
@@ -1868,7 +2735,14 @@
     pmUpsert, pmRemove, pmGet, pmConfig,
     pmPurchaseIn, pmStockOf, pmConsume,
     pmAppConsume, pmAppSale, pmEditAppConsume, pmVoidAppConsume, pmEditAppSale, pmVoidAppSale,
+    pmAddConsumeWithSale,
     pmVoidPurchase, pmVoidUsage, pmEditPurchase, pmEditUsage,
+    pmAddRecharge, pmEditRecharge, pmVoidRecharge, pmEditSale, pmVoidSale,
+    pmAddPlatformIncome, pmEditPlatformIncome, pmVoidPlatformIncome,
+    // v18.0 统一口径计算（纯函数，供看板/卡片/操作流水/平台详情共用）
+    pmLinkedPlatformIds, pmProjectMetrics, pmPlatformMetrics,
+    // v18.2 孤儿数据扫描与清理（脏数据修复）
+    pmScanOrphans, pmCleanOrphans,
     rememberPaymentMethod, addPaymentMethod, renamePaymentMethod, deletePaymentMethod,
     getLocalDirHandle, setLocalDirHandle, clearLocalDirHandle, fsSupported, storageMode, localDirPath,
     pickLocalDir, mirrorToLocalDir, saveJsonNative, importJsonNative, setActiveBookNameGetter, storageHealth
