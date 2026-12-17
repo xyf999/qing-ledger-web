@@ -2071,13 +2071,27 @@
     return { assetTotal, liabilityTotal, lendOpen, borrowOpen, netWorth, goldValue, totalAsset };
   }
 
-  // ================= 分块序列化 / 合并 =================
-  // v9.0：项目管理实体纳入分块同步（每个实体独立 SHA 乐观锁）
-  const PART_KEYS = [
-    'records', 'accounts', 'liabilities', 'loans', 'goldTrades',
-    'projects', 'products', 'prepaid', 'purchases', 'inventory', 'usage', 'sales', 'pmRules',
-    'appConsumes', 'appSales', 'projectItems', 'recharges', 'platformIncomes'
-  ];
+  // ================= 数据分区单一注册表（v18.5）=================
+  // 所有数据通道（GitHub 分块同步 / qzb 导出导入 / qing 原生导出）都以这里为权威清单。
+  // 以后新增任何数据模块，只需在下方登记一次，就自动被「上传/拉取/导出/导入」全覆盖，
+  // 不再出现"某处加了字段但同步或导出漏掉"的不对应问题。
+  //   arrays        —— 数组型实体分区（每个实体独立 SHA 乐观锁）
+  //   meta          —— 挂在 meta 块上的标量/对象字段
+  //   qzbTopLevels  —— 在 qzb 兼容格式里有独立顶层字段的数组（其余归入 pm）
+  const DATA_LAYOUT = {
+    arrays: [
+      'records', 'accounts', 'liabilities', 'loans', 'goldTrades',
+      'projects', 'products', 'prepaid', 'purchases', 'inventory', 'usage', 'sales', 'pmRules',
+      'appConsumes', 'appSales', 'projectItems', 'recharges', 'platformIncomes'
+    ],
+    meta: [
+      'displayName', 'categories', 'budgets', 'devices', 'splitPeople', 'feeRate',
+      'paymentMethods', 'lastPaymentMethod', 'paymentMethodTombstones', 'paymentMethodAddedAt',
+      'catMeta', 'quickAmounts', 'p2pSource', 'goldPrice', 'pmSeeded', 'pmConfig'
+    ],
+    qzbTopLevels: ['records', 'accounts', 'liabilities', 'loans', 'goldTrades']
+  };
+  const PART_KEYS = DATA_LAYOUT.arrays;
 
   function exportParts(l) {
     const now = nowISO();
@@ -2085,21 +2099,14 @@
     PART_KEYS.forEach(k => {
       parts[k] = { kind: k, schemaVersion: SCHEMA, updatedAt: l.updatedAt || now, items: (l[k] || []).slice() };
     });
-    parts.meta = {
-      kind: 'meta', schemaVersion: SCHEMA, updatedAt: l.updatedAt || now,
-      displayName: l.displayName, categories: l.categories, budgets: l.budgets, devices: l.devices,
-      splitPeople: l.splitPeople, feeRate: l.feeRate,
-      // v16.0 支付方式列表与上次选择，随 meta 同步跨设备保留
-      paymentMethods: l.paymentMethods, lastPaymentMethod: l.lastPaymentMethod,
-      // v17.3 改名/删除墓碑：跨设备合并时以时间较晚者为准，删除不再被并集复活
-      paymentMethodTombstones: l.paymentMethodTombstones || [],
-      paymentMethodAddedAt: l.paymentMethodAddedAt || {},
-      // 本地APP兼容字段（分类图标/快捷金额/原始外壳），随 meta 同步以跨设备保留
-      catMeta: l.catMeta, quickAmounts: l.quickAmounts, p2pSource: l.p2pSource,
-      goldPrice: l.goldPrice,
-      pmSeeded: l.pmSeeded === true,  // v11.0 预设项目播种标记
-      pmConfig: l.pmConfig || defaultPMConfig()  // v9.0 项目管理配置（字段自定义/公式/默认值）
+    // v18.5：meta 由单一注册表 DATA_LAYOUT.meta 驱动，新增字段登记一次即自动纳入同步。
+    const metaDefaults = {
+      paymentMethodTombstones: [], paymentMethodAddedAt: {},
+      pmSeeded: l.pmSeeded === true, pmConfig: l.pmConfig || defaultPMConfig()
     };
+    const meta = { kind: 'meta', schemaVersion: SCHEMA, updatedAt: l.updatedAt || now };
+    DATA_LAYOUT.meta.forEach(k => { meta[k] = (k in metaDefaults) ? metaDefaults[k] : l[k]; });
+    parts.meta = meta;
     return parts;
   }
 
@@ -2162,9 +2169,8 @@
       return { applied: changed, changed: m.changed };
     }
     if (part.kind === 'meta') {
-      const META_FIELDS = ['displayName', 'categories', 'budgets', 'devices', 'splitPeople', 'feeRate',
-        'paymentMethods', 'lastPaymentMethod', 'paymentMethodTombstones', 'paymentMethodAddedAt',
-        'catMeta', 'quickAmounts', 'p2pSource', 'goldPrice', 'pmSeeded', 'pmConfig'];
+      // v18.5：与 exportParts 共用 DATA_LAYOUT.meta，保证导出/合并两侧字段一一对应
+      const META_FIELDS = DATA_LAYOUT.meta;
       const before = JSON.stringify(META_FIELDS.map(k => local[k]));
       if (part.displayName) local.displayName = part.displayName;
       if (part.categories && part.categories.expense?.length) local.categories = part.categories;
@@ -2716,7 +2722,7 @@
   }
 
   global.Store = {
-    SCHEMA, REGISTRY_PATH, PART_KEYS,
+    SCHEMA, REGISTRY_PATH, PART_KEYS, DATA_LAYOUT,
     openDB, txGet, txPut, txDel, uuid, nowISO, fen, migrate, summary,
     createLedger, getLedger, saveLedger, getLedgerOf, saveLedgerOf,
     getConfig, saveConfig, markPending,

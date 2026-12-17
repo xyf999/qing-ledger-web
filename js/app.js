@@ -1,6 +1,10 @@
-/* 轻账本 · 界面与交互 (app.js) v4 */
+/* 轻账本 · 界面与交互 (app.js) v18.5 */
 (function () {
   'use strict';
+  // v18.5：暴露版本与四板块能力标记，供 index.html 部署自检识别「app.js 是否为旧版」。
+  // 苹果端若只传了新 index.html 而漏传 app.js，会停在旧交互（tab 显示但点击无反应），此处让自检能报出来。
+  window.__QZB_APP_VER = '18.5';
+  window.__QZB_APP_PMVIEWS = true;
 
   const $ = id => document.getElementById(id);
   const yuan = fen => '¥' + (Number(fen || 0) / 100).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -72,9 +76,22 @@
     return base + ' <span class="tag tag-dup" title="与另一账本同名，用目录区分">' + esc(String(seg).slice(0, 14)) + '</span>';
   }
   function setStatus(kind, text) { const chip = $('syncChip'); chip.className = 'sync-chip ' + (kind || ''); $('syncText').textContent = text; }
-  function openModal(html) { $('modal').innerHTML = html; $('modalMask').classList.add('show'); }
-  function closeModal() { $('modalMask').classList.remove('show'); }
-  $('modalMask').addEventListener('click', e => { if (e.target === $('modalMask')) closeModal(); });
+  // v17.9 弹窗返回动作：侧滑/返回键与「取消」走同一条路径，逐级回到上一级页面
+  let pmModalBack = null;
+  function openModal(html, backFn) {
+    $('modal').innerHTML = html;
+    $('modalMask').classList.add('show');
+    pmModalBack = typeof backFn === 'function' ? backFn : null;
+  }
+  // 子表单弹窗：返回时回到它的上一级（平台详情 / 项目详情），而不是直接退出
+  function openSubModal(html) { openModal(html, () => pmFormDone()); }
+  function closeModal() { $('modalMask').classList.remove('show'); pmModalBack = null; }
+  // v17.9 遮罩点击与侧滑/返回键一致：优先执行弹窗返回动作（回到上一级页面）
+  function pmBackModal() {
+    if (pmModalBack) { const fn = pmModalBack; pmModalBack = null; fn(); }
+    else { pmReturnPlatform = ''; closeModal(); }
+  }
+  $('modalMask').addEventListener('click', e => { if (e.target === $('modalMask')) pmBackModal(); });
 
   // v8.0 只读角色写操作拦截（捕获阶段，一处覆盖所有增删改入口；服务端 403 为最终兜底）
   const WRITE_IDS = new Set([
@@ -136,6 +153,23 @@
     if (page === 'project') renderProject();
   }
   document.querySelectorAll('.tabbar button').forEach(b => b.addEventListener('click', () => go(b.dataset.page)));
+
+  // v17.8 安卓返回键 / 侧滑手势：逐级回退而不是直接退出 APP。
+  // 顺序：弹窗 → 项目详情 → 项目管理子板块 → 回到明细首页；最后才交给系统退出。
+  window.__qzbBack = function () {
+    const mask = $('modalMask');
+    if (mask && mask.classList.contains('show')) {
+      // v17.9：优先执行当前弹窗的返回动作（与「取消」一致），没有动作才直接关闭
+      pmBackModal();
+      return true;
+    }
+    const projActive = document.querySelector('#page-project')?.classList.contains('active');
+    if (projActive && pmView === 'detail') { pmView = 'list'; pmActiveProjectId = ''; renderProject(); return true; }
+    if (projActive && pmView !== 'list') { pmView = 'list'; renderProject(); return true; }
+    const active = document.querySelector('.page.active');
+    if (active && active.id !== 'page-list') { go('list'); return true; }
+    return false;
+  };
   // 悬浮 + 记账：记录来源页，保存后返回（视频式交互）
   $('fabAdd').onclick = () => go('add');
   // 悬浮 ✨ 智能录入：打开图三风格弹窗
@@ -1880,6 +1914,66 @@
   };
   $('importCfgFile').onchange = null;
 
+  // ============ v18.2 孤儿数据清理：扫描 → 预览（可勾选）→ 确认软删 ============
+  let orphanScanCache = null;
+  function renderOrphanResult(scan) {
+    const box = $('orphanResult'); if (!box) return;
+    if (!scan || !scan.total) {
+      box.innerHTML = '<div class="orphan-ok">✅ 没有发现孤儿数据，账本很干净。</div>';
+      return;
+    }
+    box.innerHTML = `
+      <div class="orphan-summary">扫描到 <b>${scan.total}</b> 条孤儿数据，分布在 ${scan.groups.length} 类。默认为全选，可取消勾选不想清理的类别。</div>
+      <div class="orphan-groups">
+        ${scan.groups.map(g => `
+          <label class="orphan-group">
+            <span class="orphan-group-head">
+              <input type="checkbox" class="orphan-chk" data-orphan-key="${g.key}" checked>
+              <b>${esc(g.label)}</b>
+              <span class="orphan-count">${g.count} 条</span>
+            </span>
+            <span class="orphan-items">${g.items.slice(0, 8).map(it =>
+              `<span class="orphan-item"><span>${esc(it.date || '')}${it.desc ? ' · ' + esc(it.desc) : ''}</span><span>${yuan(it.amount)}</span></span>`
+            ).join('')}${g.count > 8 ? `<span class="orphan-more">… 另 ${g.count - 8} 条</span>` : ''}</span>
+          </label>
+        `).join('')}
+      </div>
+      <div class="btn-row" style="margin-top:12px">
+        <button class="btn ghost small" id="btnOrphanAll">全选</button>
+        <button class="btn ghost small" id="btnOrphanNone">全不选</button>
+        <button class="btn danger small" id="btnOrphanClean">🧹 清理选中</button>
+      </div>
+      <div class="hint" style="margin-top:8px">清理前建议先「导出 ledger.json」备份。清理只作用于上面勾选的类别，采用软删除并同步到所有设备；<b>不影响任何仍有宿主在用的单据，也不影响正常账本明细</b>。</div>`;
+    $('btnOrphanAll').onclick = () => document.querySelectorAll('.orphan-chk').forEach(c => c.checked = true);
+    $('btnOrphanNone').onclick = () => document.querySelectorAll('.orphan-chk').forEach(c => c.checked = false);
+    $('btnOrphanClean').onclick = async () => {
+      const keys = Array.from(document.querySelectorAll('.orphan-chk:checked')).map(c => c.dataset.orphanKey);
+      if (!keys.length) { toast('请先勾选要清理的类别'); return; }
+      const n = scan.groups.filter(g => keys.includes(g.key)).reduce((s, g) => s + g.count, 0);
+      if (!confirm('确认清理选中的 ' + keys.length + ' 类、共 ' + n + ' 条孤儿数据？\n清理后会自动同步到所有设备，建议先导出备份。')) return;
+      try {
+        const res = await Store.pmCleanOrphans(keys, cfg);
+        toast('已清理 ' + res.total + ' 条孤儿数据');
+        orphanScanCache = null;
+        $('orphanResult').innerHTML = '<div class="orphan-ok">✅ 清理完成，共 ' + res.total + ' 条。已同步，稍后可再次扫描确认。</div>';
+        ledger = await Store.getLedger();
+        renderPmProjectCards && renderPmProjectCards();
+        renderSettings();
+        triggerSync && triggerSync();
+      } catch (err) { toast('清理失败：' + err.message); }
+    };
+  }
+  if ($('btnOrphanScan')) $('btnOrphanScan').onclick = async () => {
+    try {
+      $('orphanResult').innerHTML = '<div class="hint">扫描中…</div>';
+      const scan = await Store.pmScanOrphans();
+      orphanScanCache = scan;
+      renderOrphanResult(scan);
+    } catch (err) {
+      $('orphanResult').innerHTML = '<div class="orphan-ok" style="color:#d13">扫描失败：' + esc(err.message) + '</div>';
+    }
+  };
+
   async function refreshLocalStorageStatus() {
     const h = await Store.getLocalDirHandle();
     const mode = Store.storageMode();
@@ -2210,8 +2304,8 @@
   }
   async function pmReload() { ledger = await Store.getLedger(); }
 
-  // v12.0 两级视图：pmLanding（项目列表/产品库）→ pmDetail（项目专属页面）
-  let pmView = 'list'; // list | products | detail
+  // v12.0 两级视图：pmLanding（项目列表/平台/消耗产品/产品库）→ pmDetail（项目专属页面）
+  let pmView = 'list'; // list | platforms | items | products | detail
   const PM_FEATURE_LABELS = { flow: '收支流水（充值/收益）', purchase: '采购入库', inventory: '库存与出库（自用/损耗）', sale: '销售记账', search: '多维检索' };
 
   function pmFeatures(p) {
@@ -2225,11 +2319,15 @@
       if (pmView === 'detail' && !pmCurProject()) { pmView = 'list'; pmActiveProjectId = ''; }
       $('pmLanding').classList.toggle('hidden', pmView === 'detail');
       $('pmDetail').classList.toggle('hidden', pmView !== 'detail');
-      $('pmLandingList').classList.toggle('hidden', pmView === 'products');
+      $('pmLandingList').classList.toggle('hidden', pmView !== 'list');
+      $('pmLandingPlatforms').classList.toggle('hidden', pmView !== 'platforms');
+      $('pmLandingItems').classList.toggle('hidden', pmView !== 'items');
       $('pmLandingProducts').classList.toggle('hidden', pmView !== 'products');
       document.querySelectorAll('[data-pmview]').forEach(b => b.classList.toggle('active', b.dataset.pmview === (pmView === 'detail' ? 'list' : pmView)));
       renderPmProjectCards();
       renderPmProducts();
+      if (pmView === 'platforms') renderPmPlatforms();
+      if (pmView === 'items') renderPmConsumeItems();
       if (pmView === 'detail') renderPmDetail();
     })();
   }
@@ -2240,18 +2338,150 @@
     renderProject();
   });
 
-  // ---- 列表视图：项目卡片（点击进入专属页面） ----
+  // ================= v17.6 预充值平台（独立模块） =================
+  // 平台 = prepaid 里 kind=account 的账户，独立于任何项目
+  function renderPmPlatforms() {
+    const accts = rpAccounts();
+    const box = $('pmPlatformList');
+    if (!box) return;
+    box.innerHTML = accts.length ? accts.map(a => {
+      const consumes = (ledger.appConsumes || []).filter(x => !x.deleted && x.accountId === a.id);
+      const sales = (ledger.appSales || []).filter(x => !x.deleted && x.accountId === a.id);
+      const txns = (ledger.prepaid || []).filter(t => !t.deleted && t.kind === 'txn' && t.accountId === a.id);
+      return `<div class="pm-item pm-entry" data-platform="${a.id}">
+        <div class="t"><span class="pm-entry-icon">💳</span>${esc(a.platform)} ${a.ident ? '· ' + esc(a.ident) : ''}<span class="pm-inv-arrow">›</span></div>
+        <div class="s">余额 <b>${yuan2(a.balance || 0)}</b> · 消耗 ${consumes.length} 笔 / ${yuan2(consumes.reduce((s, x) => s + (x.amount || 0), 0))} · 销售 ${sales.length} 笔 / ${yuan2(sales.reduce((s, x) => s + (x.amount || 0), 0))}</div>
+        <div class="s">充值/流水 ${txns.length} 笔 · 点进入记充值 / 录入消耗 / 录入销售额</div>
+      </div>`;
+    }).join('') : '<div class="empty">还没有预充值平台，点右上「＋ 新建平台」创建。创建后可先给它充值。</div>';
+    box.querySelectorAll('[data-platform]').forEach(el => el.onclick = () => pmPlatformDetail(el.dataset.platform));
+  }
+
+  // v17.8 平台详情内的所有子表单：取消/保存后都回到「当前所选平台」，不再跳回列表
+  let pmReturnPlatform = '';
+  async function pmFormDone(msg) {
+    closeModal();
+    await renderProject();
+    if (msg) toast(msg);
+    if (pmReturnPlatform && pmView === 'platforms') pmPlatformDetail(pmReturnPlatform);
+    else pmReturnPlatform = '';
+    if (Sync.configured(cfg)) triggerSync();
+  }
+
+  // 平台详情（弹窗）：记充值 / 录入消耗 / 录入销售额 + 充值/消耗/销售流水
+  // v17.9 平台详情：固定底栏（编辑平台/关闭不随几百条流水滚动）+ 四类流水分区折叠
+  // 充值/消耗/销售额/收益 都是「仅归属平台」的单据；与项目通过关联绑定共享同一实体，双向联动
+  function pmPlatformDetail(accountId) {
+    const a = rpAccounts().find(x => x.id === accountId);
+    if (!a) return;
+    pmReturnPlatform = accountId;
+    const sorted = arr => (arr || []).slice().sort((x, y) => String(y.date).localeCompare(String(x.date)));
+    const consumes = sorted((ledger.appConsumes || []).filter(x => !x.deleted && x.accountId === a.id));
+    const sales = sorted((ledger.appSales || []).filter(x => !x.deleted && x.accountId === a.id));
+    const recharges = sorted((ledger.recharges || []).filter(x => !x.deleted && x.accountId === a.id));
+    const incomes = sorted((ledger.platformIncomes || []).filter(x => !x.deleted && x.accountId === a.id));
+    const itemName = id => ((ledger.projectItems || []).find(it => it.id === id && !it.deleted) || {}).name || '';
+    const cTotal = consumes.reduce((s, x) => s + (x.amount || 0), 0);
+    const sTotal = sales.reduce((s, x) => s + (x.amount || 0), 0);
+    const rTotal = recharges.reduce((s, x) => s + (x.amount || 0) + (x.fee || 0), 0);
+    const iTotal = incomes.reduce((s, x) => s + (x.amount || 0), 0);
+    // v18.0 平台收益合计 = 销售额 − 累计充值（自动随充值/销售额录入、编辑、作废更新）
+    const pm = Store.pmPlatformMetrics(ledger, a.id);
+    const platIncome = pm.income;
+    const projTag = pid => pid ? ' · 项目 ' + esc(pmProjName(pid) || '—') : '';
+    const rHtml = recharges.length ? recharges.map(x =>
+      `<div class="pm-item"><div class="t">💳 充值 ${yuan2(x.amount)}${x.fee ? ' + 手续费 ' + yuan2(x.fee) : ''}</div>
+        <div class="s">${esc(x.date)}${projTag(x.projectId)}${x.note ? ' · ' + esc(x.note) : ''}
+          <span class="pm-row-actions"><button data-prd-edit="${x.id}">改</button><button data-prd-del="${x.id}">作废</button></span></div></div>`
+    ).join('') : '<div class="empty">暂无充值记录，点上方「记充值」录入</div>';
+    const cHtml = consumes.length ? consumes.map(x =>
+      `<div class="pm-item"><div class="t">🔥 ${esc(itemName(x.itemId) || x.productName || '')} ×${x.qty} · ${yuan2(x.amount)}${x.saleId ? ' <span class="tag tag-current">已配销售额</span>' : ''}</div>
+        <div class="s">${esc(x.date)} · 消耗单价 ${yuan2(x.unitPrice)}${x.salePrice ? ' · 销售单价 ' + yuan2(x.salePrice) : ''}${projTag(x.projectId)}${x.note ? ' · ' + esc(x.note) : ''} <span class="pm-row-actions"><button data-pcd-edit="${x.id}">改</button><button data-pcd-del="${x.id}">作废</button></span></div></div>`
+    ).join('') : '<div class="empty">暂无消耗记录</div>';
+    const sHtml = sales.length ? sales.map(x =>
+      `<div class="pm-item"><div class="t">💵 ${esc(itemName(x.itemId) || x.productName || '')} · ${yuan2(x.amount)}${x.consumeId ? ' <span class="tag tag-current">对应消耗</span>' : ''}</div>
+        <div class="s">${esc(x.date)} · 数量 ${x.qty} · 销售单价 ${yuan2(x.unitPrice)}${projTag(x.projectId)}${x.note ? ' · ' + esc(x.note) : ''} <span class="pm-row-actions"><button data-psd-edit="${x.id}">改</button><button data-psd-del="${x.id}">作废</button></span></div></div>`
+    ).join('') : '<div class="empty">暂无销售额记录</div>';
+    const iHtml = incomes.length ? incomes.map(x =>
+      `<div class="pm-item"><div class="t">💰 收益 ${yuan2(x.amount)}</div>
+        <div class="s">${esc(x.date)}${projTag(x.projectId)}${x.note ? ' · ' + esc(x.note) : ''}
+          <span class="pm-row-actions"><button data-pi-edit="${x.id}">改</button><button data-pi-del="${x.id}">作废</button></span></div></div>`
+    ).join('') : '<div class="empty">暂无手工收益记录（收益已改为按公式自动计算，见上方「收益合计」）</div>';
+    const sec = (id, title, cnt, total, body) => `<details class="pmplat-sec" id="${id}">
+      <summary>${title} <span class="pmplat-cnt">${cnt} 笔 · ${yuan2(total)}</span></summary><div class="pmplat-sec-body">${body}</div></details>`;
+    openModal(`<div class="pmf-wrap pmplat-wrap">
+      <div class="pmf-head">
+        <div class="pmf-head-ic">💳</div>
+        <div class="pmf-head-txt"><h3>${esc(a.platform)}</h3><p>预充值平台 · 记充值 / 消耗 / 销售额 / 收益 均归属本平台</p></div>
+        <button type="button" class="pmf-close" id="btnPlatCloseX" aria-label="关闭">×</button>
+      </div>
+      <div class="pmf-body">
+        <div class="pm-stats" style="grid-template-columns:repeat(2,1fr)">
+          <div><div class="k">当前余额</div><div class="v">${yuan2(a.balance || 0)}</div></div>
+          <div><div class="k">累计充值</div><div class="v">${yuan2(rTotal)}</div></div>
+          <div><div class="k">消耗合计</div><div class="v down">${yuan2(cTotal)}</div></div>
+          <div><div class="k">销售合计</div><div class="v up">${yuan2(sTotal)}</div></div>
+          <div><div class="k">收益合计（销售额−充值）</div><div class="v ${platIncome >= 0 ? 'up' : 'down'}">${yuan2(platIncome)}</div></div>
+          <div><div class="k">项目口径收益（销售额−消耗）</div><div class="v ${pm.projectIncome >= 0 ? 'up' : 'down'}">${yuan2(pm.projectIncome)}</div></div>
+          <div><div class="k">关联项目</div><div class="v" style="font-size:12px">${esc(pmProjName(a.projectId) || '未关联')}</div></div>
+          <div><div class="k">手工收益记录（历史）</div><div class="v">${yuan2(iTotal)}</div></div>
+        </div>
+        <div class="pm-formula">📐 公式：<b>收益合计 = 销售额 − 累计充值</b>；消耗只扣平台余额，不二次计费。收益由单据自动算出，上方数值随记充值 / 录入消耗 / 录入销售额及改 / 作废实时更新。历史手工收益单独列在下方，不参与公式。</div>
+        <div class="pm-quick-grid" style="margin:10px 0">
+          <button class="pm-quick-btn q-recharge" id="btnPlatRecharge"><span class="qi">💳</span><span>记充值</span></button>
+          <button class="pm-quick-btn q-appconsume" id="btnPlatConsume"><span class="qi">🔥</span><span>录入消耗</span></button>
+          <button class="pm-quick-btn q-appsale" id="btnPlatSale"><span class="qi">💵</span><span>录入销售额</span></button>
+        </div>
+        <div class="hint" style="margin:0 0 8px">下方流水点开查看，每条可改/作废；与项目关联绑定后，同一笔在项目「操作流水」里也能看到并编辑，两侧数据自动对得上。消耗与销售额配对联动；关联项目后，项目里的「录入收益」会换成「录入消耗 / 录入销售额」，项目收益合计 = 销售额 − 消耗额。</div>
+        ${sec('pmplatR', '💳 充值记录', recharges.length, rTotal, rHtml)}
+        ${sec('pmplatC', '🔥 消耗记录', consumes.length, cTotal, cHtml)}
+        ${sec('pmplatS', '💵 销售额记录', sales.length, sTotal, sHtml)}
+        ${sec('pmplatI', '💰 手工收益记录（历史，不计入收益合计）', incomes.length, iTotal, iHtml)}
+      </div>
+      <div class="pmf-foot">
+        <button class="btn ghost" id="btnPlatEdit">编辑平台</button>
+        <button class="btn pmf-submit" id="btnPlatClose">关闭</button>
+      </div>
+    </div>`);
+    const shut = () => { pmReturnPlatform = ''; closeModal(); };
+    $('btnPlatClose').onclick = shut;
+    $('btnPlatCloseX').onclick = shut;
+    $('btnPlatEdit').onclick = () => pmAccountForm(a.id);
+    $('btnPlatRecharge').onclick = () => pmRechargeForm(a.id, {});
+    $('btnPlatConsume').onclick = () => pmAppConsumeForm(null, a.id);
+    $('btnPlatSale').onclick = () => pmAppSaleForm(null, a.id);
+    document.querySelectorAll('[data-prd-edit]').forEach(b => b.onclick = () => pmRechargeForm(a.id, { rechargeId: b.dataset.prdEdit }));
+    document.querySelectorAll('[data-prd-del]').forEach(b => b.onclick = async () => {
+      if (!confirm('作废这条充值？平台余额将回退，账本明细对应支出流水一并删除。')) return;
+      await Store.pmVoidRecharge(b.dataset.prdDel, cfg);
+      await pmFormDone('充值记录已作废，余额与明细已回退');
+    });
+    document.querySelectorAll('[data-pcd-edit]').forEach(b => b.onclick = () => pmAppConsumeForm(b.dataset.pcdEdit, a.id));
+    document.querySelectorAll('[data-pcd-del]').forEach(b => b.onclick = async () => {
+      if (!confirm('作废这条消耗？平台余额按金额退回，配对销售额与其账本收入流水一并作废。')) return;
+      await Store.pmVoidAppConsume(b.dataset.pcdDel, cfg); await pmFormDone('消耗与配对销售额已作废');
+    });
+    document.querySelectorAll('[data-psd-edit]').forEach(b => b.onclick = () => pmAppSaleForm(b.dataset.psdEdit, a.id));
+    document.querySelectorAll('[data-psd-del]').forEach(b => b.onclick = async () => {
+      if (!confirm('作废这条销售额？对应账本收入流水与配对消耗一并作废回退。')) return;
+      await Store.pmVoidAppSale(b.dataset.psdDel, cfg); await pmFormDone('销售额与配对消耗已作废');
+    });
+    document.querySelectorAll('[data-pi-edit]').forEach(b => b.onclick = () => pmIncomeEditForm(b.dataset.piEdit));
+    document.querySelectorAll('[data-pi-del]').forEach(b => b.onclick = async () => {
+      if (!confirm('作废这条收益？平台余额与账本收入流水将自动回退。')) return;
+      await Store.pmVoidPlatformIncome(b.dataset.piDel, cfg); await pmFormDone('收益已作废，余额与明细已回退');
+    });
+  }
   function pmCardStats(p) {
     const f = pmFeatures(p);
-    const purchases = (ledger.purchases || []).filter(x => !x.deleted && x.projectId === p.id);
-    const sales = (ledger.sales || []).filter(x => !x.deleted && x.projectId === p.id);
-    const recs = (ledger.records || []).filter(r => !r.deleted && r.projectId === p.id);
-    const cost = purchases.reduce((s, x) => s + (x.total || 0) + (x.freight || 0), 0);
-    const income = sales.reduce((s, x) => s + (x.income || 0), 0);
-    const profit = sales.reduce((s, x) => s + (x.profit || 0), 0);
-    const recharge = recs.filter(r => (r.flowKind || r.sourceType) === 'recharge').reduce((s, r) => s + (r.amount || 0), 0);
-    const incomeF = recs.filter(r => (r.flowKind || r.sourceType) === 'platform_income').reduce((s, r) => s + (r.amount || 0), 0);
-    return { f, cost, income, profit, recharge, incomeF, net: incomeF - recharge };
+    // v18.0 统一口径：与看板、操作流水共用一套公式，数据一变自动更新
+    const m = Store.pmProjectMetrics(ledger, p.id);
+    return {
+      f, m, linked: m.linked,
+      cost: m.purchaseCost, income: m.saleIncome, profit: m.saleProfit,
+      recharge: m.recharge, incomeF: m.income, net: m.net,
+      consume: m.consume, appSale: m.appSale
+    };
   }
   function renderPmProjectCards() {
     const list = (ledger.projects || []).filter(p => !p.deleted);
@@ -2259,8 +2489,13 @@
       const st = pmCardStats(p);
       const f = st.f;
       const lines = [];
-      if (f.includes('flow')) lines.push(`充值 ${yuan(st.recharge)} · 收益 ${yuan(st.incomeF)} · <b class="${st.net >= 0 ? 'up' : 'down'}">净收益 ${yuan(st.net)}</b>`);
-      if (f.includes('purchase') || f.includes('sale')) lines.push(`投入 ${yuan(st.cost)} · 收入 ${yuan(st.income)} · <b class="${st.profit >= 0 ? 'up' : 'down'}">毛利 ${yuan(st.profit)}</b>`);
+      if (st.linked) {
+        lines.push(`充值 ${yuan(st.recharge)} · 销售额 ${yuan(st.appSale)} · 消耗额 ${yuan(st.consume)} · <b class="${st.incomeF >= 0 ? 'up' : 'down'}">收益合计 ${yuan(st.incomeF)}</b>`);
+        lines.push(`平台余额 ${yuan(st.m.balance)} · <b class="${st.net >= 0 ? 'up' : 'down'}">净收益（销售额−充值）${yuan(st.net)}</b>`);
+      } else {
+        if (f.includes('flow')) lines.push(`充值 ${yuan(st.recharge)} · 收益 ${yuan(st.incomeF)} · <b class="${st.net >= 0 ? 'up' : 'down'}">净收益 ${yuan(st.net)}</b>`);
+        if (f.includes('purchase') || f.includes('sale')) lines.push(`投入 ${yuan(st.cost)} · 收入 ${yuan(st.income)} · <b class="${st.profit >= 0 ? 'up' : 'down'}">毛利 ${yuan(st.profit)}</b>`);
+      }
       const typeIcon = { recharge: '💳', trade: '📈', batch: '📦', custom: '⭐', general: '📁' }[p.ptype] || '📁';
       const statusDot = { active: '🟢', done: '✅', paused: '⏸️', archived: '📥' }[p.status || 'active'] || '🟢';
       return `<div class="pm-item pm-entry" data-pmopen="${p.id}">
@@ -2288,10 +2523,9 @@
       ? ('库存共用「' + srcName + '」：销售/出库时自动优先用它的货，成本划归本项目，对方自动生成调拨出库留痕（设置随项目同步到所有设备）。')
       : (proj.note || '功能：' + f.map(x => (PM_FEATURE_LABELS[x] || x).split('（')[0]).join('、'));
     // 子 tabs 按功能生成
-    const isRP = pmIsRechargePlatform();
-    const tabs = [['board', '看板']];
+    const tabs = [['board', '看板'], ['ops', '操作流水']];
     if (f.includes('flow')) tabs.push(['flow', '流水']);
-    if (isRP) tabs.push(['apprecharge', '消耗·销售']);
+    tabs.push(['apprecharge', '引用产品']); // v17.8 项目引用的消耗产品
     if (f.includes('purchase')) tabs.push(['purchase', '采购']);
     if (f.includes('inventory')) tabs.push(['inventory', '库存']);
     if (f.includes('sale')) tabs.push(['sale', '销售']);
@@ -2300,23 +2534,33 @@
     if (!tabs.some(t => t[0] === pmtab)) pmtab = 'board';
     $('pmDetailTabs').innerHTML = tabs.map(([k, label]) => `<button data-pmtab="${k}" class="${k === pmtab ? 'active' : ''}">${label}</button>`).join('');
     $('pmDetailTabs').querySelectorAll('[data-pmtab]').forEach(b => b.onclick = () => { pmtab = b.dataset.pmtab; renderPmDetail(); });
-    ['board', 'flow', 'apprecharge', 'purchase', 'inventory', 'sale', 'search', 'config'].forEach(t => {
+    ['board', 'ops', 'flow', 'apprecharge', 'purchase', 'inventory', 'sale', 'search', 'config'].forEach(t => {
       const el = $('pmtab-' + t); if (el) el.classList.toggle('hidden', t !== pmtab);
     });
-    // 快捷操作按功能显隐
+    // v18.0 快捷操作：关联平台后把「录入收益」替换为「录入消耗 / 录入销售额」
+    const pmLinkedIds = Store.pmLinkedPlatformIds(ledger, pmActiveProjectId);
+    const pmBoundPlatform = pmLinkedIds[0] || '';
     $('btnPmRecharge').style.display = f.includes('flow') ? '' : 'none';
-    $('btnPmAddIncome').style.display = f.includes('flow') ? '' : 'none';
+    $('btnPmAddIncome').style.display = (f.includes('flow') && !pmLinkedIds.length) ? '' : 'none';
+    if ($('btnPmAddConsume')) {
+      $('btnPmAddConsume').style.display = pmLinkedIds.length ? '' : 'none';
+      $('btnPmAddConsume').onclick = () => { pmReturnPlatform = ''; pmAppConsumeForm(null, pmBoundPlatform); };
+    }
+    if ($('btnPmAddAppSale')) {
+      $('btnPmAddAppSale').style.display = pmLinkedIds.length ? '' : 'none';
+      $('btnPmAddAppSale').onclick = () => { pmReturnPlatform = ''; pmAppSaleForm(null, pmBoundPlatform); };
+    }
     $('btnPmAddPurchase').style.display = f.includes('purchase') ? '' : 'none';
     $('btnPmAddSale').style.display = f.includes('sale') ? '' : 'none';
     $('btnPmAddSelfUse').style.display = f.includes('inventory') ? '' : 'none';
-    // v17.5 预充值平台快捷按钮：仅 recharge 项目显示
-    const rpBtns = ['btnPmAppConsume', 'btnPmAppSale'];
-    rpBtns.forEach(id => { const el = $(id); if (el) el.style.display = isRP ? '' : 'none'; });
-    $('pmQuickHint').textContent = '只显示本项目启用的功能；想增删功能点右上「编辑」。';
+    $('pmQuickHint').textContent = pmLinkedIds.length
+      ? '已关联预充值平台：原「录入收益」替换为「录入消耗 / 录入销售额」，仅归属当前项目并与平台详情共用同一份单据。只有充值计为消费，消耗扣的是平台余额、不二次计费；收益合计 = 销售额 − 消耗额，看板与操作流水按公式自动更新。'
+      : '记充值 / 录入收益 / 记销售都仅归属当前项目；在「操作流水」里可查看、修改、作废。项目在编辑页关联预充值平台后，录入收益会换成录入消耗 / 录入销售额，看板口径随之切换。';
     // 渲染各区块
     renderPmBoard();
+    renderPmOps();
     if (f.includes('flow')) renderPmFlows();
-    if (isRP) renderAppRecharge();
+    renderProjectItems();
     renderPmPurchases();
     renderPmAccounts();
     renderPmInventory();
@@ -2341,60 +2585,93 @@
       const fk = r.flowKind || r.sourceType || '';
       if (kind === 'recharge' && !(fk === 'recharge' || r.sourceType === 'recharge')) return false;
       if (kind === 'income' && !(fk === 'platform_income' || r.sourceType === 'platform_income')) return false;
-      // 项目归属：带 projectId 的必须匹配；旧数据无 projectId 的归入当前项目
-      if (r.projectId && r.projectId !== pid) return false;
+      // v17.8 严格只基于当前项目；无项目归属的历史流水不再算入任何项目
+      if (r.projectId !== pid) return false;
       return true;
     });
   }
 
-  // ============ v12.0 看板：按功能模块渲染统计与明细 ============
+  // ============ v18.0 看板：各板块统一由公式实时计算，关联平台自动切换口径 ============
   function renderPmBoard() {
     if (pmView !== 'detail' || !pmCurProject()) return;
     const proj = pmCurProject();
     const f = pmFeatures(proj);
+    const m = Store.pmProjectMetrics(ledger, pmActiveProjectId);
     const purchases = (ledger.purchases || []).filter(x => !x.deleted && x.projectId === pmActiveProjectId);
     const sales = (ledger.sales || []).filter(x => !x.deleted && x.projectId === pmActiveProjectId);
     const usages = (ledger.usage || []).filter(x => !x.deleted && (!x.projectId || x.projectId === pmActiveProjectId));
     const recharges = pmProjectFlows('recharge');
     const incomes = pmProjectFlows('income');
-    const sum = arr => arr.reduce((s, r) => s + (r.amount || 0), 0);
     const cells = [];
+    const push = (k, v, cls, tip) => cells.push({ k, v, cls: cls || '', tip: tip || '' });
     const hasTrade = f.includes('purchase') || f.includes('sale');
     const hasFlow = f.includes('flow');
-    const totalCost = purchases.reduce((s, p) => s + (p.total || 0) + (p.freight || 0), 0);
-    const totalIncome = sales.reduce((s, x) => s + (x.income || 0), 0);
-    const totalProfit = sales.reduce((s, x) => s + (x.profit || 0), 0);
-    if (hasTrade) {
-      cells.push({ k: '总投入', v: yuan(totalCost) });
-      cells.push({ k: '总收入', v: yuan(totalIncome) });
-      cells.push({ k: '毛利', v: yuan(totalProfit), cls: totalProfit >= 0 ? 'up' : 'down' });
-      cells.push({ k: '毛利率', v: (totalCost > 0 ? Math.round(totalProfit / totalCost * 100) : 0) + '%' });
-      cells.push({ k: '采购/销售笔数', v: purchases.length + ' / ' + sales.length });
-      if (f.includes('inventory')) cells.push({ k: '自用成本', v: yuan(usages.filter(u => u.usageType === 'self_use').reduce((s, u) => s + (u.cost || 0), 0)) });
-      // v13.0 跨项目挪用：货主项目看调拨出库成本，使用方项目看挪用转入成本
+    if (m.linked) {
+      // v18.1 口径：总投入=所有计费项(充值含手续费+采购含运费+采购自用)；毛利率=收益合计÷总投入；手续费单列
+      // 排版：行1 总投入/总收入/累计收益；行4 消耗笔数/消耗额合计/平台余额合计（每组各占满一行）
+      push('总投入（所有计费项）', yuan(m.totalCost), 'down', '充值+采购+自用(含手续费)');
+      push('总收入（销售额）', yuan(m.totalIncome), '', '销售额之和');
+      push('累计收益（收益合计）', yuan(m.income), m.income >= 0 ? 'up' : 'down', '销售额 − 消耗额');
+      push('毛利率', Math.round(m.margin * 100) + '%', '', '收益合计 ÷ 总投入');
+      push('净收益（销售额−充值）', yuan(m.net), m.net >= 0 ? 'up' : 'down', '与平台收益合计一致');
+      push('累计充值', yuan(m.recharge), 'down', '充值本金＋手续费');
+      push('手续费（充值）', yuan(m.rechargeFee), 'down', '已含在总投入内');
+      push('自用成本', yuan(m.selfUseCost), 'down', '采购自用成本');
+      push('手工收益记录（历史）', yuan(m.manualIncome), '', '不计入公式');
+      push('消耗/销售额笔数', m.counts.consume + ' / ' + m.counts.appSale, '', '当前项目单据数');
+      push('消耗额合计（不计费）', yuan(m.consume), 'down', '只扣平台余额');
+      push('平台余额合计', yuan(m.balance), '', '');
       const transfersOut = usages.filter(u => u.usageType === 'transfer_out' && u.projectId === pmActiveProjectId);
-      if (transfersOut.length) {
-        const outCost = transfersOut.reduce((s, u) => s + (u.cost || 0), 0);
-        cells.push({ k: '调拨出库成本（划归其他项目）', v: yuan(outCost), cls: 'down' });
+      if (transfersOut.length) push('调拨出库成本（划归其他项目）', yuan(transfersOut.reduce((s, u) => s + (u.cost || 0), 0)), 'down', '');
+    } else {
+      if (hasTrade) {
+        push('总投入', yuan(m.purchaseCost), '', '采购金额＋运费');
+        push('总收入', yuan(m.saleIncome), '', '销售单收入');
+        push('毛利', yuan(m.saleProfit), m.saleProfit >= 0 ? 'up' : 'down', '销售单利润');
+        push('毛利率', (m.purchaseCost > 0 ? Math.round(m.saleProfit / m.purchaseCost * 100) : 0) + '%', '', '毛利 ÷ 总投入');
+        push('采购/销售笔数', purchases.length + ' / ' + sales.length, '', '');
+        if (f.includes('inventory')) push('自用成本', yuan(m.selfUseCost), 'down', '');
+        const transfersOut = usages.filter(u => u.usageType === 'transfer_out' && u.projectId === pmActiveProjectId);
+        if (transfersOut.length) push('调拨出库成本（划归其他项目）', yuan(transfersOut.reduce((s, u) => s + (u.cost || 0), 0)), 'down', '');
+        const transferredIn = usages.filter(u => u.usageType !== 'transfer_out' && u.projectId === pmActiveProjectId && Array.isArray(u.fromProjectIds) && u.fromProjectIds.length);
+        if (transferredIn.length) push('跨项目挪用成本', yuan(transferredIn.reduce((s, u) => s + (u.cost || 0), 0)), 'down', '');
       }
-      const transferredIn = usages.filter(u => u.usageType !== 'transfer_out' && u.projectId === pmActiveProjectId && Array.isArray(u.fromProjectIds) && u.fromProjectIds.length);
-      if (transferredIn.length) {
-        const inCost = transferredIn.reduce((s, u) => s + (u.cost || 0), 0);
-        cells.push({ k: '跨项目挪用成本', v: yuan(inCost), cls: 'down' });
+      if (hasFlow) {
+        push('累计充值', yuan(m.recharge), 'down', '充值金额＋手续费');
+        push('累计收益', yuan(m.income), 'up', '手工录入收益之和');
+        push('净收益（收益−充值）', yuan(m.net), m.net >= 0 ? 'up' : 'down', '累计收益 − 累计充值');
       }
     }
-    if (hasFlow) {
-      const totalRecharge = sum(recharges), totalIncomeF = sum(incomes), net = totalIncomeF - totalRecharge;
-      cells.push({ k: '累计充值', v: yuan(totalRecharge), cls: 'down' });
-      cells.push({ k: '累计收益', v: yuan(totalIncomeF), cls: 'up' });
-      cells.push({ k: '净收益（收益−充值）', v: yuan(net), cls: net >= 0 ? 'up' : 'down' });
-    }
-    if (!cells.length) cells.push({ k: '提示', v: '去「编辑」勾选功能模块' });
-    $('pmStatsBox').innerHTML = `<div class="pm-stats">${cells.map(c => `<div><div class="k">${c.k}</div><div class="v ${c.cls || ''}">${c.v}</div></div>`).join('')}</div>`;
-    // 明细区：交易类显示产品汇总，流水类显示收支摘要，都没有则提示
+    if (!cells.length) push('提示', '去「编辑」勾选功能模块');
+    $('pmStatsBox').innerHTML = `<div class="pm-stats">${cells.map(c => `<div><div class="k">${c.k}</div><div class="v ${c.cls}">${c.v}</div>${c.tip ? `<div class="pm-cell-tip">${c.tip}</div>` : ''}</div>`).join('')}</div>`;
+    if ($('pmBoardFormula')) $('pmBoardFormula').innerHTML = m.linked
+      ? '📐 <b>已关联预充值平台</b>：<b>总投入＝所有计费项</b>（充值含手续费＋采购含运费＋采购自用成本，消耗扣平台余额不二次计费）；总收入＝销售额；<b>收益合计＝销售额 − 消耗额</b>；<b>毛利率＝收益合计 ÷ 总投入</b>；净收益＝销售额 − 累计充值（与平台收益合计一致）。充值手续费已计入总投入、另单列一格供核对。所有板块由单据实时算出，录入 / 改 / 作废后自动更新。'
+      : '📐 <b>未关联平台</b>：总投入＝采购金额＋运费；总收入＝销售单收入；毛利＝销售单利润；毛利率＝毛利 ÷ 总投入；净收益＝累计收益 − 累计充值。各板块同样由单据实时计算、自动更新。';
+    // 明细区：关联平台显示消耗产品维度的消耗额/销售额/差额；其余沿用原口径
     const prodCard = $('pmBoardProductsCard');
-    if (hasTrade) {
+    if (m.linked) {
       prodCard.classList.remove('hidden');
+      if ($('pmBoardProductsTitle')) $('pmBoardProductsTitle').textContent = '📋 消耗产品明细（消耗额 / 销售额 / 差额）';
+      const itemName = x => x.productName || rpItemName(x.itemId) || '自定义消耗';
+      const byItem = {};
+      m.consumes.forEach(c => { const k = itemName(c); (byItem[k] = byItem[k] || { consume: 0, sale: 0 }).consume += c.amount || 0; });
+      m.appSales.forEach(s => { const k = itemName(s); (byItem[k] = byItem[k] || { consume: 0, sale: 0 }).sale += s.amount || 0; });
+      const groups = Object.entries(byItem).map(([name, v]) =>
+        `<div class="pm-row"><span>${esc(name)}</span><span>消耗 ${yuan(v.consume)} · 销售额 ${yuan(v.sale)} · <b class="${v.sale - v.consume >= 0 ? 'up' : 'down'}">差额 ${yuan(v.sale - v.consume)}</b></span></div>`
+      ).join('');
+      const recent = [
+        ...m.consumes.map(c => ({ date: c.date, kind: '🔥 录入消耗', name: itemName(c), amount: c.amount, sign: '−', cls: 'down' })),
+        ...m.appSales.map(s => ({ date: s.date, kind: '💵 录入销售额', name: itemName(s), amount: s.amount, sign: '+', cls: 'up' }))
+      ].sort((a, b) => String(b.date).localeCompare(String(a.date))).slice(0, 10);
+      const recentHtml = recent.map(r =>
+        `<div class="pm-row"><span>${esc(r.date)} · ${r.kind} · ${esc(r.name)}</span><span class="${r.cls}">${r.sign}${yuan(r.amount)}</span></div>`
+      ).join('');
+      $('pmBoardProducts').innerHTML = (groups || recentHtml)
+        ? groups + (recentHtml ? '<div style="margin-top:8px">' + recentHtml + '</div>' : '')
+        : '<div class="empty">还没有消耗 / 销售额记录，用上方快捷操作录第一笔</div>';
+    } else if (hasTrade) {
+      prodCard.classList.remove('hidden');
+      if ($('pmBoardProductsTitle')) $('pmBoardProductsTitle').textContent = '📋 产品明细';
       const byProduct = {};
       purchases.forEach(p => { const k = p.productId || '未指定'; byProduct[k] = byProduct[k] || { cost: 0, income: 0, profit: 0 }; byProduct[k].cost += (p.total || 0) + (p.freight || 0); });
       sales.forEach(s => { const k = s.productId || '未指定'; byProduct[k] = byProduct[k] || { cost: 0, income: 0, profit: 0 }; byProduct[k].income += (s.income || 0); byProduct[k].profit += (s.profit || 0); });
@@ -2404,6 +2681,7 @@
       ).join('') : '<div class="empty">暂无产品明细</div>';
     } else if (hasFlow) {
       prodCard.classList.remove('hidden');
+      if ($('pmBoardProductsTitle')) $('pmBoardProductsTitle').textContent = '📋 收支明细';
       const rows = recharges.concat(incomes).sort((a, b) => String(b.date).localeCompare(String(a.date)));
       // 按账户名分组小计，充值/收益流水清晰列出
       const byAcc = {};
@@ -2427,8 +2705,9 @@
     const box = $('pmFlowList'); if (!box) return;
     const f = $('pmFlowFilter')?.value || 'all';
     const from = $('pmFlowFrom')?.value || '', to = $('pmFlowTo')?.value || '';
-    const recs = (ledger.records || []).filter(r => !r.deleted && (!r.projectId || r.projectId === pmActiveProjectId));
-    const kindName = { recharge: '充值', platform_income: '收益', purchase: '采购', sale: '销售', self_use: '自用', smart: '智能录入' };
+    // v17.8 项目流水严格只基于当前项目；跨项目请到「检索」选「全部项目」
+    const recs = (ledger.records || []).filter(r => !r.deleted && r.projectId === pmActiveProjectId);
+    const kindName = { recharge: '充值', platform_income: '收益', app_sale: '销售额', purchase: '采购', sale: '销售', self_use: '自用', smart: '智能录入' };
     let rows = recs.map(r => ({
       date: r.date, kind: r.flowKind || r.sourceType || '', type: r.type, amount: r.amount, note: r.note || '', category: r.category || '', accountName: r.accountName || ''
     }));
@@ -2453,220 +2732,670 @@
     });
   }
 
+  // ============ v17.8 项目操作流水：只基于当前项目，可查看/编辑/作废并联动回退 ============
+  const PM_OPS_NAMES = {
+    recharge: '记充值', platform_income: '录入收益', sale: '记销售', purchase: '采购入库',
+    self_use: '记自用', app_consume: '录入消耗', app_sale: '录入销售额'
+  };
+  function pmOpsRows() {
+    const pid = pmActiveProjectId;
+    const rows = [];
+    const push = (kind, id, date, title, amount, note) => rows.push({ kind, id, date, title, amount: amount || 0, note: note || '' });
+    (ledger.recharges || []).filter(x => !x.deleted && x.projectId === pid).forEach(x =>
+      push('recharge', x.id, x.date, '💳 记充值 · ' + (x.platformName || ''), (x.amount || 0) + (x.fee || 0), x.note || ''));
+    // v17.9 收益为权威实体：项目侧与平台详情共用同一份单据（不再从明细反推）
+    (ledger.platformIncomes || []).filter(x => !x.deleted && x.projectId === pid).forEach(x =>
+      push('platform_income', x.id, x.date, '💰 录入收益 · ' + (x.platformName || '未关联平台'), x.amount, x.note || ''));
+    (ledger.sales || []).filter(s => !s.deleted && s.projectId === pid).forEach(s => {
+      const pn = (ledger.products || []).find(p => p.id === s.productId && !p.deleted)?.name || '—';
+      push('sale', s.id, s.date, '📦 记销售 · ' + pn + ' ×' + s.qty, s.income, '利润 ' + yuan(s.profit || 0));
+    });
+    (ledger.purchases || []).filter(p => !p.deleted && p.projectId === pid).forEach(p => {
+      const pn = (ledger.products || []).find(x => x.id === p.productId && !x.deleted)?.name || '—';
+      push('purchase', p.id, p.date, '🛒 采购入库 · ' + pn + ' ×' + p.qty, (p.total || 0) + (p.freight || 0), p.supplier || '');
+    });
+    (ledger.usage || []).filter(u => !u.deleted && u.projectId === pid && u.usageType === 'self_use').forEach(u => {
+      const pn = (ledger.products || []).find(x => x.id === u.productId && !x.deleted)?.name || '—';
+      push('self_use', u.id, u.date, '🏠 记自用 · ' + pn + ' ×' + u.qty, u.cost, u.expenseCategory || '');
+    });
+    (ledger.appConsumes || []).filter(x => !x.deleted && x.projectId === pid).forEach(x =>
+      push('app_consume', x.id, x.date, '🔥 录入消耗 · ' + (x.productName || rpItemName(x.itemId) || '—') + ' ×' + x.qty, x.amount, x.note || ''));
+    (ledger.appSales || []).filter(x => !x.deleted && x.projectId === pid).forEach(x =>
+      push('app_sale', x.id, x.date, '💵 录入销售额 · ' + (x.productName || rpItemName(x.itemId) || '—'), x.amount, x.note || ''));
+    return rows;
+  }
+  async function pmOpsEdit(key) {
+    const i = key.indexOf(':'); const kind = key.slice(0, i), id = key.slice(i + 1);
+    if (kind === 'recharge') return pmRechargeForm('', { rechargeId: id, projectId: pmActiveProjectId });
+    if (kind === 'platform_income') return pmIncomeEditForm(id);
+    if (kind === 'sale') return pmSaleEditForm(id);
+    if (kind === 'purchase') return pmPurchaseEditForm(id);
+    if (kind === 'self_use') return pmUsageEditForm(id);
+    if (kind === 'app_consume') { const e = (ledger.appConsumes || []).find(x => x.id === id); return pmAppConsumeForm(id, e?.accountId); }
+    if (kind === 'app_sale') { const e = (ledger.appSales || []).find(x => x.id === id); return pmAppSaleForm(id, e?.accountId); }
+  }
+  async function pmOpsVoid(key) {
+    const i = key.indexOf(':'); const kind = key.slice(0, i), id = key.slice(i + 1);
+    if (!confirm('作废这条操作流水？相关平台余额、库存与账本明细会按规则自动回退/删除。')) return;
+    try {
+      if (kind === 'recharge') await Store.pmVoidRecharge(id, cfg);
+      else if (kind === 'platform_income') await Store.pmVoidPlatformIncome(id, cfg);
+      else if (kind === 'sale') await Store.pmVoidSale(id, cfg);
+      else if (kind === 'purchase') await Store.pmVoidPurchase(id, cfg);
+      else if (kind === 'self_use') await Store.pmVoidUsage(id, cfg);
+      else if (kind === 'app_consume') await Store.pmVoidAppConsume(id, cfg);
+      else if (kind === 'app_sale') await Store.pmVoidAppSale(id, cfg);
+      await renderProject(); toast('已作废，关联数据已同步回退');
+      if (Sync.configured(cfg)) triggerSync();
+    } catch (e) { toast(e.message || '作废失败'); }
+  }
+  function renderPmOps() {
+    const box = $('pmOpsList'); if (!box) return;
+    const f = $('pmOpsFilter')?.value || 'all';
+    const opFrom = $('pmOpsFrom')?.value || '', opTo = $('pmOpsTo')?.value || '';
+    const rows = pmOpsRows().filter(r => (f === 'all' || r.kind === f)
+        && (!opFrom || String(r.date) >= opFrom) && (!opTo || String(r.date) <= opTo))
+      .sort((a, b) => String(b.date).localeCompare(String(a.date)));
+    const linked = Store.pmLinkedPlatformIds(ledger, pmActiveProjectId).length > 0;
+    const incomeKinds = ['platform_income', 'sale', 'app_sale'];
+    const inc = rows.filter(r => incomeKinds.includes(r.kind)).reduce((s, r) => s + r.amount, 0);
+    // v18.0 只有充值计为消费：消耗扣的是平台余额，不并入支出合计、不二次计费
+    // （有关联平台或有平台余额消耗单据时都生效，解除关联后历史消耗也不会突然变成支出）
+    const hasConsume = rows.some(r => r.kind === 'app_consume');
+    const noDoubleCount = linked || hasConsume;
+    const exp = rows.filter(r => !incomeKinds.includes(r.kind) && !(noDoubleCount && r.kind === 'app_consume')).reduce((s, r) => s + r.amount, 0);
+    const consumeOnly = rows.filter(r => r.kind === 'app_consume').reduce((s, r) => s + r.amount, 0);
+    if ($('pmOpsSummary')) $('pmOpsSummary').innerHTML = `<div class="pm-stats pm-stats-3">
+      <div><div class="k">收入合计</div><div class="v up">${yuan(inc)}</div></div>
+      <div><div class="k">支出合计${linked ? '（仅充值等）' : (hasConsume ? '（不含余额消耗）' : '')}</div><div class="v down">${yuan(exp)}</div></div>
+      <div><div class="k">净额</div><div class="v ${inc - exp >= 0 ? 'up' : 'down'}">${yuan(inc - exp)}</div></div>
+      <div><div class="k">消耗合计（平台余额，不计费）</div><div class="v down">${yuan(consumeOnly)}</div></div>
+    </div>`;
+    if ($('pmOpsFormula')) $('pmOpsFormula').innerHTML = noDoubleCount
+      ? '📐 ' + (linked ? '已关联平台：' : '') + '<b>支出合计不含「录入消耗」</b>，只有充值计为消费，消耗扣平台余额不二次计费；净额＝收入合计 − 支出合计；消耗额单独列出供对账。'
+      : '📐 支出合计＝除收入类外的全部操作；净额＝收入合计 − 支出合计。关联预充值平台后消耗将不再计入支出。';
+    box.innerHTML = rows.length ? rows.map(r =>
+      `<div class="pm-item"><div class="t">${esc(r.title)} · ${yuan(r.amount)}</div>
+        <div class="s">${esc(r.date)} · ${PM_OPS_NAMES[r.kind] || r.kind}${r.note ? ' · ' + esc(r.note) : ''}
+          <span class="pm-row-actions"><button data-pmops-edit="${r.kind}:${r.id}">改</button><button data-pmops-del="${r.kind}:${r.id}">作废</button></span></div></div>`
+    ).join('') : '<div class="empty">当前项目暂无操作流水，用上方快捷操作记第一笔</div>';
+    if ($('pmOpsFilter')) $('pmOpsFilter').onchange = renderPmOps;
+    ['pmOpsFrom', 'pmOpsTo'].forEach(id => { const el = $(id); if (el) el.onchange = renderPmOps; });
+    box.querySelectorAll('[data-pmops-edit]').forEach(b => b.onclick = () => pmOpsEdit(b.dataset.pmopsEdit));
+    box.querySelectorAll('[data-pmops-del]').forEach(b => b.onclick = () => pmOpsVoid(b.dataset.pmopsDel));
+  }
+
+  // 编辑「录入收益」流水：Store.updateRecord 会自动同步关联账户余额与余额流水
+  // v17.9 编辑「录入收益」：与新建同一套字段口径，编辑权威实体，账本明细/平台余额/项目侧自动同步
+  function pmIncomeEditForm(id) {
+    const inc = (ledger.platformIncomes || []).find(x => x.id === id && !x.deleted); if (!inc) return;
+    const cats = (ledger.categories?.income || []).map(c => typeof c === 'string' ? c : c.name);
+    openSubModal(`<h3>编辑录入收益</h3>
+      <div class="hint">项目「${esc(pmProjName(inc.projectId) || '当前项目')}」与平台「${esc(inc.platformName || '未关联平台')}」共用同一份收益单据；修改后两侧与账本明细自动同步。</div>
+      <div class="row"><div class="field"><label>收益金额（元）</label><input id="iefAmount" type="number" step="0.01" value="${(inc.amount / 100).toFixed(2)}"></div>
+      <div class="field"><label>日期</label><input id="iefDate" type="date" value="${inc.date}"></div></div>
+      <div class="field"><label>收入分类</label><select id="iefCat">${(cats.length ? cats : ['其他']).map(c => `<option value="${esc(c)}" ${c === inc.category ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></div>
+      <div class="field"><label>关联预充值平台（可选）</label><select id="iefAccount"><option value="">不关联（只记收入流水）</option>
+        ${rpAccounts().map(a => `<option value="${a.id}" ${a.id === inc.accountId ? 'selected' : ''}>${esc(a.platform)}</option>`).join('')}
+      </select></div>
+      <div class="field"><label>备注</label><input id="iefNote" value="${esc(inc.note || '')}"></div>
+      <div class="btn-row"><button class="btn ghost" id="iefCancel">取消</button><button class="btn" id="iefSave">保存修改</button></div>`);
+    $('iefCancel').onclick = () => pmFormDone();
+    $('iefSave').onclick = async () => {
+      const amt = parseFloat($('iefAmount').value || 0);
+      if (!(amt > 0)) { toast('请填收益金额'); return; }
+      await Store.pmEditPlatformIncome(id, {
+        amount: amt, date: $('iefDate').value, category: $('iefCat').value || '其他',
+        accountId: $('iefAccount').value, note: $('iefNote').value.trim()
+      }, cfg);
+      await pmFormDone('收益已更新，项目/平台/明细已同步');
+    };
+  }
+
+  // 编辑「记销售」单：数量与成本锁定，售价/手续费/运费重算收入与利润并同步账本流水
+  function pmSaleEditForm(id) {
+    const s = (ledger.sales || []).find(x => x.id === id && !x.deleted); if (!s) return;
+    const pn = (ledger.products || []).find(p => p.id === s.productId && !p.deleted)?.name || '—';
+    const cats = (ledger.categories?.income || []).map(c => typeof c === 'string' ? c : c.name);
+    openSubModal(`<h3>编辑记销售</h3>
+      <div class="hint">数量与成本锁定（避免库存错乱）；改售价 / 手续费 / 运费会重算到账收入与利润，并同步账本收入流水。</div>
+      <div class="hint">产品：${esc(pn)} ×${s.qty} · 成本 ${yuan(s.cost)}</div>
+      <div class="row"><div class="field"><label>售价（元/件）</label><input id="sefPrice" type="number" step="0.01" value="${(s.price / 100).toFixed(2)}"></div>
+      <div class="field"><label>手续费（元）</label><input id="sefFee" type="number" step="0.01" value="${((s.fee || 0) / 100).toFixed(2)}"></div></div>
+      <div class="row"><div class="field"><label>运费（元）</label><input id="sefFreight" type="number" step="0.01" value="${((s.freight || 0) / 100).toFixed(2)}"></div>
+      <div class="field"><label>日期</label><input id="sefDate" type="date" value="${s.date}"></div></div>
+      <div class="field"><label>收入分类</label><select id="sefCat">${(cats.length ? cats : ['其他']).map(c => `<option value="${esc(c)}" ${c === s.category ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></div>
+      <div class="field"><label>买家</label><input id="sefBuyer" value="${esc(s.buyer || '')}"></div>
+      <div class="field"><label>平台</label><input id="sefPlatform" value="${esc(s.platform || '')}"></div>
+      <div class="card" style="margin:8px 0"><div class="pm-calc" id="sefCalc"></div></div>
+      <div class="btn-row"><button class="btn ghost" id="sefCancel">取消</button><button class="btn" id="sefSave">保存修改</button></div>`);
+    const recalc = () => {
+      const price = parseFloat($('sefPrice').value || 0), fee = parseFloat($('sefFee').value || 0);
+      const freight = parseFloat($('sefFreight').value || 0);
+      const sales = Math.round((s.qty || 0) * price * 100), feeF = Math.round(fee * 100), frF = Math.round(freight * 100);
+      let profit;
+      try {
+        profit = Math.round(PM.evalFormula(pmCfg().formula || Store.defaultPMConfig().formula, {
+          销售额: sales / 100, 手续费: fee, 成本: (s.cost || 0) / 100, 运费: freight, 数量: s.qty, 售价: price
+        }) * 100);
+      } catch (e) { profit = sales - feeF - (s.cost || 0) - frF; }
+      $('sefCalc').innerHTML = `销售额 ${yuan(sales)} · 手续费 ${yuan(feeF)} · 成本 ${yuan(s.cost || 0)} · 运费 ${yuan(frF)}<br>实际到账 <b>${yuan(sales - feeF)}</b> · 利润 <b class="${profit >= 0 ? 'up' : 'down'}">${yuan(profit)}</b>`;
+      $('sefCalc').dataset.profit = profit;
+    };
+    ['sefPrice', 'sefFee', 'sefFreight'].forEach(k => { const el = $(k); if (el) el.oninput = recalc; });
+    recalc();
+    $('sefCancel').onclick = closeModal;
+    $('sefSave').onclick = async () => {
+      await Store.pmEditSale(id, {
+        price: parseFloat($('sefPrice').value || 0), fee: parseFloat($('sefFee').value || 0),
+        freight: parseFloat($('sefFreight').value || 0), profit: (parseInt($('sefCalc').dataset.profit, 10) || 0) / 100,
+        date: $('sefDate').value, category: $('sefCat').value || '其他',
+        buyer: $('sefBuyer').value.trim(), platform: $('sefPlatform').value.trim()
+      }, cfg);
+      await pmReload(); closeModal(); await renderProject(); toast('销售单已更新，账本收入流水同步');
+      if (Sync.configured(cfg)) triggerSync();
+    };
+  }
   // 录入收益（预充值项目）：记一笔收入流水，账户名称可自定义，可选计入账户余额
+  // v17.9 录入收益（项目快捷操作）：写权威收益实体，关联平台后平台详情同步出现并双向联动
   function pmIncomeForm() {
-    const accts = (ledger.prepaid || []).filter(x => !x.deleted && x.kind === 'account');
     const incomeCats = (ledger.categories?.income || []).map(c => typeof c === 'string' ? c : c.name);
-    const lastAcc = pmCfg().lastUsed?.accountName || '';
-    openModal(`<h3>录入收益</h3>
-      <div class="hint">平台返还/到账的收益记为<b>收入</b>；净收益由看板自动算「收益−充值」。</div>
+    const proj = pmCurProject();
+    const bound = (proj?.platformRefs || []).find(id => rpAccounts().some(a => a.id === id)) || '';
+    const defAcc = bound || pmCfg().lastUsed?.incomeAccount || '';
+    openSubModal(`<h3>录入收益</h3>
+      <div class="hint">平台返还/到账的收益记为<b>收入</b>，与充值、消耗、销售额共用同一套口径。关联预充值平台后，该笔收益会同步出现在<b>平台详情</b>与<b>本项目操作流水</b>里，任一侧改/删都自动同步。</div>
       <div class="row"><div class="field"><label>收益金额（元）</label><input id="pifAmount" type="number" step="0.01"></div>
       <div class="field"><label>日期</label><input id="pifDate" type="date" value="${today()}"></div></div>
-      <div class="row"><div class="field"><label>收入分类</label><select id="pifCat"><option value="">请选择</option>${incomeCats.map(c => `<option value="${esc(c)}" ${c === (pmCfg().defaults?.incomeCategory || '其他') ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></div>
-      <div class="field"><label>账户名称（可自定义，可留空）</label>
-        <input id="pifAccountName" list="pifAcctList" value="${esc(lastAcc)}" placeholder="例如：闲鱼小号 / 微信零钱">
-        <datalist id="pifAcctList">${accts.map(a => `<option value="${esc(a.platform)}">`).join('')}</datalist>
-        <div class="hint" style="margin-top:4px">填账户名则收益计入该账户余额（新名称自动建账户）；留空则只记收入流水。</div>
-      </div></div>
+      <div class="field"><label>收入分类</label><select id="pifCat"><option value="">请选择</option>${incomeCats.map(c => `<option value="${esc(c)}" ${c === (pmCfg().defaults?.incomeCategory || '其他') ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></div>
+      <div class="field"><label>关联预充值平台（可选）</label><select id="pifAccount">
+        <option value="">不关联（只记收入流水）</option>
+        ${rpAccounts().map(a => `<option value="${a.id}" data-proj="${esc(a.projectId || '')}" ${a.id === defAcc ? 'selected' : ''}>${esc(a.platform)}（余额 ${yuan2(a.balance || 0)}）</option>`).join('')}
+      </select><div class="hint" style="margin-top:4px">选择平台则收益计入该平台余额并生成平台流水；不选则只记收入流水。项目侧与平台侧数据自动对得上。</div></div>
       <div class="field"><label>备注</label><input id="pifNote" placeholder="例如：平台返利/广告收益"></div>
       <div class="btn-row"><button class="btn ghost" id="pifCancel">取消</button><button class="btn" id="pifSave">保存收益</button></div>`);
-    $('pifCancel').onclick = closeModal;
+    $('pifCancel').onclick = () => pmFormDone();
     $('pifSave').onclick = async () => {
-      const amt = Math.round(parseFloat($('pifAmount').value || 0) * 100);
-      if (amt <= 0) { toast('请填收益金额'); return; }
-      const date = $('pifDate').value, cat = $('pifCat').value || '其他';
-      const nm = $('pifAccountName').value.trim();
-      const acc = nm ? await pmEnsureAccountByName(nm, cfg) : null;
-      const note = $('pifNote').value.trim() || '平台收益' + (acc ? ' · ' + acc.platform : '');
-      await Store.addRecord({ type: 'income', amount: amt / 100, category: cat,
-        note, date,
-        sourceModule: 'project_mgmt', sourceType: 'platform_income', sourceId: acc?.id || pmActiveProjectId || '',
-        projectId: pmActiveProjectId || '', flowKind: 'platform_income', accountName: acc?.platform || '', unitFixed: true }, cfg);
-      if (acc) {
-        await Store.pmUpsert('prepaid', { id: acc.id, kind: 'account', platform: acc.platform, ident: acc.ident, balance: (acc.balance || 0) + amt }, cfg);
-        await Store.pmUpsert('prepaid', { id: Store.uuid(), kind: 'txn', accountId: acc.id, type: 'income', amount: amt, date, note: '平台收益到账 · ' + acc.platform }, cfg);
-        await Store.pmConfig({ lastUsed: Object.assign({}, pmCfg().lastUsed, { accountName: acc.platform }) }, cfg);
-      }
-      closeModal(); await renderProject(); toast('收益已记入（收入流水）' + (acc ? ' · ' + acc.platform : '')); if (Sync.configured(cfg)) triggerSync();
+      const amt = parseFloat($('pifAmount').value || 0);
+      if (!(amt > 0)) { toast('请填收益金额'); return; }
+      await Store.pmAddPlatformIncome({
+        accountId: $('pifAccount').value, projectId: pmActiveProjectId || '',
+        amount: amt, date: $('pifDate').value, category: $('pifCat').value || '其他',
+        note: $('pifNote').value.trim()
+      }, cfg);
+      await Store.pmConfig({ lastUsed: Object.assign({}, pmCfg().lastUsed, { incomeAccount: $('pifAccount').value }) }, cfg);
+      await pmFormDone('收益已记入，平台与明细同步');
     };
   }
   $('btnPmAddIncome').onclick = pmIncomeForm;
 
-  // ===== v17.5 预充值平台：录入消耗 / 录入销售额 =====
+  // ===== v17.8 录入消耗 / 录入销售额：按平台与项目引用显示、自动匹配消耗价与销售价 =====
   const yuan2 = v => '¥' + (Number(v || 0) / 100).toFixed(2);
   function rpAccounts() { return (ledger.prepaid || []).filter(x => !x.deleted && x.kind === 'account'); }
   function rpAccountOptions(sel, selected) {
     const list = rpAccounts();
-    sel.innerHTML = list.map(a => `<option value="${a.id}" ${a.id === selected ? 'selected' : ''}>${esc(a.platform)}（余额 ${yuan2(a.balance || 0)}）</option>`).join('') || '<option value="">请先记充值创建平台账户</option>';
+    sel.innerHTML = list.map(a => `<option value="${a.id}" data-proj="${esc(a.projectId || '')}" ${a.id === selected ? 'selected' : ''}>${esc(a.platform)}（余额 ${yuan2(a.balance || 0)}）</option>`).join('') || '<option value="">请先新建平台并充值</option>';
   }
-  function rpProductOptions(sel, selected) {
-    const list = (ledger.products || []).filter(p => !p.deleted);
-    sel.innerHTML = list.map(p => `<option value="${p.id}" ${p.id === selected ? 'selected' : ''}>${esc(p.name)}</option>`).join('') || '<option value="">请先添加产品</option>';
+  function allItems() { return (ledger.projectItems || []).filter(x => !x.deleted); }
+  function rpItemName(id) { const it = allItems().find(x => x.id === id); return it ? it.name : ''; }
+  function rpProjectOptions(sel, selected) {
+    const list = (ledger.projects || []).filter(p => !p.deleted);
+    sel.innerHTML = '<option value="">不指定项目</option>' + list.map(p => `<option value="${p.id}" ${p.id === selected ? 'selected' : ''}>${esc(p.name)}</option>`).join('');
   }
-  // 产品累计消耗数量 / 单价（默认第一条固定单价）
-  function rpProductConsumedQty(productId, accountId) {
-    return (ledger.appConsumes || []).filter(x => !x.deleted && x.productId === productId && (!accountId || x.accountId === accountId))
+  // 平台与项目各自在编辑页单独引用消耗产品，默认都不引用 → 返回空数组
+  function rpRefItems(accountId, projectId) {
+    const acc = rpAccounts().find(a => a.id === accountId);
+    const proj = (ledger.projects || []).find(p => p.id === projectId && !p.deleted);
+    const ids = [...new Set([...(acc?.itemRefs || []), ...(proj?.itemRefs || [])])];
+    return allItems().filter(x => ids.includes(x.id));
+  }
+  // 消耗产品下拉：无引用时只有「自定义」，单价数量自己填
+  function rpItemOptions(sel, selected, refs) {
+    const list = Array.isArray(refs) ? refs : [];
+    sel.innerHTML = '<option value="">自定义（单价数量自己填）</option>' + list.map(it =>
+      `<option value="${it.id}" data-mode="${it.mode}" ${it.id === selected ? 'selected' : ''}>${esc(it.name)}（${it.mode === 'fixed' ? '固定消耗价' : '波动'}）</option>`
+    ).join('');
+    sel.value = list.some(x => x.id === selected) ? selected : '';
+  }
+  // 固定消耗单价（默认第一条）；波动/自定义返回 null
+  function rpItemDefaultPrice(itemId) {
+    const it = allItems().find(x => x.id === itemId);
+    if (!it || it.mode !== 'fixed' || !Array.isArray(it.prices) || !it.prices.length) return null;
+    return it.prices[0].price;
+  }
+  // v17.8 固定销售单价（默认第一条）；未设置返回 null
+  function rpItemDefaultSalePrice(itemId) {
+    const it = allItems().find(x => x.id === itemId);
+    if (!it || !Array.isArray(it.salePrices) || !it.salePrices.length) return null;
+    return it.salePrices[0].price;
+  }
+  function rpItemConsumedQty(itemId, accountId) {
+    if (!itemId) return 0;
+    return (ledger.appConsumes || []).filter(x => !x.deleted && x.itemId === itemId && (!accountId || x.accountId === accountId))
       .reduce((s, x) => s + (x.qty || 0), 0);
   }
-  function rpDefaultPrice(productId) {
-    const p = (ledger.products || []).find(x => x.id === productId && !x.deleted);
-    const opts = (p && p.priceOptions) || [];
-    return opts.length ? opts[0].price : null;
-  }
 
-  // 录入消耗：选产品带出固定单价（默认第一条，可改），填数量；只扣平台余额，不进账本明细
-  function pmAppConsumeForm(id) {
+  // 录入消耗：引用产品自动带出消耗单价 → 金额=数量×单价；只扣平台余额，不进账本明细
+  // ===== v17.9 录入消耗：消耗单价×数量 与 销售单价×数量 同时算出，用户确认后同步录入配对两条 =====
+  function pmAppConsumeForm(id, presetPlatformId) {
     const edit = id ? (ledger.appConsumes || []).find(x => x.id === id && !x.deleted) : null;
+    const pairedSale = edit ? (ledger.appSales || []).find(s => s.id === edit.saleId && !s.deleted) : null;
     const accts = rpAccounts();
-    if (!accts.length) { toast('请先在「记充值」里创建预充值平台账户'); return; }
-    const prods = (ledger.products || []).filter(p => !p.deleted);
-    if (!prods.length) { toast('请先添加产品'); return; }
-    const defProd = edit?.productId || prods[0].id;
-    const defPrice = edit?.unitPrice != null ? edit.unitPrice : (rpDefaultPrice(defProd) != null ? rpDefaultPrice(defProd) : 0);
-    openModal(`<h3>${edit ? '编辑消耗' : '录入消耗'}</h3>
-      <div class="hint">金额 = 数量 × 单价；只扣预充值平台余额，不进账本明细（充值已记支出、销售额记收入，净额即利润）。</div>
-      <div class="field"><label>预充值平台</label><select id="acfAccount"></select></div>
-      <div class="row"><div class="field"><label>产品</label><select id="acfProduct">${prods.map(p => `<option value="${p.id}" ${p.id === defProd ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></div>
-      <div class="field"><label>单价（元，自动带出固定单价可改）</label><input id="acfPrice" type="number" step="0.01" value="${(defPrice / 100).toFixed(2)}"></div></div>
-      <div class="row"><div class="field"><label>数量</label><input id="acfQty" type="number" step="1" min="1" value="${edit?.qty || 1}"></div>
-      <div class="field"><label>金额（元，自动算）</label><input id="acfAmount" type="number" step="0.01" readonly value="${((edit?.amount != null ? edit.amount : defPrice) / 100).toFixed(2)}"></div></div>
+    if (!accts.length) { toast('请先到「预充值平台」板块新建平台并充值'); return; }
+    const defAcc = edit?.accountId || presetPlatformId || pmCfg().lastUsed?.rpAccount || accts[0].id;
+    const boundProj = accts.find(a => a.id === defAcc)?.projectId || '';
+    const defProj = edit?.projectId || boundProj || pmActiveProjectId || '';
+    let refs = rpRefItems(defAcc, defProj);
+    if (edit?.itemId && !refs.some(x => x.id === edit.itemId)) {
+      const extra = allItems().find(x => x.id === edit.itemId); if (extra) refs = refs.concat([extra]);
+    }
+    const defItem = edit?.itemId || (refs[0]?.id || '');
+    const defPrice = edit?.unitPrice != null ? edit.unitPrice : (rpItemDefaultPrice(defItem) != null ? rpItemDefaultPrice(defItem) : 0);
+    const defSalePrice = edit?.salePrice != null ? edit.salePrice : (rpItemDefaultSalePrice(defItem) != null ? rpItemDefaultSalePrice(defItem) : 0);
+    const incomeCats = (ledger.categories?.income || []).map(c => typeof c === 'string' ? c : c.name);
+    const defSaleCat = pairedSale?.category || edit?.category || pmCfg().defaults?.incomeCategory || '其他';
+    openSubModal(`<h3>${edit ? '编辑消耗' : '录入消耗'}</h3>
+      <div class="hint">只扣预充值平台余额、不进账本明细。选引用产品会<b>同时带出固定消耗单价与固定销售单价</b>，下方两个金额一起算给你确认；勾选「同时录入销售额」则一次生成配对的两条单据，之后改任意一侧另一侧自动更新。</div>
+      <div class="row"><div class="field"><label>预充值平台</label><select id="acfAccount"></select></div>
+      <div class="field"><label>关联项目（可选）</label><select id="acfProject"></select></div></div>
+      <div class="field"><label>消耗产品（按引用显示）</label><select id="acfItem"></select></div>
+      <div class="row"><div class="field"><label>消耗单价（元）</label><input id="acfPrice" type="number" step="0.01" value="${(defPrice / 100).toFixed(2)}"></div>
+      <div class="field"><label>数量</label><input id="acfQty" type="number" step="1" min="1" value="${edit?.qty || 1}"></div></div>
+      <div id="acfPriceExtra" class="pm-price-tiers"></div>
+      <div class="field"><label>销售单价（元，自动带出）</label><input id="acfSalePrice" type="number" step="0.01" value="${(defSalePrice / 100).toFixed(2)}"></div>
+      <div id="acfSaleExtra" class="pm-price-tiers"></div>
+      <div class="row"><div class="field"><label>消耗金额（元，自动算）</label><input id="acfAmount" type="number" step="0.01" readonly value="${((edit?.amount != null ? edit.amount : defPrice) / 100).toFixed(2)}"></div>
+      <div class="field"><label>应录销售额（元，自动算可改）</label><input id="acfSaleAmount" type="number" step="0.01" value="${((pairedSale?.amount != null ? pairedSale.amount : Math.round((edit?.qty || 1) * defSalePrice)) / 100).toFixed(2)}"></div></div>
+      <label class="pmf-switch" style="margin:2px 0 10px"><input type="checkbox" id="acfCreateSale" ${pairedSale || defSalePrice > 0 ? 'checked' : ''}><span>同时录入销售额（与本次消耗配对，双向联动）</span></label>
+      <div class="field"><label>销售额收入分类</label><select id="acfSaleCat">${(incomeCats.length ? incomeCats : ['其他']).map(c => `<option value="${esc(c)}" ${c === defSaleCat ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></div>
+      <div class="card" id="acfNewWrap" style="margin:6px 0;display:none">
+        <label class="pmf-switch"><input type="checkbox" id="acfNewChk"><span>同时建立新消耗产品（并自动引用到本平台）</span></label>
+        <div id="acfNewFields" style="display:none;margin-top:8px">
+          <div class="field"><label>产品名称</label><input id="acfNewName" placeholder="例如：平台币 / 某型号耳机"></div>
+          <div class="row"><div class="field"><label>固定消耗单价（元）</label><input id="acfNewPrice" type="number" step="0.01"></div>
+          <div class="field"><label>固定销售单价（元）</label><input id="acfNewSale" type="number" step="0.01"></div></div>
+        </div>
+      </div>
       <div class="row"><div class="field"><label>日期</label><input id="acfDate" type="date" value="${edit?.date || today()}"></div>
       <div class="field"><label>备注</label><input id="acfNote" value="${esc(edit?.note || '')}" placeholder="可留空"></div></div>
       <div class="card" style="margin:6px 0"><div class="pm-calc" id="acfCalc"></div></div>
-      <div class="btn-row"><button class="btn ghost" id="acfCancel">取消</button><button class="btn" id="acfSave">${edit ? '保存修改' : '确认消耗'}</button></div>`);
-    rpAccountOptions($('acfAccount'), edit?.accountId || pmCfg().lastUsed?.rpAccount || '');
+      <div class="btn-row"><button class="btn ghost" id="acfCancel">取消</button><button class="btn" id="acfSave">${edit ? '保存修改' : '确认录入（消耗＋销售额）'}</button></div>`);
+    rpAccountOptions($('acfAccount'), defAcc);
+    rpProjectOptions($('acfProject'), defProj);
+    rpItemOptions($('acfItem'), defItem, refs);
+    const tierBtns = (box, rows, target) => {
+      if (!rows || rows.length <= 1) { box.innerHTML = ''; return; }
+      box.innerHTML = rows.map((pr, i) =>
+        `<button type="button" class="btn ghost small" data-tier="${i}" style="margin:2px">${esc(pr.label || ('档' + (i + 1)))} ${yuan2(pr.price)}</button>`).join('');
+      box.querySelectorAll('[data-tier]').forEach(b => b.onclick = () => {
+        $(target).value = (rows[+b.dataset.tier].price / 100).toFixed(2); recalc();
+      });
+    };
+    const toggleCustom = () => {
+      const custom = !$('acfItem').value;
+      $('acfNewWrap').style.display = custom ? '' : 'none';
+      if (!custom) $('acfNewChk').checked = false;
+    };
+    const applyItem = (itemId, overwrite) => {
+      const dp = rpItemDefaultPrice(itemId), sp = rpItemDefaultSalePrice(itemId);
+      if (overwrite) {
+        $('acfPrice').value = ((dp != null ? dp : 0) / 100).toFixed(2);
+        $('acfSalePrice').value = ((sp != null ? sp : 0) / 100).toFixed(2);
+      }
+      const it = allItems().find(x => x.id === itemId);
+      tierBtns($('acfPriceExtra'), it?.mode === 'fixed' ? it.prices : null, 'acfPrice');
+      tierBtns($('acfSaleExtra'), it?.salePrices, 'acfSalePrice');
+    };
     const recalc = () => {
       const q = parseInt($('acfQty').value, 10) || 0;
       const price = Math.round(parseFloat($('acfPrice').value || 0) * 100);
-      $('acfAmount').value = (Math.round(q * price) / 100).toFixed(2);
+      const salePrice = Math.round(parseFloat($('acfSalePrice').value || 0) * 100);
+      const amount = q * price, saleAmount = q * salePrice;
+      $('acfAmount').value = (amount / 100).toFixed(2);
+      $('acfSaleAmount').value = (saleAmount / 100).toFixed(2);
       const acc = rpAccounts().find(a => a.id === $('acfAccount').value);
-      const after = acc ? (acc.balance || 0) - Math.round(q * price) : 0;
-      $('acfCalc').innerHTML = `平台余额 <b>${yuan2(acc?.balance || 0)}</b> · 本次消耗 <b>${yuan2(Math.round(q * price))}</b> · 消耗后余额 <b class="${after < 0 ? 'down' : ''}">${yuan2(after)}</b>`;
+      const after = acc ? (acc.balance || 0) - amount : 0;
+      const profit = saleAmount - amount;
+      $('acfCalc').innerHTML = `平台余额 <b>${yuan2(acc?.balance || 0)}</b> · 消耗后 <b class="${after < 0 ? 'down' : ''}">${yuan2(after)}</b><br>
+        消耗金额 <b>${yuan2(amount)}</b> · 应录销售额 <b>${yuan2(saleAmount)}</b> · 差额 <b class="${profit >= 0 ? 'up' : 'down'}">${yuan2(profit)}</b>`;
     };
-    $('acfProduct').onchange = () => {
-      const dp = rpDefaultPrice($('acfProduct').value);
-      if (dp != null) $('acfPrice').value = (dp / 100).toFixed(2);
-      recalc();
+    const refreshRefs = () => {
+      const cur = $('acfItem').value;
+      let list = rpRefItems($('acfAccount').value, $('acfProject').value);
+      if (edit?.itemId && !list.some(x => x.id === edit.itemId)) {
+        const extra = allItems().find(x => x.id === edit.itemId); if (extra) list = list.concat([extra]);
+      }
+      rpItemOptions($('acfItem'), cur, list);
+      toggleCustom(); applyItem($('acfItem').value, false); recalc();
     };
-    ['acfQty', 'acfPrice', 'acfAccount'].forEach(k => { const el = $(k); if (el) { el.oninput = recalc; el.onchange = recalc; } });
-    recalc();
-    $('acfCancel').onclick = closeModal;
+    $('acfItem').onchange = () => { toggleCustom(); applyItem($('acfItem').value, true); recalc(); };
+    $('acfAccount').onchange = () => {
+      const opt = $('acfAccount').selectedOptions[0];
+      if (opt && opt.dataset.proj) $('acfProject').value = opt.dataset.proj;
+      refreshRefs();
+    };
+    $('acfProject').onchange = refreshRefs;
+    $('acfNewChk').onchange = () => { $('acfNewFields').style.display = $('acfNewChk').checked ? '' : 'none'; };
+    ['acfQty', 'acfPrice', 'acfSalePrice'].forEach(k => { const el = $(k); if (el) { el.oninput = recalc; el.onchange = recalc; } });
+    toggleCustom(); applyItem(defItem, !edit); recalc();
+    $('acfCancel').onclick = () => pmFormDone();
     $('acfSave').onclick = async () => {
       const accountId = $('acfAccount').value;
       const acc = rpAccounts().find(a => a.id === accountId);
       if (!acc) { toast('请选择平台'); return; }
-      const qty = parseInt($('acfQty').value, 10) || 0;
-      const price = Math.round(parseFloat($('acfPrice').value || 0) * 100);
-      if (qty <= 0 || price <= 0) { toast('请填有效数量和单价'); return; }
-      const amount = Math.round(qty * price);
-      if (!edit && (acc.balance || 0) < amount) { toast('平台余额不足（需 ' + yuan2(amount) + '）'); return; }
-      const prod = (ledger.products || []).find(p => p.id === $('acfProduct').value);
-      // store 业务函数入参金额单位为「元」（内部 fen 转分），这里 price 是分，需 /100
-      const payload = { accountId, productId: $('acfProduct').value, productName: prod?.name || '', qty, unitPrice: price / 100, amount: amount / 100,
-        date: $('acfDate').value, note: $('acfNote').value.trim(), projectId: pmActiveProjectId || '' };
-      if (edit) {
-        // 编辑：先按旧值回退余额，再写新值差额（金额固定=数量×单价，走 store 的新增逻辑需先撤销旧影响）
-        await Store.pmEditAppConsume(edit.id, payload, cfg);
-      } else {
-        await Store.pmAppConsume(payload, cfg);
+      const projectId = $('acfProject').value;
+      let itemId = $('acfItem').value;
+      let productName = itemId ? rpItemName(itemId) : '自定义消耗';
+      if (!itemId && $('acfNewChk').checked) {
+        const nm = $('acfNewName').value.trim();
+        if (!nm) { toast('请填新消耗产品名称'); return; }
+        const p = Math.round(parseFloat($('acfNewPrice').value || 0) * 100);
+        const sp = Math.round(parseFloat($('acfNewSale').value || 0) * 100);
+        const newId = Store.uuid();
+        await Store.pmUpsert('projectItems', {
+          id: newId, projectId, name: nm, mode: p > 0 ? 'fixed' : 'variable',
+          prices: p > 0 ? [{ label: '默认', price: p }] : [],
+          salePrices: sp > 0 ? [{ label: '默认', price: sp }] : [],
+          sourceType: 'custom', sourceId: ''
+        }, cfg);
+        await Store.pmUpsert('prepaid', { id: acc.id, itemRefs: [...new Set([...(acc.itemRefs || []), newId])] }, cfg);
+        itemId = newId; productName = nm;
+        await pmReload();
       }
+      const qty = parseInt($('acfQty').value, 10) || 0;
+      const price = parseFloat($('acfPrice').value || 0);
+      const salePrice = parseFloat($('acfSalePrice').value || 0);
+      const saleAmount = parseFloat($('acfSaleAmount').value || 0);
+      if (qty <= 0 || price <= 0) { toast('请填有效数量和消耗单价'); return; }
+      const createSale = $('acfCreateSale').checked;
+      if (createSale && !(saleAmount > 0)) { toast('请填应录销售额（或取消勾选）'); return; }
+      const amount = Math.round(qty * Math.round(price * 100));
+      if (!edit && (acc.balance || 0) < amount) { toast('平台余额不足（需 ' + yuan2(amount) + '）'); return; }
+      const payload = {
+        accountId, projectId, itemId, productName, qty, unitPrice: price,
+        salePrice, saleAmount, createSale, saleCategory: $('acfSaleCat').value || '其他',
+        date: $('acfDate').value, note: $('acfNote').value.trim()
+      };
+      if (edit) await Store.pmEditAppConsume(edit.id, payload, cfg);
+      else await Store.pmAddConsumeWithSale(payload, cfg);
       await Store.pmConfig({ lastUsed: Object.assign({}, pmCfg().lastUsed, { rpAccount: accountId }) }, cfg);
-      closeModal(); await renderProject(); toast(edit ? '消耗已更新' : '已录入消耗（只扣平台余额）'); if (Sync.configured(cfg)) triggerSync();
+      await pmFormDone(edit ? '消耗与配对销售额已同步更新' : (createSale ? '已同步录入消耗＋销售额（配对联动）' : '已录入消耗（只扣平台余额）'));
     };
   }
-  $('btnPmAppConsume').onclick = () => pmAppConsumeForm();
-  $('btnPmAppConsume2').onclick = () => pmAppConsumeForm();
 
-  // 录入销售额：选产品按累计消耗数量×单价自动预填，可改；只记收入，不计算差额
-  function pmAppSaleForm(id) {
+  // ===== v17.9 录入销售额：可一笔一笔对应消耗记录，自动带销售单价与数量 =====
+  function pmAppSaleForm(id, presetPlatformId) {
     const edit = id ? (ledger.appSales || []).find(x => x.id === id && !x.deleted) : null;
     const accts = rpAccounts();
-    const prods = (ledger.products || []).filter(p => !p.deleted);
-    if (!prods.length) { toast('请先添加产品'); return; }
-    const defProd = edit?.productId || prods[0].id;
-    const consumed = rpProductConsumedQty(defProd, edit?.accountId || '');
-    const price = edit?.unitPrice != null ? edit.unitPrice : (rpDefaultPrice(defProd) != null ? rpDefaultPrice(defProd) : 0);
+    const defAcc = edit?.accountId || presetPlatformId || '';
+    const boundProj = accts.find(a => a.id === defAcc)?.projectId || '';
+    const defProj = edit?.projectId || boundProj || pmActiveProjectId || '';
+    let refs = rpRefItems(defAcc, defProj);
+    if (edit?.itemId && !refs.some(x => x.id === edit.itemId)) {
+      const extra = allItems().find(x => x.id === edit.itemId); if (extra) refs = refs.concat([extra]);
+    }
+    const defItem = edit?.itemId || (refs[0]?.id || '');
+    const defPrice = edit?.unitPrice != null ? edit.unitPrice :
+      (rpItemDefaultSalePrice(defItem) != null ? rpItemDefaultSalePrice(defItem) : (rpItemDefaultPrice(defItem) != null ? rpItemDefaultPrice(defItem) : 0));
     const incomeCats = (ledger.categories?.income || []).map(c => typeof c === 'string' ? c : c.name);
-    openModal(`<h3>${edit ? '编辑销售额' : '录入销售额'}</h3>
-      <div class="hint">只录入销售数字，不计算差额；按该产品累计消耗数量×单价自动预填销售额（可改），作为收入进账本明细。</div>
-      <div class="row"><div class="field"><label>产品</label><select id="asfProduct">${prods.map(p => `<option value="${p.id}" ${p.id === defProd ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></div>
-      <div class="field"><label>预充值平台（可留空）</label><select id="asfAccount"><option value="">不限</option>${accts.map(a => `<option value="${a.id}" ${a.id === edit?.accountId ? 'selected' : ''}>${esc(a.platform)}</option>`).join('')}</select></div></div>
-      <div class="row"><div class="field"><label>累计消耗数量</label><input id="asfQty" type="number" step="1" value="${edit?.qty != null ? edit.qty : consumed}" readonly></div>
-      <div class="field"><label>单价（元，自动带出）</label><input id="asfPrice" type="number" step="0.01" value="${(price / 100).toFixed(2)}"></div></div>
-      <div class="field"><label>销售额（元，自动预填可改）</label><input id="asfAmount" type="number" step="0.01" value="${(edit?.amount != null ? edit.amount : Math.round(consumed * price)) / 100}"></div>
-      <div class="row"><div class="field"><label>收入分类</label><select id="asfCat"><option value="">请选择</option>${incomeCats.map(c => `<option value="${esc(c)}" ${c === (edit?.category || cfgNowIncomeCat()) ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></div>
+    const defQty = edit?.qty != null ? edit.qty : rpItemConsumedQty(defItem, defAcc);
+    openSubModal(`<h3>${edit ? '编辑销售额' : '录入销售额'}</h3>
+      <div class="hint">只录销售数字、不计算差额，进账本明细。可<b>一笔一笔对应消耗记录</b>：选某笔消耗后自动带出数量、销售单价与应录销售额；不选则按累计消耗数量自行填写。配对后改数量/金额，对应消耗与平台余额自动同步。</div>
+      <div class="row"><div class="field"><label>关联项目（可选）</label><select id="asfProject"></select></div>
+      <div class="field"><label>预充值平台（可留空）</label><select id="asfAccount"><option value="">不限</option>${accts.map(a => `<option value="${a.id}" data-proj="${esc(a.projectId || '')}" ${a.id === defAcc ? 'selected' : ''}>${esc(a.platform)}</option>`).join('')}</select></div></div>
+      <div class="field"><label>消耗产品（按引用显示）</label><select id="asfItem"></select></div>
+      <div class="field"><label>对应消耗记录（逐笔，可选）</label><select id="asfConsume"></select>
+        <div class="hint" id="asfCumHint" style="margin-top:4px"></div></div>
+      <div class="row"><div class="field"><label>数量</label><input id="asfQty" type="number" step="1" value="${defQty}"></div>
+      <div class="field"><label>销售单价（元，自动带出）</label><input id="asfPrice" type="number" step="0.01" value="${(defPrice / 100).toFixed(2)}"></div></div>
+      <div class="field"><label>销售额（元，自动预填可改）</label><input id="asfAmount" type="number" step="0.01" value="${((edit?.amount != null ? edit.amount : Math.round(defQty * defPrice)) / 100).toFixed(2)}"></div>
+      <div class="row"><div class="field"><label>收入分类</label><select id="asfCat"><option value="">请选择</option>${incomeCats.map(c => `<option value="${esc(c)}" ${c === (edit?.category || (pmCfg().defaults?.incomeCategory || '其他')) ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></div>
       <div class="field"><label>日期</label><input id="asfDate" type="date" value="${edit?.date || today()}"></div></div>
       <div class="field"><label>备注</label><input id="asfNote" value="${esc(edit?.note || '')}"></div>
       <div class="btn-row"><button class="btn ghost" id="asfCancel">取消</button><button class="btn" id="asfSave">${edit ? '保存修改' : '保存销售额'}</button></div>`);
-    function cfgNowIncomeCat() { return (pmCfg().defaults?.incomeCategory || '兼职'); }
-    const refreshAuto = (overwriteAmount) => {
-      const accId = $('asfAccount').value;
-      const q = rpProductConsumedQty($('asfProduct').value, accId);
-      $('asfQty').value = q;
-      const p = Math.round(parseFloat($('asfPrice').value || 0) * 100);
-      if (overwriteAmount) $('asfAmount').value = (Math.round(q * p) / 100).toFixed(2);
+    rpProjectOptions($('asfProject'), defProj);
+    rpItemOptions($('asfItem'), defItem, refs);
+    const candidates = () => {
+      const acc = $('asfAccount').value, proj = $('asfProject').value, item = $('asfItem').value;
+      return (ledger.appConsumes || []).filter(c => !c.deleted &&
+        (!acc || c.accountId === acc) && (!proj || !c.projectId || c.projectId === proj) &&
+        (!item || c.itemId === item))
+        .sort((a, b) => String(b.date).localeCompare(String(a.date)));
     };
-    $('asfProduct').onchange = () => { const dp = rpDefaultPrice($('asfProduct').value); if (dp != null) $('asfPrice').value = (dp / 100).toFixed(2); refreshAuto(true); };
-    $('asfAccount').onchange = () => refreshAuto(true);
-    $('asfPrice').oninput = () => refreshAuto(true);
-    $('asfCancel').onclick = closeModal;
+    const refreshConsumes = (sel) => {
+      const list = candidates();
+      const want = sel !== undefined ? sel : $('asfConsume').value;
+      $('asfConsume').innerHTML = '<option value="">不逐笔对应（自定义数量）</option>' + list.map(c =>
+        `<option value="${c.id}" data-qty="${c.qty}" data-saleprice="${c.salePrice || 0}" data-amount="${c.amount}" ${c.id === want ? 'selected' : ''}>${esc(c.date)} · ${esc(c.productName || rpItemName(c.itemId) || '消耗')} ×${c.qty} · 消耗 ${yuan2(c.amount)}${c.saleId && c.saleId !== (edit?.id || '') ? ' · 已配对' : ''}</option>`
+      ).join('');
+      $('asfConsume').value = list.some(c => c.id === want) ? want : '';
+      const cum = list.reduce((s, c) => s + (c.qty || 0), 0);
+      $('asfCumHint').textContent = `当前范围共 ${list.length} 笔消耗、累计数量 ${cum}；选某笔即按该笔逐笔对应，不选则用累计数量自定义。`;
+    };
+    const autoAmount = () => {
+      const p = Math.round(parseFloat($('asfPrice').value || 0) * 100);
+      const q = parseInt($('asfQty').value, 10) || 0;
+      $('asfAmount').value = (Math.round(q * p) / 100).toFixed(2);
+    };
+    const applyConsume = () => {
+      const opt = $('asfConsume').selectedOptions[0];
+      const has = !!$('asfConsume').value;
+      $('asfQty').readOnly = has;
+      if (has) {
+        $('asfQty').value = opt.dataset.qty || 0;
+        const sp = parseInt(opt.dataset.saleprice, 10) || 0;
+        const itSp = rpItemDefaultSalePrice($('asfItem').value);
+        $('asfPrice').value = ((sp || (itSp != null ? itSp : 0)) / 100).toFixed(2);
+      }
+      autoAmount();
+    };
+    const refreshRefs = () => {
+      const cur = $('asfItem').value;
+      let list = rpRefItems($('asfAccount').value, $('asfProject').value);
+      if (edit?.itemId && !list.some(x => x.id === edit.itemId)) {
+        const extra = allItems().find(x => x.id === edit.itemId); if (extra) list = list.concat([extra]);
+      }
+      rpItemOptions($('asfItem'), cur, list);
+      refreshConsumes(edit?.consumeId || '');
+      applyConsume();
+    };
+    $('asfItem').onchange = () => {
+      const sp = rpItemDefaultSalePrice($('asfItem').value);
+      const cp = rpItemDefaultPrice($('asfItem').value);
+      $('asfPrice').value = ((sp != null ? sp : (cp != null ? cp : 0)) / 100).toFixed(2);
+      refreshConsumes(); applyConsume();
+    };
+    $('asfConsume').onchange = applyConsume;
+    $('asfAccount').onchange = () => {
+      const opt = $('asfAccount').selectedOptions[0];
+      if (opt && opt.dataset.proj) $('asfProject').value = opt.dataset.proj;
+      refreshRefs();
+    };
+    $('asfProject').onchange = refreshRefs;
+    $('asfPrice').oninput = autoAmount;
+    $('asfQty').oninput = autoAmount;
+    refreshConsumes(edit?.consumeId || '');
+    if (edit?.consumeId) applyConsume();
+    $('asfCancel').onclick = () => pmFormDone();
     $('asfSave').onclick = async () => {
-      const amount = Math.round(parseFloat($('asfAmount').value || 0) * 100);
+      const amount = parseFloat($('asfAmount').value || 0);
       if (amount <= 0) { toast('销售额必须大于 0'); return; }
-      const prod = (ledger.products || []).find(p => p.id === $('asfProduct').value);
+      const itemId = $('asfItem').value;
       const acc = rpAccounts().find(a => a.id === $('asfAccount').value);
-      // store 入参金额单位为「元」
-      const payload = { productId: $('asfProduct').value, productName: prod?.name || '', accountId: $('asfAccount').value || '',
+      const payload = { itemId, productName: itemId ? rpItemName(itemId) : '自定义销售',
+        accountId: $('asfAccount').value || '', projectId: $('asfProject').value,
         platformName: acc?.platform || '', qty: parseInt($('asfQty').value, 10) || 0,
-        unitPrice: parseFloat($('asfPrice').value || 0), amount: amount / 100,
-        date: $('asfDate').value, note: $('asfNote').value.trim(), category: $('asfCat').value || '其他', projectId: pmActiveProjectId || '' };
+        unitPrice: parseFloat($('asfPrice').value || 0), amount,
+        consumeId: $('asfConsume').value || '',
+        date: $('asfDate').value, note: $('asfNote').value.trim(), category: $('asfCat').value || '其他' };
       if (edit) await Store.pmEditAppSale(edit.id, payload, cfg);
       else await Store.pmAppSale(payload, cfg);
-      closeModal(); await renderProject(); toast(edit ? '销售额已更新' : '销售额已记入账本明细'); if (Sync.configured(cfg)) triggerSync();
+      await pmFormDone(edit ? '销售额与对应消耗已同步更新' : '销售额已记入账本明细');
     };
   }
-  $('btnPmAppSale').onclick = () => pmAppSaleForm();
-  $('btnPmAppSale2').onclick = () => pmAppSaleForm();
-
-  // 预充值平台明细：消耗列表 + 销售额列表
-  function renderAppRecharge() {
-    const pid = pmActiveProjectId;
-    const accName = id => (rpAccounts().find(a => a.id === id) || {}).platform || '—';
-    const prodName = id => ((ledger.products || []).find(p => p.id === id && !p.deleted) || {}).name || '—';
-    const consumes = (ledger.appConsumes || []).filter(x => !x.deleted && (!pid || x.projectId === pid))
-      .sort((a, b) => String(b.date).localeCompare(String(a.date)));
-    const cSum = consumes.reduce((s, x) => s + (x.amount || 0), 0);
-    $('pmAppConsumeList').innerHTML = `<div class="pm-stats pm-stats-3" style="margin-bottom:8px">
-        <div><div class="k">消耗笔数</div><div class="v">${consumes.length}</div></div>
-        <div><div class="k">消耗总量</div><div class="v">${consumes.reduce((s, x) => s + (x.qty || 0), 0)}</div></div>
-        <div><div class="k">消耗总额</div><div class="v down">${yuan2(cSum)}</div></div></div>` +
-      (consumes.length ? consumes.map(x =>
-        `<div class="pm-item" data-rpc="${x.id}"><div class="t">${esc(prodName(x.productId))} ×${x.qty} · ${yuan2(x.amount)}</div>
-          <div class="s">${esc(x.date)} · ${esc(accName(x.accountId))} · 单价 ${yuan2(x.unitPrice)}${x.note ? ' · ' + esc(x.note) : ''} <span class="pm-row-actions"><button data-rpcedit="${x.id}">改</button><button data-rpcdel="${x.id}">作废</button></span></div></div>`
-      ).join('') : '<div class="empty">暂无消耗记录</div>');
-    const sales = (ledger.appSales || []).filter(x => !x.deleted && (!pid || x.projectId === pid))
-      .sort((a, b) => String(b.date).localeCompare(String(a.date)));
-    const sSum = sales.reduce((s, x) => s + (x.amount || 0), 0);
-    const cTotal = consumes.reduce((s, x) => s + (x.amount || 0), 0);
-    $('pmAppSaleList').innerHTML = `<div class="pm-stats pm-stats-3" style="margin-bottom:8px">
-        <div><div class="k">销售额合计</div><div class="v up">${yuan2(sSum)}</div></div>
-        <div><div class="k">消耗成本</div><div class="v down">${yuan2(cTotal)}</div></div>
-        <div><div class="k">净额（售−耗）</div><div class="v ${sSum - cTotal >= 0 ? 'up' : 'down'}">${yuan2(sSum - cTotal)}</div></div></div>` +
-      (sales.length ? sales.map(x =>
-        `<div class="pm-item" data-rps="${x.id}"><div class="t">${esc(prodName(x.productId))} · 销售额 ${yuan2(x.amount)}</div>
-          <div class="s">${esc(x.date)} · 数量 ${x.qty} · 单价 ${yuan2(x.unitPrice)}${x.note ? ' · ' + esc(x.note) : ''} <span class="pm-row-actions"><button data-rpsedit="${x.id}">改</button><button data-rpsdel="${x.id}">作废</button></span></div></div>`
-      ).join('') : '<div class="empty">暂无销售额记录</div>');
-    $('pmAppConsumeList').querySelectorAll('[data-rpcedit]').forEach(b => b.onclick = e => { e.stopPropagation(); pmAppConsumeForm(b.dataset.rpcedit); });
-    $('pmAppConsumeList').querySelectorAll('[data-rpcdel]').forEach(b => b.onclick = async e => {
-      e.stopPropagation(); if (!confirm('作废这条消耗？平台余额将按金额退回。')) return;
-      await Store.pmVoidAppConsume(b.dataset.rpcdel, cfg); await renderProject(); toast('消耗已作废');
-    });
-    $('pmAppSaleList').querySelectorAll('[data-rpsedit]').forEach(b => b.onclick = e => { e.stopPropagation(); pmAppSaleForm(b.dataset.rpsedit); });
-    $('pmAppSaleList').querySelectorAll('[data-rpsdel]').forEach(b => b.onclick = async e => {
-      e.stopPropagation(); if (!confirm('作废这条销售额？对应账本收入流水将一并删除。')) return;
-      await Store.pmVoidAppSale(b.dataset.rpsdel, cfg); await renderProject(); toast('销售额已作废');
+  function renderProjectItems() {
+    const box = $('pmProjectItemList');
+    if (!box) return;
+    const proj = pmCurProject();
+    const refs = Array.isArray(proj?.itemRefs) ? proj.itemRefs : [];
+    const list = allItems().filter(it => refs.includes(it.id));
+    box.innerHTML = list.length ? list.map(it => {
+      const modeTag = it.mode === 'fixed' ? '固定消耗价' : '波动消耗价';
+      const priceTxt = it.mode === 'fixed'
+        ? (Array.isArray(it.prices) && it.prices.length ? it.prices.map(pr => esc(pr.label || '档') + ' ' + yuan2(pr.price)).join(' / ') : '未设固定价')
+        : '每次手填';
+      const saleTxt = Array.isArray(it.salePrices) && it.salePrices.length
+        ? it.salePrices.map(pr => esc(pr.label || '档') + ' ' + yuan2(pr.price)).join(' / ') : '未设固定销售价';
+      return `<div class="pm-item"><div class="t">🧾 ${esc(it.name)} <span class="tag tag-ptype">${modeTag}</span></div>
+        <div class="s">消耗单价 ${priceTxt} · 销售单价 ${saleTxt}
+          <span class="pm-row-actions"><button data-pmi-edit="${it.id}">编辑产品</button><button data-pmi-unref="${it.id}">取消引用</button></span></div></div>`;
+    }).join('') : '<div class="empty">本项目还没有引用消耗产品（默认都不引用）。点「管理引用」在编辑项目里勾选；没有合适的产品可到顶部「消耗产品」板块新建。</div>';
+    box.querySelectorAll('[data-pmi-edit]').forEach(b => b.onclick = e => { e.stopPropagation(); pmConsumeItemForm(b.dataset.pmiEdit); });
+    box.querySelectorAll('[data-pmi-unref]').forEach(b => b.onclick = async e => {
+      e.stopPropagation();
+      const p = pmCurProject(); if (!p) return;
+      const refs2 = (p.itemRefs || []).filter(x => x !== b.dataset.pmiUnref);
+      await Store.pmUpsert('projects', { id: p.id, itemRefs: refs2 }, cfg);
+      await renderProject(); toast('已取消引用');
     });
   }
+
+  // 消耗产品独立板块：全局列表，可自主编辑/删除，展示被哪些项目/平台引用
+  function renderPmConsumeItems() {
+    const box = $('pmConsumeItemList'); if (!box) return;
+    const list = allItems();
+    if (!list.length) {
+      box.innerHTML = '<div class="empty">还没有消耗产品，点右上「＋ 新建消耗产品」创建。创建后到项目或预充值平台的编辑页里单独引用（默认都不引用）。</div>';
+      return;
+    }
+    box.innerHTML = `<div class="card"><div class="card-head"><h3>全部消耗产品（${list.length}）</h3></div>` + list.map(it => {
+      const consumeTxt = it.mode === 'fixed'
+        ? (Array.isArray(it.prices) && it.prices.length ? it.prices.map(pr => esc(pr.label || '档') + ' ' + yuan2(pr.price)).join(' / ') : '未设固定消耗价')
+        : '每次手填';
+      const saleTxt = Array.isArray(it.salePrices) && it.salePrices.length
+        ? it.salePrices.map(pr => esc(pr.label || '档') + ' ' + yuan2(pr.price)).join(' / ') : '未设固定销售价';
+      const refBy = [
+        ...(ledger.projects || []).filter(p => !p.deleted && (p.itemRefs || []).includes(it.id)).map(p => '项目「' + esc(p.name) + '」'),
+        ...rpAccounts().filter(a => (a.itemRefs || []).includes(it.id)).map(a => '平台「' + esc(a.platform) + '」')
+      ].join('、') || '暂无引用（默认都不引用）';
+      return `<div class="pm-item"><div class="t">🧾 ${esc(it.name)} <span class="tag tag-ptype">${it.mode === 'fixed' ? '固定消耗价' : '波动消耗价'}</span></div>
+        <div class="s">消耗单价 ${consumeTxt} · 销售单价 ${saleTxt}</div>
+        <div class="s">被引用：${refBy}<span class="pm-row-actions"><button data-pci-edit="${it.id}">编辑</button><button data-pci-del="${it.id}">删除</button></span></div></div>`;
+    }).join('') + '</div>';
+    box.querySelectorAll('[data-pci-edit]').forEach(b => b.onclick = () => pmConsumeItemForm(b.dataset.pciEdit));
+    box.querySelectorAll('[data-pci-del]').forEach(b => b.onclick = async () => {
+      if (!confirm('删除这个消耗产品？历史消耗/销售记录不受影响，项目与平台里的引用会自动失效。')) return;
+      await Store.pmRemove('projectItems', b.dataset.pciDel, cfg); await renderProject(); toast('消耗产品已删除');
+    });
+  }
+
+  // 通用多档单价编辑器（消耗价 / 销售价共用）
+  function pmPriceRowEditor(rowsEl, initial, addBtn) {
+    let draft = (Array.isArray(initial) ? initial : []).map(o => ({ label: o.label || '', price: o.price || 0 }));
+    if (!draft.length) draft = [{ label: '', price: 0 }];
+    const collect = () => Array.from(rowsEl.querySelectorAll('.pm-price-row')).map(row => ({
+      label: row.querySelector('.pp-label').value.trim(),
+      price: Math.round(parseFloat(row.querySelector('.pp-price').value || 0) * 100)
+    }));
+    const render = () => {
+      rowsEl.innerHTML = draft.map((o, i) => `<div class="pm-price-row" data-i="${i}">
+        <input class="pp-label" value="${esc(o.label)}" placeholder="名称，如 批发价">
+        <input class="pp-price" type="number" step="0.01" value="${o.price ? (o.price / 100).toFixed(2) : ''}" placeholder="单价">
+        <button type="button" class="btn ghost small pp-del">×</button></div>`).join('');
+      rowsEl.querySelectorAll('.pp-del').forEach(b => b.onclick = () => {
+        draft = collect(); draft.splice(+b.closest('.pm-price-row').dataset.i, 1); render();
+      });
+    };
+    if (addBtn) addBtn.onclick = () => { draft = collect(); draft.push({ label: '', price: 0 }); render(); };
+    render();
+    return {
+      collect, render,
+      get draft() { return draft; },
+      set draft(v) { draft = v; render(); }
+    };
+  }
+
+  // 消耗产品表单：固定消耗单价 + 固定销售单价（各可多档）；来源仅带入初始名/价，不绑定历史数据
+  function pmConsumeItemForm(id, opts) {
+    opts = opts || {};
+    const it = id ? allItems().find(x => x.id === id) : null;
+    const pid = it?.projectId || opts.projectId || ''; // 仅记录创建来源，不构成归属约束
+    const mode = it?.mode || 'fixed';
+    const invProds = (ledger.products || []).filter(p => !p.deleted);
+    const otherItems = allItems().filter(x => x.id !== it?.id);
+    openSubModal(`<h3>${it ? '编辑消耗产品' : '新建消耗产品'}</h3>
+      <div class="field"><label>产品名称</label><input id="cifName" value="${esc(it?.name || '')}" placeholder="例如：某型号耳机 / 平台币"></div>
+      <div class="field"><label>消耗单价方式</label>
+        <div class="seg pm-seg-opt" id="cifModeSeg">
+          <button type="button" data-val="fixed" class="${mode === 'fixed' ? 'active' : ''}">固定消耗单价</button>
+          <button type="button" data-val="variable" class="${mode === 'variable' ? 'active' : ''}">波动（每次手填）</button>
+        </div>
+      </div>
+      <div id="cifPricesWrap" style="${mode === 'fixed' ? '' : 'display:none'}">
+        <div class="hint">可存多条固定消耗价（如批发价/零售价），录入消耗时默认第一条、也可切换。名称可留空。</div>
+        <div id="cifPriceRows" style="margin-top:6px"></div>
+        <button type="button" class="btn ghost small" id="cifAddPrice" style="margin-top:6px">＋ 加一条消耗价</button>
+      </div>
+      <div class="field" style="margin-top:10px"><label>固定销售单价（录入销售额时自动匹配）</label>
+        <div class="hint" style="margin-top:4px">销售额 = 累计消耗数量 × 销售单价，自动预填后可改。可存多档，默认第一条。</div>
+        <div id="cifSaleRows" style="margin-top:6px"></div>
+        <button type="button" class="btn ghost small" id="cifAddSale" style="margin-top:6px">＋ 加一条销售价</button>
+      </div>
+      <div class="field" style="margin-top:10px"><label>产品来源（可选，仅带入初始名称/价格，不绑定历史数据）</label>
+        <select id="cifSource">
+          <option value="custom:">自定义（不联动）</option>
+          <optgroup label="联动公共产品库（库存产品）">
+            ${invProds.map(p => `<option value="inventory:${p.id}" ${it?.sourceType === 'inventory' && it?.sourceId === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
+          </optgroup>
+          <optgroup label="联动其他消耗产品">
+            ${otherItems.map(x => `<option value="project:${x.id}" ${it?.sourceType === 'project' && it?.sourceId === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}
+          </optgroup>
+        </select>
+      </div>
+      <div class="btn-row"><button class="btn ghost" id="cifCancel">取消</button><button class="btn" id="cifSave">保存</button></div>`);
+    let curMode = mode;
+    document.querySelectorAll('#cifModeSeg button').forEach(b => b.onclick = () => {
+      curMode = b.dataset.val;
+      document.querySelectorAll('#cifModeSeg button').forEach(x => x.classList.toggle('active', x === b));
+      $('cifPricesWrap').style.display = curMode === 'fixed' ? '' : 'none';
+    });
+    const pEditor = pmPriceRowEditor($('cifPriceRows'), it?.prices, $('cifAddPrice'));
+    const sEditor = pmPriceRowEditor($('cifSaleRows'), it?.salePrices, $('cifAddSale'));
+    // 联动来源选中时带出初始名称与单价（仅新建、仅名称/价格为空时）
+    $('cifSource').onchange = () => {
+      if (it) return;
+      const [type, refId] = $('cifSource').value.split(':');
+      let src = null;
+      if (type === 'inventory') src = (ledger.products || []).find(p => p.id === refId);
+      else if (type === 'project') src = allItems().find(x => x.id === refId);
+      if (!src) return;
+      if (!$('cifName').value.trim()) $('cifName').value = src.name || '';
+      if (type === 'inventory' && Array.isArray(src.priceOptions) && src.priceOptions.length && !pEditor.collect().some(x => x.price)) {
+        pEditor.draft = src.priceOptions.map(o => ({ label: o.label || '', price: o.price || 0 }));
+      } else if (type === 'project' && !pEditor.collect().some(x => x.price)) {
+        pEditor.draft = (src.prices || []).map(o => ({ label: o.label || '', price: o.price || 0 }));
+        if (!sEditor.collect().some(x => x.price) && Array.isArray(src.salePrices) && src.salePrices.length) {
+          sEditor.draft = src.salePrices.map(o => ({ label: o.label || '', price: o.price || 0 }));
+        }
+      }
+    };
+    $('cifCancel').onclick = closeModal;
+    $('cifSave').onclick = async () => {
+      const name = $('cifName').value.trim();
+      if (!name) { toast('请填产品名称'); return; }
+      const prices = curMode === 'fixed' ? pEditor.collect().filter(o => o.price > 0) : [];
+      const salePrices = sEditor.collect().filter(o => o.price > 0);
+      if (curMode === 'fixed' && !prices.length) { toast('固定消耗单价至少填一条有效单价'); return; }
+      const [sourceType, sourceId] = $('cifSource').value.split(':');
+      const data = { id: it?.id || Store.uuid(), projectId: pid, name, mode: curMode, prices, salePrices,
+        sourceType: sourceType || 'custom', sourceId: sourceId || '' };
+      await Store.pmUpsert('projectItems', data, cfg);
+      closeModal(); await renderProject(); toast('消耗产品已保存');
+      if (typeof opts.onSaved === 'function') opts.onSaved(data);
+    };
+  }
+  if ($('btnPmAddItem')) $('btnPmAddItem').onclick = () => pmConsumeItemForm();
+  if ($('btnPmItemAdd')) $('btnPmItemAdd').onclick = () => pmActiveProjectId && pmProjectForm(pmActiveProjectId);
 
   // 库存批次明细：点产品查看每一笔入库记录
   async function pmInventoryDetail(productId) {
@@ -2796,60 +3525,154 @@
     trade: ['purchase', 'inventory', 'sale', 'search'],
     batch: ['purchase', 'inventory', 'sale', 'search']
   };
+  // v17.7 新建/编辑项目表单：分区式架构 + 独立样式，避开 .field/.btn 全局样式对复选框的污染
+  const PM_FEATURE_META = {
+    flow:      { icon: '💵', short: '收支流水',   desc: '充值 / 收益' },
+    purchase:  { icon: '🛒', short: '采购入库',   desc: '采购单 / 成本' },
+    inventory: { icon: '📦', short: '库存与出库', desc: '自用 / 调拨' },
+    sale:      { icon: '🏷️', short: '销售记账',   desc: '销售 / 手续费' },
+    search:    { icon: '🔍', short: '多维检索',   desc: '查成本与利润' }
+  };
+  const PM_TEMPLATE_META = {
+    recharge: { icon: '💰', desc: '充值 + 收益流水' },
+    trade:    { icon: '🔁', desc: '采购→库存→销售' },
+    batch:    { icon: '📦', desc: '批量入库 / 分销' }
+  };
   function pmProjectForm(id) {
     const p = id ? (ledger.projects || []).find(x => x.id === id) : null;
     const curF = p ? pmFeatures(p) : [];
-    const featBoxes = PM_FEATURE_KEYS.map(k =>
-      `<label class="mi-pm-toggle" style="flex:1 1 46%"><input type="checkbox" id="pmaf_${k}" ${curF.includes(k) ? 'checked' : ''}> ${esc(PM_FEATURE_LABELS[k] || k)}</label>`
-    ).join('');
-    // 模板 chips：内置 3 个 + 用户保存的自定义模板
+    // 功能模块：整块可点的勾选卡片（checkbox 用专用样式，不再被 .field input 撑成 100% 宽）
+    const featBoxes = PM_FEATURE_KEYS.map(k => {
+      const m = PM_FEATURE_META[k] || { icon: '•', short: PM_FEATURE_LABELS[k] || k, desc: '' };
+      const on = curF.includes(k);
+      return `<label class="pmf-feat ${on ? 'on' : ''}" data-pmfeatkey="${k}">
+        <input type="checkbox" id="pmaf_${k}" ${on ? 'checked' : ''}>
+        <span class="pmf-feat-ic">${m.icon}</span>
+        <span class="pmf-feat-txt"><b>${esc(m.short)}</b><small>${esc(m.desc)}</small></span>
+        <span class="pmf-feat-tick">✓</span></label>`;
+    }).join('');
+    // 模板卡片：内置 3 个 + 用户保存的自定义模板（仍带 .pm-tpl-chip 供点选绑定）
     const customTpls = (pmCfg().customTemplates || []);
-    const chips = Object.entries(PM_TEMPLATE_PRESETS).map(([k, fs]) =>
-      `<button type="button" class="btn ghost small pm-tpl-chip" data-pmtpl="${k}" data-pmfeat="${fs.join(',')}">${{ recharge: '预充值收益', trade: '低买高卖', batch: '批量采购分销' }[k]}</button>`
-    ).join('') + customTpls.map(t =>
-      `<button type="button" class="btn ghost small pm-tpl-chip" data-pmtpl="custom" data-pmfeat="${(t.features || []).join(',')}">★ ${esc(t.name)}</button>`
+    const chips = Object.entries(PM_TEMPLATE_PRESETS).map(([k, fs]) => {
+      const m = PM_TEMPLATE_META[k] || { icon: '📋', desc: '' };
+      return `<button type="button" class="pm-tpl-chip pmf-tpl" data-pmtpl="${k}" data-pmfeat="${fs.join(',')}">
+        <span class="pmf-tpl-ic">${m.icon}</span>
+        <span class="pmf-tpl-name">${{ recharge: '预充值收益', trade: '低买高卖', batch: '批量采购分销' }[k]}</span>
+        <span class="pmf-tpl-desc">${esc(m.desc)}</span></button>`;
+    }).join('') + customTpls.map(t =>
+      `<button type="button" class="pm-tpl-chip pmf-tpl" data-pmtpl="custom" data-pmfeat="${(t.features || []).join(',')}">
+        <span class="pmf-tpl-ic">★</span>
+        <span class="pmf-tpl-name">${esc(t.name)}</span>
+        <span class="pmf-tpl-desc">自定义模板 · ${(t.features || []).length} 项功能</span></button>`
     ).join('');
-    // v13.0：库存来源只列出「有采购入库功能」的项目（预充值等纯流水项目无库存可共用）
+    // v13.0：库存来源只列出「有采购入库功能」的项目
     const otherProjects = (ledger.projects || []).filter(x => !x.deleted && (!p || x.id !== p.id) && pmFeatures(x).includes('purchase'));
-    openModal(`<h3>${p ? '编辑项目' : '新建项目'}</h3>
-      <div class="field"><label>项目名称</label><input id="pmfName" value="${esc(p?.name || '')}" placeholder="例如：2026 闲鱼数码倒卖"></div>
-      ${p ? '' : `<div class="field"><label>从模板快速开始（点选后可再勾掉不要的功能）</label><div class="mi-pm-fields" style="margin-top:6px">${chips}</div></div>`}
-      <div class="field"><label>功能模块（决定项目专属页面的看板与快捷操作）</label>
-        <div class="mi-pm-fields" style="margin-top:6px">${featBoxes}</div>
-        <div class="hint" style="margin-top:6px">收支流水=记充值/录入收益；采购入库/库存出库/销售记账=低买高卖链路；多维检索=按时间/类型查全部成本利润。随时可回来增删。</div>
+    openModal(`<div class="pmf-wrap">
+      <div class="pmf-head">
+        <div class="pmf-head-ic">${p ? '✏️' : '📁'}</div>
+        <div class="pmf-head-txt"><h3>${p ? '编辑项目' : '新建项目'}</h3>
+          <p>${p ? '调整项目信息与功能模块' : '选个模板或勾选功能，专属页面自动生成'}</p></div>
+        <button type="button" class="pmf-close" id="pmfClose" aria-label="关闭">×</button>
       </div>
-      <div class="field" id="pmfInvWrap" style="display:none"><label>库存来源 / 挪用采购项目产品为自用</label><select id="pmfInvSource">
-        <option value="">我自己采购入库</option>
-        ${otherProjects.map(x => `<option value="${x.id}" ${p?.invSource === x.id ? 'selected' : ''}>挪用「${esc(x.name)}」采购的产品（为本项目自用/销售）</option>`).join('')}
-      </select><div class="hint" style="margin-top:4px">选择某个采购项目后，本项目出库/自用时可直接使用对方入库的货，<b>无需每笔手填</b>；这部分<b>消耗成本自动划归本项目</b>，对方项目同步生成「调拨出库」留痕。本项目需要另外付费的部分，用快捷操作里的「记充值 / 录入收益 / 录入支出」直接录入，不涉及预付款与采购变动，会同步到账本明细。一次配置长期复用。</div></div>
-      <div class="row"><div class="field"><label>分类</label><input id="pmfCat" value="${esc(p?.category || '')}" placeholder="副业/爱好/家庭"></div>
-      <div class="field"><label>状态</label><select id="pmfStatus">
-        <option value="active" ${(p?.status || 'active') === 'active' ? 'selected' : ''}>进行中</option>
-        <option value="done" ${p?.status === 'done' ? 'selected' : ''}>完成</option>
-        <option value="paused" ${p?.status === 'paused' ? 'selected' : ''}>暂停</option>
-        <option value="archived" ${p?.status === 'archived' ? 'selected' : ''}>归档</option>
-      </select></div></div>
-      <div class="row"><div class="field"><label>开始日期</label><input id="pmfStart" type="date" value="${esc(p?.startDate || '')}"></div>
-      <div class="field"><label>结束日期</label><input id="pmfEnd" type="date" value="${esc(p?.endDate || '')}"></div></div>
-      <div class="row"><div class="field"><label>预算（元）</label><input id="pmfBudget" type="number" step="0.01" value="${p?.budget != null ? (p.budget / 100).toFixed(2) : ''}"></div>
-      <div class="field"><label>手续费率%（闲鱼自动计费，留空用全局）</label><input id="pmfRate" type="number" step="0.1" min="0" value="${p?.feeRate != null ? p.feeRate : ''}" placeholder="${pmCfg().xianyuRate != null ? pmCfg().xianyuRate : 1.6}"></div></div>
-      <div class="field"><label>别名/关键字（逗号分隔，供智能录入识别）</label><input id="pmfAlias" value="${esc((p?.aliasKeywords || []).join(','))}" placeholder="闲鱼,二手数码"></div>
-      <div class="field"><label>备注</label><input id="pmfNote" value="${esc(p?.note || '')}"></div>
-      ${p ? '' : `<div class="mi-pm"><label class="mi-pm-toggle"><input type="checkbox" id="pmfSaveTpl"> 把这套功能组合保存为模板，以后新建直接用</label>
-      <div class="field" id="pmfTplNameWrap" style="display:none;margin-top:6px"><label>模板名称</label><input id="pmfTplName" placeholder="例如：代购跑腿"></div></div>`}
-      <div class="btn-row">${p ? '<button class="btn danger" id="pmfDel">删除</button>' : ''}<button class="btn ghost" id="pmfCancel">取消</button><button class="btn" id="pmfSave">保存</button></div>`);
-    const syncInv = () => {
-      const need = $('pmaf_inventory').checked || $('pmaf_sale').checked;
-      $('pmfInvWrap').style.display = need ? 'block' : 'none';
+      <div class="pmf-body">
+        <section class="pmf-sec">
+          <div class="pmf-sec-h"><span class="pmf-step">1</span><b>基础信息</b></div>
+          <div class="pmf-field"><label>项目名称</label><input id="pmfName" value="${esc(p?.name || '')}" placeholder="例如：2026 闲鱼数码倒卖"></div>
+          <div class="pmf-2col">
+            <div class="pmf-field"><label>分类</label><input id="pmfCat" value="${esc(p?.category || '')}" placeholder="副业/爱好/家庭"></div>
+            <div class="pmf-field"><label>状态</label><select id="pmfStatus">
+              <option value="active" ${(p?.status || 'active') === 'active' ? 'selected' : ''}>进行中</option>
+              <option value="done" ${p?.status === 'done' ? 'selected' : ''}>完成</option>
+              <option value="paused" ${p?.status === 'paused' ? 'selected' : ''}>暂停</option>
+              <option value="archived" ${p?.status === 'archived' ? 'selected' : ''}>归档</option>
+            </select></div>
+          </div>
+        </section>
+        ${p ? '' : `<section class="pmf-sec">
+          <div class="pmf-sec-h"><span class="pmf-step">2</span><b>从模板快速开始</b><small>可选，选完仍能改</small></div>
+          <div class="pmf-tpls">${chips}</div>
+        </section>`}
+        <section class="pmf-sec">
+          <div class="pmf-sec-h"><span class="pmf-step">${p ? '2' : '3'}</span><b>功能模块</b><small id="pmfFeatCount">已选 0 项</small></div>
+          <div class="pmf-feats">${featBoxes}</div>
+          <details class="pmf-details"><summary>这些功能分别是什么？</summary>
+            <div class="hint">收支流水=记充值/录入收益；采购入库/库存出库/销售记账=低买高卖链路；多维检索=按时间/类型查全部成本利润。随时可回来增删，勾选后项目专属页面的看板与快捷操作随之变化。</div>
+          </details>
+        </section>
+        <section class="pmf-sec hidden" id="pmfInvWrap">
+          <div class="pmf-sec-h"><span class="pmf-step">＋</span><b>库存来源</b><small>挪用采购项目产品为自用</small></div>
+          <div class="pmf-field"><label>共用哪个项目的库存</label><select id="pmfInvSource">
+            <option value="">我自己采购入库</option>
+            ${otherProjects.map(x => `<option value="${x.id}" ${p?.invSource === x.id ? 'selected' : ''}>挪用「${esc(x.name)}」采购的产品（为本项目自用/销售）</option>`).join('')}
+          </select></div>
+          <details class="pmf-details"><summary>挪用后成本怎么算？</summary>
+            <div class="hint">选择某个采购项目后，本项目出库/自用时可直接使用对方入库的货，<b>无需每笔手填</b>；这部分<b>消耗成本自动划归本项目</b>，对方项目同步生成「调拨出库」留痕。本项目需要另外付费的部分，用快捷操作里的「记充值 / 录入收益 / 录入支出」直接录入，不涉及预付款与采购变动，会同步到账本明细。一次配置长期复用。</div>
+          </details>
+        </section>
+        <section class="pmf-sec">
+          <div class="pmf-sec-h"><span class="pmf-step">＋</span><b>引用消耗产品</b><small>默认都不引用</small></div>
+          <div class="hint" style="margin-bottom:8px">只有勾选的产品会在本项目录入消耗/销售额时显示并自动匹配单价；不引用则单价、数量自己填写。可到顶部「消耗产品」板块新建与编辑。</div>
+          <div id="pmfRefs" class="pmf-refs">${(allItems() || []).map(x => {
+            const on = (p?.itemRefs || []).includes(x.id);
+            return `<label class="pmf-ref ${on ? 'on' : ''}"><input type="checkbox" data-ref="${x.id}" ${on ? 'checked' : ''}><span>🧾 ${esc(x.name)}</span><span class="pmf-feat-tick">✓</span></label>`;
+          }).join('') || '<div class="hint">还没有消耗产品，请到顶部「消耗产品」板块新建</div>'}</div>
+        </section>
+        <section class="pmf-sec">
+          <div class="pmf-sec-h"><span class="pmf-step">＋</span><b>关联预充值平台</b><small>默认不关联</small></div>
+          <div class="hint" style="margin-bottom:8px">关联后，这些平台里的<b>记充值 / 录入消耗 / 录入销售额 / 收益</b>会与本项目<b>共享同一份单据</b>：项目「操作流水」里能看到并编辑，任意一侧改动另一侧自动同步。不关联则平台数据只归平台，不进项目。</div>
+          <div id="pmfPlatRefs" class="pmf-refs">${rpAccounts().map(a => {
+            const on = (p?.platformRefs || []).includes(a.id);
+            return `<label class="pmf-ref ${on ? 'on' : ''}"><input type="checkbox" data-platref="${a.id}" ${on ? 'checked' : ''}><span>💳 ${esc(a.platform)}</span><span class="pmf-feat-tick">✓</span></label>`;
+          }).join('') || '<div class="hint">还没有预充值平台，请到顶部「预充值平台」板块新建</div>'}</div>
+        </section>
+        <details class="pmf-more"><summary>⚙️ 更多设置 <small>日期 / 预算 / 费率 / 别名 / 备注</small></summary>
+          <div class="pmf-more-box">
+            <div class="pmf-2col">
+              <div class="pmf-field"><label>开始日期</label><input id="pmfStart" type="date" value="${esc(p?.startDate || '')}"></div>
+              <div class="pmf-field"><label>结束日期</label><input id="pmfEnd" type="date" value="${esc(p?.endDate || '')}"></div>
+            </div>
+            <div class="pmf-2col">
+              <div class="pmf-field"><label>预算（元）</label><input id="pmfBudget" type="number" step="0.01" value="${p?.budget != null ? (p.budget / 100).toFixed(2) : ''}"></div>
+              <div class="pmf-field"><label>手续费率%（留空用全局）</label><input id="pmfRate" type="number" step="0.1" min="0" value="${p?.feeRate != null ? p.feeRate : ''}" placeholder="${pmCfg().xianyuRate != null ? pmCfg().xianyuRate : 1.6}"></div>
+            </div>
+            <div class="pmf-field"><label>别名/关键字（逗号分隔，供智能录入识别）</label><input id="pmfAlias" value="${esc((p?.aliasKeywords || []).join(','))}" placeholder="闲鱼,二手数码"></div>
+            <div class="pmf-field"><label>备注</label><input id="pmfNote" value="${esc(p?.note || '')}"></div>
+          </div>
+        </details>
+        ${p ? '' : `<div class="pmf-save-tpl"><label class="pmf-switch"><input type="checkbox" id="pmfSaveTpl"><span>把这套功能组合保存为模板，以后新建直接用</span></label>
+          <div class="pmf-field hidden" id="pmfTplNameWrap"><label>模板名称</label><input id="pmfTplName" placeholder="例如：代购跑腿"></div></div>`}
+      </div>
+      <div class="pmf-foot">
+        ${p ? '<button class="btn ghost pmf-del" id="pmfDel">删除</button>' : ''}
+        <button class="btn ghost" id="pmfCancel">取消</button>
+        <button class="btn pmf-submit" id="pmfSave">${p ? '保存修改' : '创建项目'}</button>
+      </div>
+    </div>`);
+    const updateFeatUI = () => {
+      PM_FEATURE_KEYS.forEach(k => {
+        const el = $('pmaf_' + k); if (!el) return;
+        const card = el.closest('.pmf-feat'); if (card) card.classList.toggle('on', el.checked);
+      });
+      const n = PM_FEATURE_KEYS.filter(k => $('pmaf_' + k)?.checked).length;
+      if ($('pmfFeatCount')) $('pmfFeatCount').textContent = '已选 ' + n + ' 项';
     };
-    PM_FEATURE_KEYS.forEach(k => { const el = $('pmaf_' + k); if (el) el.onchange = syncInv; });
-    syncInv();
+    const syncInv = () => {
+      const need = !!($('pmaf_inventory')?.checked || $('pmaf_sale')?.checked);
+      const wrap = $('pmfInvWrap'); if (wrap) wrap.classList.toggle('hidden', !need);
+    };
+    PM_FEATURE_KEYS.forEach(k => { const el = $('pmaf_' + k); if (el) el.onchange = () => { updateFeatUI(); syncInv(); }; });
+    document.querySelectorAll('#pmfRefs input[data-ref], #pmfPlatRefs input[data-platref]').forEach(el => el.onchange = () => {
+      const card = el.closest('.pmf-ref'); if (card) card.classList.toggle('on', el.checked);
+    });
+    syncInv(); updateFeatUI();
     document.querySelectorAll('.pm-tpl-chip').forEach(b => b.onclick = () => {
       const fs = (b.dataset.pmfeat || '').split(',');
       PM_FEATURE_KEYS.forEach(k => { const el = $('pmaf_' + k); if (el) el.checked = fs.includes(k); });
-      syncInv();
+      document.querySelectorAll('.pm-tpl-chip').forEach(x => x.classList.toggle('active', x === b));
+      updateFeatUI(); syncInv();
     });
-    if ($('pmfSaveTpl')) $('pmfSaveTpl').onchange = () => { $('pmfTplNameWrap').style.display = $('pmfSaveTpl').checked ? 'block' : 'none'; };
+    if ($('pmfClose')) $('pmfClose').onclick = closeModal;
+    if ($('pmfSaveTpl')) $('pmfSaveTpl').onchange = () => { $('pmfTplNameWrap').classList.toggle('hidden', !$('pmfSaveTpl').checked); };
     $('pmfCancel').onclick = closeModal;
     if (p) $('pmfDel').onclick = async () => {
       if (!confirm('删除项目「' + p.name + '」？相关单据保留但不再归属该项目。')) return;
@@ -2865,9 +3688,11 @@
       for (const [k, fs] of Object.entries(PM_TEMPLATE_PRESETS)) {
         if (fs.length === features.length && fs.every(x => features.includes(x))) { ptype = k; break; }
       }
+      const itemRefs = Array.from(document.querySelectorAll('#pmfRefs input[data-ref]:checked')).map(x => x.dataset.ref);
+      const platformRefs = Array.from(document.querySelectorAll('#pmfPlatRefs input[data-platref]:checked')).map(x => x.dataset.platref);
       const data = {
         id: p?.id || Store.uuid(), name, category: $('pmfCat').value.trim(), status: $('pmfStatus').value,
-        ptype, features, invSource: $('pmfInvSource')?.value || '',
+        ptype, features, itemRefs, platformRefs, invSource: $('pmfInvSource')?.value || '',
         feeRate: $('pmfRate').value !== '' ? Math.max(0, parseFloat($('pmfRate').value) || 0) : null,
         startDate: $('pmfStart').value, endDate: $('pmfEnd').value,
         budget: $('pmfBudget').value ? Math.round(parseFloat($('pmfBudget').value) * 100) : null,
@@ -2963,6 +3788,7 @@
 
   // ---- 预充值账户 ----
   function renderPmAccounts() {
+    if (!$('pmAccountList')) return; // v17.6 账户已移入独立「预充值平台」模块
     const accts = (ledger.prepaid || []).filter(x => !x.deleted && x.kind === 'account');
     $('pmAccountList').innerHTML = accts.length ? accts.map(a => {
       const txns = (ledger.prepaid || []).filter(t => !t.deleted && t.kind === 'txn' && t.accountId === a.id);
@@ -3002,21 +3828,40 @@
   }
   function pmAccountForm(id) {
     const a = id ? (ledger.prepaid || []).find(x => x.id === id) : null;
-    openModal(`<h3>${a ? '编辑账户' : '添加预充值账户'}</h3>
+    const refs = Array.isArray(a?.itemRefs) ? a.itemRefs : [];
+    openSubModal(`<h3>${a ? '编辑预充值平台' : '新建预充值平台'}</h3>
+      <div class="hint">平台独立于项目，可单独引用消耗产品（<b>默认都不引用</b>）。引用后在本平台录入消耗/销售额时才会显示这些产品并自动匹配单价；不引用则单价、数量自己填写。</div>
       <div class="field"><label>平台名称</label><input id="pafPlatform" value="${esc(a?.platform || '')}" placeholder="闲鱼/批发商"></div>
       <div class="field"><label>账户标识</label><input id="pafIdent" value="${esc(a?.ident || '')}" placeholder="账号/备注"></div>
       <div class="field"><label>初始余额（元）</label><input id="pafBal" type="number" step="0.01" value="${a?.balance != null ? (a.balance / 100).toFixed(2) : '0'}"></div>
+      <div class="field"><label>关联项目（可选，默认不关联）</label><select id="pafProject"><option value="">不关联（数据仅归平台）</option>
+        ${(ledger.projects || []).filter(p => !p.deleted).map(p => `<option value="${p.id}" ${p.id === (a?.projectId || '') ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
+      </select><div class="hint" style="margin-top:4px">关联后本平台的充值/消耗/销售额/收益与该项目共享同一份单据，双向联动；不关联则完全独立。</div></div>
+      <div class="field"><label>引用消耗产品</label>
+        <div class="pm-ref-list">${allItems().map(x =>
+          `<label class="pm-ref-item"><input type="checkbox" data-aref="${x.id}" ${refs.includes(x.id) ? 'checked' : ''}> 🧾 ${esc(x.name)}</label>`
+        ).join('') || '<span class="muted">还没有消耗产品，请到顶部「消耗产品」板块新建</span>'}</div>
+      </div>
       <div class="btn-row">${a ? '<button class="btn danger" id="pafDel">删除</button>' : ''}<button class="btn ghost" id="pafCancel">取消</button><button class="btn" id="pafSave">保存</button></div>`);
-    $('pafCancel').onclick = closeModal;
-    if (a) $('pafDel').onclick = async () => { if (!confirm('删除账户？')) return; await Store.pmRemove('prepaid', a.id, cfg); closeModal(); await renderProject(); };
+    $('pafCancel').onclick = () => pmFormDone();
+    if (a) $('pafDel').onclick = async () => {
+      if (!confirm('删除平台？相关流水保留但不再归属该平台。')) return;
+      await Store.pmRemove('prepaid', a.id, cfg); pmReturnPlatform = ''; await pmFormDone('平台已删除');
+    };
     $('pafSave').onclick = async () => {
       const platform = $('pafPlatform').value.trim();
       if (!platform) { toast('请填平台名称'); return; }
-      await Store.pmUpsert('prepaid', { id: a?.id || Store.uuid(), kind: 'account', platform, ident: $('pafIdent').value.trim(), balance: Math.round(parseFloat($('pafBal').value || 0) * 100) }, cfg);
-      closeModal(); await renderProject(); toast('账户已保存');
+      const itemRefs = Array.from(document.querySelectorAll('input[data-aref]:checked')).map(x => x.dataset.aref);
+      await Store.pmUpsert('prepaid', {
+        id: a?.id || Store.uuid(), kind: 'account', platform, ident: $('pafIdent').value.trim(),
+        balance: Math.round(parseFloat($('pafBal').value || 0) * 100), itemRefs,
+        projectId: $('pafProject').value || ''
+      }, cfg);
+      await pmFormDone('平台已保存');
     };
   }
-  $('btnPmAddAccount').onclick = () => pmAccountForm();
+  if ($('btnPmAddAccount')) $('btnPmAddAccount').onclick = () => pmAccountForm();
+  if ($('btnPmAddAccount2')) $('btnPmAddAccount2').onclick = () => pmAccountForm();
 
   // ---- 采购单 ----
   function pmProductOptions(sel, selected) {
@@ -3179,38 +4024,53 @@
   }
 
   // ---- 预充值（充值生成总账支出流水）----
-  function pmRechargeForm() {
-    const accts = (ledger.prepaid || []).filter(x => !x.deleted && x.kind === 'account');
-    const lastAcc = pmCfg().lastUsed?.accountName || '';
-    const defaultName = lastAcc || accts[0]?.platform || '';
-    openModal(`<h3>预充值</h3>
-      <div class="field"><label>账户名称（可自定义，直接输入即可）</label>
-        <input id="prfAccountName" list="prfAcctList" value="${esc(defaultName)}" placeholder="例如：闲鱼小号 / 微信零钱 / 批发商A">
-        <datalist id="prfAcctList">${accts.map(a => `<option value="${esc(a.platform)}">`).join('')}</datalist>
-        <div class="hint" style="margin-top:4px">直接输入新名称会自动创建账户，无需先去「预充值账户」添加；已有的账户会出现在建议列表里。</div>
-      </div>
-      <div class="row"><div class="field"><label>金额（元）</label><input id="prfAmount" type="number" step="0.01"></div>
-      <div class="field"><label>手续费（元）</label><input id="prfFee" type="number" step="0.01" value="0"></div></div>
-      <div class="field"><label>日期</label><input id="prfDate" type="date" value="${today()}"></div>
-      <div class="btn-row"><button class="btn ghost" id="prfCancel">取消</button><button class="btn" id="prfSave">充值</button></div>`);
-    $('prfCancel').onclick = closeModal;
+  // v17.8 记充值（基于项目）：一次生成 充值记录 + 平台余额流水 + 账本支出流水，三向联动
+  function pmRechargeForm(presetPlatformId, opts) {
+    opts = opts || {};
+    const edit = opts.rechargeId ? (ledger.recharges || []).find(x => x.id === opts.rechargeId && !x.deleted) : null;
+    const accts = rpAccounts();
+    if (!accts.length && !edit) { toast('请先到「预充值平台」板块新建平台'); return; }
+    const projects = (ledger.projects || []).filter(p => !p.deleted);
+    const preset = edit?.accountId || presetPlatformId || pmCfg().lastUsed?.rpAccount || '';
+    // v17.9 记充值仅归属平台；项目只作为「可选关联」用于双向对账，不再强制归属
+    const boundProj = accts.find(x => x.id === preset)?.projectId || '';
+    const defProj = edit?.projectId || opts.projectId || boundProj || '';
+    const expenseCats = (ledger.categories?.expense || []).map(c => typeof c === 'string' ? c : c.name);
+    openSubModal(`<h3>${edit ? '编辑充值记录' : '记充值'}</h3>
+      <div class="hint">记充值<b>仅归属于所选预充值平台</b>；「关联项目」可选，用于让项目与平台的数据对得上。同时生成平台余额流水与账本支出流水，任意一侧改/删都会自动同步另外两侧。</div>
+      <div class="field"><label>预充值平台</label><select id="prfAccount">
+        ${accts.map(x => `<option value="${x.id}" data-proj="${esc(x.projectId || '')}" ${x.id === preset ? 'selected' : ''}>${esc(x.platform)}（余额 ${yuan2(x.balance || 0)}）</option>`).join('')}
+      </select></div>
+      <div class="field"><label>关联项目（可选，不指定则仅归平台）</label><select id="prfProject"><option value="">不指定项目</option>
+        ${projects.map(p => `<option value="${p.id}" ${p.id === defProj ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
+      </select></div>
+      <div class="row"><div class="field"><label>金额（元）</label><input id="prfAmount" type="number" step="0.01" value="${edit ? (edit.amount / 100).toFixed(2) : ''}"></div>
+      <div class="field"><label>手续费（元）</label><input id="prfFee" type="number" step="0.01" value="${edit ? (edit.fee || 0) / 100 : 0}"></div></div>
+      <div class="field"><label>日期</label><input id="prfDate" type="date" value="${edit?.date || today()}"></div>
+      <div class="field"><label>支出分类</label><select id="prfCat">${(expenseCats.length ? expenseCats : ['其他']).map(c => `<option value="${esc(c)}" ${c === (edit?.category || '其他') ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></div>
+      <div class="field"><label>备注</label><input id="prfNote" value="${esc(edit?.note || '')}" placeholder="可留空"></div>
+      <div class="btn-row"><button class="btn ghost" id="prfCancel">取消</button><button class="btn" id="prfSave">${edit ? '保存修改' : '确认充值'}</button></div>`);
+    // 切平台时自动带出该平台关联的项目，保证平台侧与项目侧弹框口径一致
+    $('prfAccount').onchange = () => {
+      const opt = $('prfAccount').selectedOptions[0];
+      if (opt && opt.dataset.proj) $('prfProject').value = opt.dataset.proj;
+    };
+    $('prfCancel').onclick = () => pmFormDone();
     $('prfSave').onclick = async () => {
-      const nm = $('prfAccountName').value.trim();
-      if (!nm) { toast('请填账户名称'); return; }
-      const amt = Math.round(parseFloat($('prfAmount').value || 0) * 100);
-      const fee = Math.round(parseFloat($('prfFee').value || 0) * 100);
-      if (amt <= 0) { toast('请填金额'); return; }
-      const acc = await pmEnsureAccountByName(nm, cfg);
-      await Store.pmUpsert('prepaid', { id: acc.id, kind: 'account', platform: acc.platform, ident: acc.ident, balance: (acc.balance || 0) + amt }, cfg);
-      await Store.pmUpsert('prepaid', { id: Store.uuid(), kind: 'txn', accountId: acc.id, type: 'recharge', amount: amt, fee, date: $('prfDate').value, note: '预充值 · ' + nm }, cfg);
-      const curRechargeProj = (ledger.projects || []).find(p => p.ptype === 'recharge' && !p.deleted && p.id === pmActiveProjectId) ||
-        (ledger.projects || []).find(p => p.ptype === 'recharge' && !p.deleted);
-      await Store.addRecord({ type: 'expense', amount: (amt + fee) / 100, category: '其他', note: '预充值 ' + acc.platform + (fee ? '（手续费 ' + yuan(Math.round(fee * 100)) + '）' : ''), date: $('prfDate').value, sourceModule: 'project_mgmt', sourceType: 'recharge', sourceId: acc.id, projectId: curRechargeProj?.id || pmActiveProjectId || '', flowKind: 'recharge', accountName: acc.platform, unitFixed: true }, cfg);
-      await Store.pmConfig({ lastUsed: Object.assign({}, pmCfg().lastUsed, { accountName: acc.platform }) }, cfg);
-      closeModal(); await renderProject(); toast('已充值到「' + acc.platform + '」并记一笔支出流水'); if (Sync.configured(cfg)) triggerSync();
+      const amt = parseFloat($('prfAmount').value || 0);
+      if (!(amt > 0)) { toast('请填充值金额'); return; }
+      const payload = {
+        accountId: $('prfAccount').value, projectId: $('prfProject').value,
+        amount: amt, fee: parseFloat($('prfFee').value || 0),
+        date: $('prfDate').value, category: $('prfCat').value || '其他', note: $('prfNote').value.trim()
+      };
+      if (edit) await Store.pmEditRecharge(edit.id, payload, cfg);
+      else await Store.pmAddRecharge(payload, cfg);
+      await Store.pmConfig({ lastUsed: Object.assign({}, pmCfg().lastUsed, { rpAccount: payload.accountId, rechargeProject: payload.projectId }) }, cfg);
+      await pmFormDone(edit ? '充值记录已更新（余额与明细同步）' : '已充值并记一笔支出流水');
     };
   }
-  $('btnPmRecharge').onclick = pmRechargeForm;
+  $('btnPmRecharge').onclick = () => pmRechargeForm('', { projectId: pmActiveProjectId });
 
   // ---- 库存 + 出库 ----
   function renderPmInventory() {
@@ -3422,7 +4282,7 @@
   $('btnPmAddSale2').onclick = pmSaleForm;
 
   // ---- 多维检索 + 汇总统计 + 导出 ----
-  const PM_TYPE_NAMES = { purchase: '采购', sale: '销售', self_use: '自用', loss: '损耗', transfer_out: '调拨', recharge: '充值', income: '收益', consume: '余额消费' };
+  const PM_TYPE_NAMES = { purchase: '采购', sale: '销售', self_use: '自用', loss: '损耗', transfer_out: '调拨', recharge: '充值', income: '收益', consume: '消耗（余额）', app_sale: '销售额' };
   function pmSearchRows() {
     const kw = ($('pmSearchText')?.value || '').trim();
     const proj = $('pmSearchProject')?.value || '';
@@ -3448,9 +4308,18 @@
         : (Array.isArray(u.fromProjectIds) && u.fromProjectIds.length ? '来自「' + u.fromProjectIds.map(projName).join('」「') + '」库存' : (u.expenseCategory || '')),
       id: u.id
     }));
-    (ledger.prepaid || []).filter(x => !x.deleted && x.kind === 'txn').forEach(t => rows.push({
-      src: 'prepaid', type: t.type === 'recharge' ? 'recharge' : 'consume', date: t.date, project: '', product: '',
+    // v18.0 消耗/销售额权威实体纳入检索；prepaid 的 consume 流水不再重复列入（同一笔只显示一条）
+    (ledger.prepaid || []).filter(x => !x.deleted && x.kind === 'txn' && x.type === 'recharge').forEach(t => rows.push({
+      src: 'prepaid', type: 'recharge', date: t.date, project: '', product: '',
       qty: '', amount: t.amount, note: t.note || '', id: t.id
+    }));
+    (ledger.appConsumes || []).filter(x => !x.deleted).forEach(c => rows.push({
+      src: 'app_consume', type: 'consume', date: c.date, project: projName(c.projectId), product: c.productName || '',
+      qty: c.qty, amount: c.amount, note: c.note || '', accountName: c.platformName || '', id: c.id
+    }));
+    (ledger.appSales || []).filter(x => !x.deleted).forEach(s => rows.push({
+      src: 'app_sale', type: 'app_sale', date: s.date, project: projName(s.projectId), product: s.productName || '',
+      qty: s.qty, amount: s.amount, note: s.note || '', accountName: s.platformName || '', id: s.id
     }));
     // v11.0：带 flowKind 的总账流水也纳入检索（预充值/平台收益/采购/销售/自用），供按项目查收支
     (ledger.records || []).filter(r => !r.deleted && (r.flowKind === 'recharge' || r.flowKind === 'platform_income')).forEach(r => {
@@ -3485,7 +4354,11 @@
     const grossProfit = sum(sale, 'profit');
     const usageCost = sum(selfUse, 'amount') + sum(loss, 'amount');
     const incomeTotal = sum(income, 'amount');
-    const net = (salesIncome + incomeTotal) - (invest + usageCost + rechargeTotal);
+    // v18.0 平台口径：销售额与消耗额来自权威实体，消耗只扣平台余额、不进支出、不二次计费
+    const appSaleTotal = sum(rows.filter(r => r.src === 'app_sale'), 'amount');
+    const consumeTotal = sum(rows.filter(r => r.src === 'app_consume'), 'amount');
+    const platformIncome = appSaleTotal - consumeTotal;
+    const net = (salesIncome + incomeTotal + appSaleTotal) - (invest + usageCost + rechargeTotal);
     const cells = [
       { k: '记录条数', v: rows.length + ' 条' },
       { k: '采购投入', v: yuan(invest), cls: 'down' },
@@ -3495,6 +4368,9 @@
       { k: '自用/损耗成本', v: yuan(usageCost), cls: 'down' },
       { k: '累计充值', v: yuan(rechargeTotal), cls: 'down' },
       { k: '累计收益', v: yuan(incomeTotal), cls: 'up' },
+      { k: '销售额（平台）', v: yuan(appSaleTotal), cls: 'up' },
+      { k: '消耗额（余额，不计费）', v: yuan(consumeTotal), cls: 'down' },
+      { k: '收益合计（销售额−消耗额）', v: yuan(platformIncome), cls: platformIncome >= 0 ? 'up' : 'down' },
       { k: '净额（收入−支出）', v: yuan(net), cls: net >= 0 ? 'up' : 'down' }
     ];
     if (transfer.length) cells.push({ k: '调拨出库（内部结转）', v: transfer.length + ' 笔 · ' + yuan(sum(transfer, 'amount')) });
@@ -3509,10 +4385,11 @@
     if ($('pmSearchStatScope')) $('pmSearchStatScope').textContent = rows.length + ' 条记录 · ' + scopeName;
     if ($('pmSearchCount')) $('pmSearchCount').textContent = '共 ' + rows.length + ' 条';
     if ($('pmSearchStats')) $('pmSearchStats').innerHTML = `<div class="pm-stats">${cells.map(c => `<div><div class="k">${c.k}</div><div class="v ${c.cls || ''}">${c.v}</div></div>`).join('')}</div>`;
-    const typeCls = { purchase: 'tt-buy', sale: 'tt-sell', self_use: 'tt-use', loss: 'tt-loss', transfer_out: 'tt-transfer', recharge: 'tt-recharge', income: 'tt-income', consume: 'tt-consume' };
+    const typeCls = { purchase: 'tt-buy', sale: 'tt-sell', self_use: 'tt-use', loss: 'tt-loss', transfer_out: 'tt-transfer', recharge: 'tt-recharge', income: 'tt-income', consume: 'tt-consume', app_sale: 'tt-income' };
+    const plus = r => r.type === 'income' || r.type === 'sale' || r.type === 'app_sale';
     $('pmSearchResult').innerHTML = rows.length ? rows.map(r =>
       `<div class="pm-row pm-srow"><span><span class="pm-type-tag ${typeCls[r.type] || ''}">${PM_TYPE_NAMES[r.type] || r.type}</span>${r.project ? '<span class="pm-proj-tag">' + esc(r.project) + '</span>' : ''}${r.note ? '<span class="pm-snote">' + esc(r.note) + '</span>' : ''}<br><span class="muted" style="font-size:11px">${esc(r.date)}${r.product ? ' · ' + esc(r.product) : ''}${r.accountName ? ' · ' + esc(r.accountName) : ''}</span></span>
-       <span class="${r.type === 'income' || r.type === 'sale' ? 'up' : 'down'}" style="font-weight:700;white-space:nowrap">${r.type === 'income' || r.type === 'sale' ? '+' : '−'}${yuan(r.amount)}${r.profit != null ? '<br><small>利润 <b class="' + (r.profit >= 0 ? 'up' : 'down') + '">' + yuan(r.profit) + '</b></small>' : ''}</span></div>`
+       <span class="${plus(r) ? 'up' : 'down'}" style="font-weight:700;white-space:nowrap">${plus(r) ? '+' : '−'}${yuan(r.amount)}${r.profit != null ? '<br><small>利润 <b class="' + (r.profit >= 0 ? 'up' : 'down') + '">' + yuan(r.profit) + '</b></small>' : ''}</span></div>`
     ).join('') : '<div class="empty">无匹配结果，试试调整筛选条件</div>';
   }
   $('btnPmSearch').onclick = renderPmSearch;
@@ -3520,6 +4397,9 @@
     ['pmSearchText', 'pmSearchFrom', 'pmSearchTo'].forEach(id => { if ($(id)) $(id).value = ''; });
     if ($('pmSearchProject')) $('pmSearchProject').value = '';
     if ($('pmSearchType')) $('pmSearchType').value = '';
+    // v18.1 同步把时间快捷按钮恢复到「全部」
+    document.querySelectorAll('.pm-date-quick[data-range-for="search"] button[data-range]').forEach(b =>
+      b.classList.toggle('active', b.dataset.range === 'all'));
     renderPmSearch();
   };
   // v15.0 筛选条件变化即刷新统计与结果（无需每次点查询）
@@ -3527,6 +4407,47 @@
     const el = $(id); if (!el) return;
     el.addEventListener(el.tagName === 'SELECT' || el.type === 'date' ? 'change' : 'input', renderPmSearch);
   });
+
+  // ============ v18.1 时间快捷筛选：当月 / 上月 / 近三月(按自然月) / 本年度 / 全部 ============
+  // 近三月=含本月在内往前推 3 个自然月（本月1号往前数到第三个月的1号）；全部=清空、不过滤（默认）
+  function pmQuickDateRange(kind) {
+    const now = new Date();
+    const y = now.getFullYear(), m = now.getMonth(); // m: 0-11
+    const pad = n => String(n).padStart(2, '0');
+    const ymd = (yy, mm, dd) => yy + '-' + pad(mm + 1) + '-' + pad(dd);
+    const daysIn = (yy, mm) => new Date(yy, mm + 1, 0).getDate();
+    if (kind === 'month') return { from: ymd(y, m, 1), to: ymd(y, m, daysIn(y, m)) };
+    if (kind === 'lastmonth') {
+      let ly = y, lm = m - 1; if (lm < 0) { lm = 11; ly--; }
+      return { from: ymd(ly, lm, 1), to: ymd(ly, lm, daysIn(ly, lm)) };
+    }
+    if (kind === 'quarter') {
+      let sy = y, sm = m - 2; if (sm < 0) { sm += 12; sy--; }
+      return { from: ymd(sy, sm, 1), to: ymd(y, m, daysIn(y, m)) };
+    }
+    if (kind === 'year') return { from: ymd(y, 0, 1), to: ymd(y, 11, 31) };
+    return { from: '', to: '' }; // all
+  }
+  (function initPmDateQuick() {
+    const CFG = {
+      flow:   { from: 'pmFlowFrom',   to: 'pmFlowTo',   render: () => renderPmFlows() },
+      ops:    { from: 'pmOpsFrom',    to: 'pmOpsTo',    render: () => renderPmOps() },
+      search: { from: 'pmSearchFrom', to: 'pmSearchTo', render: () => renderPmSearch() }
+    };
+    document.querySelectorAll('.pm-date-quick').forEach(box => {
+      const cfg = CFG[box.dataset.rangeFor]; if (!cfg) return;
+      box.querySelectorAll('button[data-range]').forEach(btn => {
+        btn.onclick = () => {
+          const r = pmQuickDateRange(btn.dataset.range);
+          const f = $(cfg.from), t = $(cfg.to);
+          if (f) f.value = r.from;
+          if (t) t.value = r.to;
+          box.querySelectorAll('button[data-range]').forEach(b => b.classList.toggle('active', b === btn));
+          cfg.render();
+        };
+      });
+    });
+  })();
   $('btnPmExportCsv').onclick = async () => {
     const rows = pmSearchRows();
     if (!rows.length) { toast('无数据可导出'); return; }
@@ -3649,6 +4570,28 @@
       promptBookPassword(activeBook, () => { refreshCurrentPage(); refreshHeader(); triggerSync(true); });
     }
     if (Sync.configured(cfg)) setTimeout(() => triggerSync(), 600);
-    if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+    // v18.5 主动更新：注册 SW 后立即检查一次更新；发现新版本已下载并 ready，
+    // 让其跳过等待立即接管，并提示用户刷新即可用上新界面（数据不动）。
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('sw.js').then(reg => {
+        try { reg.update(); } catch (e) {}
+        reg.addEventListener('updatefound', () => {
+          const nw = reg.installing; if (!nw) return;
+          nw.addEventListener('statechange', () => {
+            if (nw.state === 'installed' && navigator.serviceWorker.controller) {
+              try { nw.postMessage({ type: 'SKIP_WAITING' }); } catch (e) {}
+              // 通知界面：新版本已就绪，可刷新
+              window.dispatchEvent(new CustomEvent('qzb-update-ready'));
+            }
+          });
+        });
+      }).catch(() => {});
+      let reloaded = false;
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (reloaded) return; reloaded = true;
+        // 新 SW 已接管：刷新一次让新 index.html/js 生效（守卫已记录版本，不会二次刷新）
+        setTimeout(() => location.reload(), 200);
+      });
+    }
   })();
 })();

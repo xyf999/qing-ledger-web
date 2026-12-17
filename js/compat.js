@@ -169,12 +169,15 @@
     l.p2pSource = qzb;
 
     // v14.0：恢复项目管理数据（本系统扩展字段，本地APP会忽略，共享版间迁移可自动重建项目与默认值）
+    // v18.5：数组清单改为从 Store.DATA_LAYOUT 派生（新增模块登记一次即自动往返），fallback 保持兼容
+    const layout = (global.Store && global.Store.DATA_LAYOUT);
     const pm = p.pm;
     if (pm && typeof pm === 'object') {
-      ['projects', 'products', 'prepaid', 'purchases', 'inventory', 'usage', 'sales', 'pmRules',
-        'appConsumes', 'appSales'].forEach(k => {
-        if (Array.isArray(pm[k])) l[k] = pm[k].slice();
-      });
+      const pmArrays = layout
+        ? layout.arrays.filter(k => (layout.qzbTopLevels || []).indexOf(k) < 0)
+        : ['projects', 'products', 'prepaid', 'purchases', 'inventory', 'usage', 'sales', 'pmRules',
+           'appConsumes', 'appSales', 'projectItems', 'recharges', 'platformIncomes'];
+      pmArrays.forEach(k => { if (Array.isArray(pm[k])) l[k] = pm[k].slice(); });
       if (pm.pmConfig && typeof pm.pmConfig === 'object') l.pmConfig = pm.pmConfig;
       if (typeof pm.pmSeeded === 'boolean') l.pmSeeded = pm.pmSeeded;
       // v16.0 支付方式列表与上次选择随导入恢复；v17.3 连删除墓碑与添加时间一起恢复
@@ -182,6 +185,10 @@
       if (typeof pm.lastPaymentMethod === 'string') l.lastPaymentMethod = pm.lastPaymentMethod;
       if (Array.isArray(pm.paymentMethodTombstones)) l.paymentMethodTombstones = pm.paymentMethodTombstones.slice();
       if (pm.paymentMethodAddedAt && typeof pm.paymentMethodAddedAt === 'object') l.paymentMethodAddedAt = pm.paymentMethodAddedAt;
+      // v18.5：预算/分摊人/手续费率原本只在 qing 原生格式里，qzb 往返会丢，这里一并恢复
+      if (pm.budgets && typeof pm.budgets === 'object') l.budgets = pm.budgets;
+      if (Array.isArray(pm.splitPeople) && pm.splitPeople.length) l.splitPeople = pm.splitPeople.slice();
+      if (typeof pm.feeRate === 'number') l.feeRate = pm.feeRate;
     }
 
     // 补齐本系统字段
@@ -265,25 +272,8 @@
       goldPrice: buildGoldPrice(ledger, base),
       // v14.0：项目管理数据随导出保存，导入新APP可自动创建项目/产品/账户并恢复默认值。
       // 本地APP不识别 pm 字段会原样忽略，不影响双向兼容。
-      pm: {
-        projects: (ledger.projects || []).slice(),
-        products: (ledger.products || []).slice(),
-        prepaid: (ledger.prepaid || []).slice(),
-        purchases: (ledger.purchases || []).slice(),
-        inventory: (ledger.inventory || []).slice(),
-        usage: (ledger.usage || []).slice(),
-        sales: (ledger.sales || []).slice(),
-        appConsumes: (ledger.appConsumes || []).slice(),
-        appSales: (ledger.appSales || []).slice(),
-        pmRules: (ledger.pmRules || []).slice(),
-        pmConfig: ledger.pmConfig || null,
-        pmSeeded: !!ledger.pmSeeded,
-        // v16.0 支付方式列表与上次选择，随导出迁移到新APP；v17.3 带删除墓碑，换机后删除不复活
-        paymentMethods: (ledger.paymentMethods || []).slice(),
-        lastPaymentMethod: ledger.lastPaymentMethod || '',
-        paymentMethodTombstones: (ledger.paymentMethodTombstones || []).slice(),
-        paymentMethodAddedAt: ledger.paymentMethodAddedAt || {}
-      }
+      // v18.5：数组清单从 Store.DATA_LAYOUT 派生，新增模块登记一次即自动纳入导出/导入往返。
+      pm: buildPmPayload(ledger)
     };
 
     const prevRev = base && typeof base.rev === 'number' ? base.rev : -1;
@@ -300,6 +290,29 @@
       tombstones: buildTombstones(ledger, base),
       payload
     };
+  }
+
+  // v18.5：按单一注册表构造 pm 导出载荷，保证 qzb 往返与 qing/GitHub 一一对应。
+  function buildPmPayload(ledger) {
+    const layout = (global.Store && global.Store.DATA_LAYOUT);
+    const pmArrays = layout
+      ? layout.arrays.filter(k => (layout.qzbTopLevels || []).indexOf(k) < 0)
+      : ['projects', 'products', 'prepaid', 'purchases', 'inventory', 'usage', 'sales', 'pmRules',
+         'appConsumes', 'appSales', 'projectItems', 'recharges', 'platformIncomes'];
+    const pm = {};
+    pmArrays.forEach(k => { pm[k] = (ledger[k] || []).slice(); });
+    pm.pmConfig = ledger.pmConfig || null;
+    pm.pmSeeded = !!ledger.pmSeeded;
+    // v16.0 支付方式列表与上次选择；v17.3 带删除墓碑，换机后删除不复活
+    pm.paymentMethods = (ledger.paymentMethods || []).slice();
+    pm.lastPaymentMethod = ledger.lastPaymentMethod || '';
+    pm.paymentMethodTombstones = (ledger.paymentMethodTombstones || []).slice();
+    pm.paymentMethodAddedAt = ledger.paymentMethodAddedAt || {};
+    // v18.5：预算/分摊人/手续费率原本只在 qing 原生格式里，qzb 往返会丢，一并纳入
+    pm.budgets = ledger.budgets || {};
+    pm.splitPeople = (ledger.splitPeople || []).slice();
+    pm.feeRate = typeof ledger.feeRate === 'number' ? ledger.feeRate : 1.6;
+    return pm;
   }
 
   function buildGoldTrades(ledger, base) {
