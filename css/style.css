@@ -1162,3 +1162,116 @@ body.pm-dark .orphan-ok { background: #1f3a2e; border-color: #2f6b4f; color: #8f
   padding: 3px 7px; border-radius: 999px; margin-left: 6px;
   vertical-align: middle; letter-spacing: .2px;
 }
+
+/* ===== v19.0 资产负债 / 分期摊还 ===== */
+.ins-dash { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; margin-bottom:12px; }
+.ins-dash-card { background:linear-gradient(135deg,#f3f1ff,#fff); border:1px solid var(--border); border-radius:12px; padding:10px 11px; cursor:pointer; }
+.ins-dash-card:first-child { grid-column:span 3; background:linear-gradient(135deg,#5b4fe9,#7c6ff5); color:#fff; border:none; }
+.ins-dash-card .k { font-size:12px; color:var(--muted); display:flex; justify-content:space-between; }
+.ins-dash-card:first-child .k { color:rgba(255,255,255,.85); }
+.ins-dash-card .k span { opacity:.7; }
+.ins-dash-card .v { font-size:18px; font-weight:800; margin-top:4px; }
+.ins-dash-card:first-child .v { font-size:26px; }
+@media(max-width:520px){ .ins-dash{ grid-template-columns:repeat(2,1fr);} .ins-dash-card:first-child{ grid-column:span 2;} }
+
+.ins-loan { border:1px solid var(--border); border-radius:12px; padding:12px; margin-bottom:10px; cursor:pointer; background:#fff; }
+.ins-loan:active { background:#faf9ff; }
+.ins-loan-top { display:flex; justify-content:space-between; align-items:center; gap:8px; }
+.ins-loan-name { font-weight:700; font-size:15px; }
+.ins-loan-badge { font-size:11px; padding:2px 8px; border-radius:10px; font-weight:600; }
+.ins-badge-ok { background:#dcfce7; color:#15803d; }
+.ins-badge-late { background:#fee2e2; color:#b91c1c; }
+.ins-badge-rate { background:#fef3c7; color:#b45309; }
+.ins-loan-row { display:flex; justify-content:space-between; font-size:12px; color:var(--muted); margin-top:7px; }
+.ins-loan-row b { color:var(--text); }
+.ins-progress { height:7px; background:#eee; border-radius:5px; margin-top:9px; overflow:hidden; }
+.ins-progress > i { display:block; height:100%; background:linear-gradient(90deg,#5b4fe9,#7c6ff5); }
+
+.ins-detail-head { display:flex; align-items:center; gap:10px; margin-bottom:12px; }
+.ins-detail-title { font-size:18px; font-weight:800; }
+.ins-detail-sub { font-size:12px; color:var(--muted); margin-top:2px; }
+.ins-summary-grid { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; }
+.ins-summary-grid > div { background:#faf9ff; border-radius:9px; padding:8px 9px; }
+.ins-summary-grid .k { font-size:11px; color:var(--muted); }
+.ins-summary-grid .v { font-size:14px; font-weight:700; margin-top:3px; }
+.ins-year-filter { display:flex; gap:6px; flex-wrap:wrap; margin-bottom:10px; }
+.ins-year-filter button { padding:5px 11px; border:1px solid var(--border); border-radius:8px; background:#fff; font-size:12px; }
+.ins-year-filter button.active { background:var(--primary); color:#fff; border-color:var(--primary); }
+.ins-table-wrap { overflow-x:auto; }
+.ins-table { width:100%; border-collapse:collapse; font-size:12px; min-width:640px; }
+.ins-table th, .ins-table td { padding:7px 6px; text-align:right; border-bottom:1px solid var(--border); white-space:nowrap; }
+.ins-table th { color:var(--muted); font-weight:600; font-size:11px; position:sticky; top:0; background:#fff; }
+.ins-table td:first-child, .ins-table th:first-child { text-align:center; }
+.ins-table tr.rate-change td { background:#fffbeb; font-weight:600; }
+.ins-table tr.late td { background:#fef2f2; }
+.ins-table tr.paid-row { cursor:pointer; }
+.ins-rate-flag { display:inline-block; background:#f59e0b; color:#fff; font-size:10px; padding:1px 5px; border-radius:5px; margin-left:4px; }
+.ins-split { background:#f8f7ff; padding:8px 12px; font-size:12px; color:var(--muted); }
+.ins-split b { color:var(--text); }
+.ins-total-row td { font-weight:800; border-top:2px solid var(--border); }
+.ins-check { display:flex; justify-content:space-between; padding:8px 0; border-bottom:1px solid var(--border); font-size:13px; }
+.ins-check .ok { color:#15803d; font-weight:700; }
+.ins-check .bad { color:#b91c1c; font-weight:700; }
+
+.ins-form-row { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+.ins-rate-seg { display:grid; grid-template-columns:1fr 1fr 1.4fr; gap:8px; align-items:end; margin-bottom:8px; }
+.ins-rate-seg label { font-size:11px; color:var(--muted); display:block; margin-bottom:4px; }
+.ins-confirm-grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin:12px 0; }
+.ins-confirm-grid > div { background:#faf9ff; border-radius:10px; padding:10px; }
+.ins-confirm-grid .k { font-size:11px; color:var(--muted); }
+.ins-confirm-grid .v { font-size:17px; font-weight:800; margin-top:4px; }
+
+/* ================= v20.0 资产负债模块 · 布局分类重构 ================= */
+.ast-hero .hero-tag { font-size:11px; opacity:.75; font-weight:400; margin-left:6px; }
+/* 资产一级分类导航 */
+.seg.ast-tabs button { font-size:14px; white-space:nowrap; }
+@media(max-width:520px){ .seg.ast-tabs button { font-size:12px; padding:9px 4px; } }
+/* 健康诊断 */
+.ins-health { margin-top:12px; display:flex; flex-direction:column; gap:7px; }
+.ins-health-item { display:flex; gap:8px; align-items:flex-start; font-size:12.5px; line-height:1.5; padding:8px 10px; border-radius:9px; }
+.ins-health-item .ih-ic { flex:0 0 auto; font-size:14px; }
+.ins-health-item.good { background:#ecfdf5; color:#065f46; }
+.ins-health-item.warn { background:#fffbeb; color:#92400e; }
+.ins-health-item.bad  { background:#fef2f2; color:#991b1b; }
+/* 科目速览 */
+.ins-subject-quick { display:flex; flex-direction:column; }
+.sq-item { display:flex; align-items:center; gap:9px; padding:10px 4px; border-bottom:1px solid var(--border); cursor:pointer; }
+.sq-item:last-child { border-bottom:0; }
+.sq-item:active { background:#faf9ff; }
+.sq-ic { font-size:17px; width:24px; text-align:center; }
+.sq-k { flex:1; font-size:13px; color:var(--text); }
+.sq-v { font-size:14px; font-weight:700; white-space:nowrap; }
+.sq-v.asset { color:var(--income); }
+.sq-v.debt { color:var(--warn); }
+.sq-arrow { color:#cbd5e1; font-size:18px; }
+/* 会计恒等式 */
+.ast-eq-row { display:flex; justify-content:space-between; align-items:center; padding:9px 2px; font-size:13px; border-bottom:1px solid var(--border); }
+.ast-eq-row b { font-size:15px; }
+.ast-eq-row b.asset { color:var(--income); }
+.ast-eq-row b.debt { color:var(--warn); }
+.ast-eq-row.eq-total { border-bottom:2px solid var(--border); font-weight:700; }
+.ast-eq-check { margin-top:10px; font-size:12.5px; font-weight:600; padding:8px 10px; border-radius:8px; }
+.ast-eq-check.ok { background:#ecfdf5; color:#065f46; }
+.ast-eq-check.bad { background:#fef2f2; color:#991b1b; }
+/* 分期卡片角标增强 */
+/* 逐期明细：状态列 */
+.ins-st-amt { font-size:10px; color:var(--muted); }
+.ins-late-txt { color:#b91c1c; font-weight:700; }
+.ins-table tr.late td { color:#991b1b; }
+.ins-table td:nth-child(8) { white-space:normal; line-height:1.4; min-width:96px; }
+/* 利率调整徽标 title 提示 */
+.ins-rate-flag { cursor:help; }
+/* 分录展开行 */
+.ins-split-row td { background:#f8f7ff; color:var(--muted); font-size:12px; line-height:1.7; padding:10px 12px; white-space:normal; }
+.ins-split-row .ins-entry { display:block; padding-left:6px; }
+.ins-split-row .ins-entry b { color:var(--text); }
+/* 图例 */
+.ins-legend { display:flex; gap:14px; flex-wrap:wrap; margin-top:10px; font-size:11px; color:var(--muted); }
+.ins-legend span { display:inline-flex; align-items:center; gap:5px; }
+.ins-legend .lg { width:11px; height:11px; border-radius:3px; display:inline-block; }
+.ins-legend .lg-normal { background:#e5e7eb; }
+.ins-legend .lg-rate { background:#fbbf24; }
+.ins-legend .lg-late { background:#f87171; }
+/* 迷你表（利率历史 / 交易分录） */
+.ins-mini-table { min-width:0; font-size:11.5px; }
+.ins-mini-table th, .ins-mini-table td { padding:6px 5px; }
