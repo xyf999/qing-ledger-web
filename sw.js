@@ -1,5 +1,5 @@
 /* 轻账本 Service Worker：应用外壳离线缓存，账本数据走 IndexedDB + GitHub */
-const CACHE = 'qing-ledger-v18.5';
+const CACHE = 'qing-ledger-v20.0';
 const SHELL = [
   './', './index.html', './manifest.json', './icon.svg', './favicon.svg',
   './css/style.css', './js/compat.js', './js/store.js', './js/sync.js', './js/crypto.js', './js/extract.js', './js/pm.js', './js/app.js'
