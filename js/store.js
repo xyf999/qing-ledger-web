@@ -154,8 +154,18 @@
       // { id, accountId, projectId, platformName, amount, date, note, category, flowRecordId, txnId }
       platformIncomes: [],
       pmRules: [],        // 智能录入规则（学习/手动）
-      pmConfig: null      // 字段自定义与公式配置（单对象）— 默认见 defaultPMConfig()
+      pmConfig: null,     // 字段自定义与公式配置（单对象）— 默认见 defaultPMConfig()
+      // ===== 资产负债 / 分期摊还（v19.0）=====
+      installments: [],        // 贷款台账 [{id,name,type,principal(分),startDate,periods,method,policy,rebase,liabilityAccountId,payAccountId,note}]
+      rateHistories: [],       // 利率历史 [{id,loanId,startPeriod,annualRate}]
+      installmentOverrides: [],// 逐期状态覆盖 [{id,loanId,period,status,actualDate,actualAmount}]
+      installParams: null      // 参数（对象）：policy/rebase/tolerance/monthlyIncome/currency — 默认见 defaultInstallParams()
     };
+  }
+
+  // 资产负债模块默认参数
+  function defaultInstallParams() {
+    return { policy: 'A', rebase: 'keep_term', tolerance: 0.01, monthlyIncome: 0, currency: 'CNY' };
   }
 
   // 项目管理默认配置（字段显隐/排序/别名/默认值 + 公式 + 默认分类）
@@ -267,9 +277,12 @@
     l.conflicts = l.conflicts || [];
     // 项目管理实体（v9.0）：惰性初始化，老账本升级后自动补齐
     ['projects', 'products', 'prepaid', 'purchases', 'inventory', 'usage', 'sales', 'pmRules',
-      'appConsumes', 'appSales', 'projectItems', 'recharges', 'platformIncomes'].forEach(k => {
+      'appConsumes', 'appSales', 'projectItems', 'recharges', 'platformIncomes',
+      'installments', 'rateHistories', 'installmentOverrides'].forEach(k => {
       if (!Array.isArray(l[k])) l[k] = [];
     });
+    if (!l.installParams || typeof l.installParams !== 'object') l.installParams = defaultInstallParams();
+    else l.installParams = Object.assign(defaultInstallParams(), l.installParams);
     // v17.8 引用配置：项目与预充值平台各自独立引用消耗产品，默认都不引用
     // v17.9 关联绑定：项目可关联多个平台、平台可关联一个项目（默认都不关联，仅用于双向对账联动）
     (l.projects || []).forEach(p => {
@@ -2082,16 +2095,201 @@
     arrays: [
       'records', 'accounts', 'liabilities', 'loans', 'goldTrades',
       'projects', 'products', 'prepaid', 'purchases', 'inventory', 'usage', 'sales', 'pmRules',
-      'appConsumes', 'appSales', 'projectItems', 'recharges', 'platformIncomes'
+      'appConsumes', 'appSales', 'projectItems', 'recharges', 'platformIncomes',
+      'installments', 'rateHistories', 'installmentOverrides'
     ],
     meta: [
       'displayName', 'categories', 'budgets', 'devices', 'splitPeople', 'feeRate',
       'paymentMethods', 'lastPaymentMethod', 'paymentMethodTombstones', 'paymentMethodAddedAt',
-      'catMeta', 'quickAmounts', 'p2pSource', 'goldPrice', 'pmSeeded', 'pmConfig'
+      'catMeta', 'quickAmounts', 'p2pSource', 'goldPrice', 'pmSeeded', 'pmConfig', 'installParams'
     ],
     qzbTopLevels: ['records', 'accounts', 'liabilities', 'loans', 'goldTrades']
   };
   const PART_KEYS = DATA_LAYOUT.arrays;
+
+  // ================= 资产负债 / 分期摊还 API（v19.0）=================
+  // 摊还计算委托给纯函数 amort.js（window.Amort）；store 只负责持久化与账本明细联动。
+  function _amort() { return global.Amort || (typeof Amort !== 'undefined' ? Amort : null); }
+
+  // —— 贷款台账 CRUD ——
+  async function addInstallment(input, cfg) {
+    const l = await getLedger();
+    const ent = Object.assign(baseEntity(input, cfg), {
+      name: (input.name || '未命名贷款').trim(),
+      type: input.type || '房贷',
+      principal: fen(input.principal),                  // 元→分
+      startDate: input.startDate || nowISO().slice(0, 10),
+      periods: Math.max(1, Math.round(Number(input.periods) || 1)),
+      method: input.method === 'equal_principal' ? 'equal_principal' : 'equal_payment',
+      policy: input.policy === 'B' ? 'B' : 'A',
+      rebase: input.rebase === 'keep_payment' ? 'keep_payment' : 'keep_term',
+      liabilityAccountId: input.liabilityAccountId || '',
+      payAccountId: input.payAccountId || '',
+      note: (input.note || '').trim()
+    });
+    l.installments.push(ent);
+    await saveLedger(l, cfg); await markPending(cfg);
+    return ent;
+  }
+  async function updateInstallment(id, patch, cfg) {
+    const l = await getLedger();
+    const i = (l.installments || []).findIndex(x => x.id === id);
+    if (i < 0) throw new Error('贷款不存在');
+    const merged = Object.assign({}, l.installments[i], patch, { id, createdAt: l.installments[i].createdAt, updatedAt: nowISO(), updatedBy: cfg.deviceId });
+    if (patch.principal !== undefined) merged.principal = fen(patch.principal);
+    l.installments[i] = merged;
+    await saveLedger(l, cfg); await markPending(cfg);
+    return merged;
+  }
+  async function deleteInstallment(id, cfg) {
+    const l = await getLedger();
+    const e = (l.installments || []).find(x => x.id === id);
+    if (!e) return;
+    e.deleted = true; e.updatedAt = nowISO(); e.updatedBy = cfg.deviceId;
+    // 关联利率/状态覆盖一并软删（不碰账本明细，已录流水保留）
+    (l.rateHistories || []).filter(r => r.loanId === id).forEach(r => { r.deleted = true; r.updatedAt = e.updatedAt; });
+    (l.installmentOverrides || []).filter(r => r.loanId === id).forEach(r => { r.deleted = true; r.updatedAt = e.updatedAt; });
+    await saveLedger(l, cfg); await markPending(cfg);
+  }
+  async function setRateHistory(loanId, segments, cfg) {
+    const l = await getLedger();
+    // 整笔替换该贷款的利率段（软删旧的，写新的）
+    (l.rateHistories || []).filter(r => r.loanId === loanId).forEach(r => { r.deleted = true; r.updatedAt = nowISO(); r.updatedBy = cfg.deviceId; });
+    segments.forEach(s => {
+      l.rateHistories.push(Object.assign(baseEntity({}, cfg), {
+        loanId, startPeriod: Math.max(1, Math.round(Number(s.startPeriod) || 1)),
+        annualRate: Number(s.annualRate) || 0, note: (s.note || '').trim()
+      }));
+    });
+    await saveLedger(l, cfg); await markPending(cfg);
+  }
+  async function setInstallmentOverride(loanId, period, patch, cfg) {
+    const l = await getLedger();
+    let ov = (l.installmentOverrides || []).find(o => o.loanId === loanId && Number(o.period) === Number(period) && !o.deleted);
+    if (!ov) {
+      ov = Object.assign(baseEntity({}, cfg), { loanId, period: Number(period) });
+      l.installmentOverrides.push(ov);
+    }
+    Object.assign(ov, patch, { updatedAt: nowISO(), updatedBy: cfg.deviceId });
+    await saveLedger(l, cfg); await markPending(cfg);
+    return ov;
+  }
+
+  // —— 账本参数（规格5.2 参数表）——惰性合并默认值，写 meta 走统一同步通道
+  async function setInstallParams(patch, cfg) {
+    const l = await getLedger();
+    l.installParams = Object.assign(defaultInstallParams(), l.installParams || {}, patch || {});
+    await saveLedger(l, cfg); await markPending(cfg);
+    return l.installParams;
+  }
+
+  // —— 摊还计算（读内存账本，纯计算，不落库）——
+  // 返回：{loan, rows(元), paid 汇总, summary}
+  async function getSchedule(loanId) {
+    const l = await getLedger();
+    const loan = (l.installments || []).find(x => x.id === loanId && !x.deleted);
+    if (!loan) return null;
+    const A = _amort();
+    if (!A) throw new Error('摊还引擎未加载（amort.js）');
+    const loanY = Object.assign({}, loan, { principal: (loan.principal || 0) / 100 }); // 分→元
+    const hist = (l.rateHistories || []).filter(r => !r.deleted);
+    const ovs = (l.installmentOverrides || []).filter(o => !o.deleted);
+    const rows = A.buildSchedule(loanY, hist, ovs, { rebase: loan.rebase });
+    const paid = rows.filter(r => r.status === 'paid');
+    const sum = f => Number(f).toFixed(2);
+    return {
+      loan: loanY, rows,
+      summary: {
+        periods: rows.length,
+        paidPeriods: paid.length,
+        paidPrincipal: sum(paid.reduce((s, r) => s + r.principalPart, 0)),
+        paidInterest: sum(paid.reduce((s, r) => s + r.interestPart, 0)),
+        // 剩余本金 = 最后一期已还后的剩余；未开始还款则为原始本金（第1期期初）
+        remainPrincipal: paid.length ? sum(paid[paid.length - 1].remainBalance) : (rows.length ? sum(rows[0].beginBalance) : '0.00'),
+        planInterest: sum(rows.filter(r => r.status !== 'paid').reduce((s, r) => s + r.interestPart, 0)),
+        totalInterest: sum(rows.reduce((s, r) => s + r.interestPart, 0)),
+        currentRate: rows.length ? rows[0].annualRate : 0
+      }
+    };
+  }
+  async function computeRebill(loanId, theoryRate, visiblePeriods) {
+    const l = await getLedger();
+    const loan = (l.installments || []).find(x => x.id === loanId && !x.deleted);
+    if (!loan) return null;
+    const A = _amort();
+    const loanY = Object.assign({}, loan, { principal: (loan.principal || 0) / 100 });
+    const hist = (l.rateHistories || []).filter(r => !r.deleted);
+    const ovs = (l.installmentOverrides || []).filter(o => !o.deleted);
+    return A.computePolicyB(loanY, hist, ovs, theoryRate, visiblePeriods);
+  }
+
+  // —— 分期每月自动录入到账本明细（幂等：sourceType=installment + sourceId + period 去重）——
+  // 把某贷款【已到还款日】且尚未入账的期数，逐期生成账本明细（一条还款支出，含本金/利息拆分）
+  async function syncInstallmentRecords(loanId, cfg) {
+    const l = await getLedger();
+    const loan = (l.installments || []).find(x => x.id === loanId && !x.deleted);
+    if (!loan || !global.Amort) return { added: 0, skipped: 0 };
+    const A = global.Amort;
+    const loanY = Object.assign({}, loan, { principal: (loan.principal || 0) / 100 });
+    const hist = (l.rateHistories || []).filter(r => !r.deleted);
+    const ovs = (l.installmentOverrides || []).filter(o => !o.deleted);
+    const rows = A.buildSchedule(loanY, hist, ovs, { rebase: loan.rebase });
+    const today = nowISO().slice(0, 10);
+    // 已入账的期数：records 里带 installment 来源标记
+    const booked = new Set((l.records || []).filter(r => r && !r.deleted && r.sourceModule === 'asset' && r.sourceType === 'installment' && r.sourceId === loanId).map(r => Number(r.period)));
+    let added = 0, skipped = 0;
+    for (const row of rows) {
+      if (row.dueDate > today) break;                 // 未到还款日不生成
+      if (booked.has(row.period)) { skipped++; continue; }
+      const recs = A.recordsForPeriod(loanY, row, { accountName: loan.payAccountId || '' });
+      for (const rec of recs) {
+        l.records.push(Object.assign(baseEntity({}, cfg), {
+          type: rec.type, amount: fen(rec.amount), category: rec.category, note: rec.note,
+          date: rec.date, accountId: loan.payAccountId || null,
+          principalPart: fen(rec.principalPart), interestPart: fen(rec.interestPart),
+          sourceModule: 'asset', sourceType: 'installment', sourceId: loanId,
+          flowKind: 'installment', loanName: loan.name, period: row.period,
+          unitFixed: true
+        }));
+        // 同步还款账户余额（支出扣减）
+        if (loan.payAccountId) {
+          const acc = (l.accounts || []).find(a => a.id === loan.payAccountId && !a.deleted);
+          if (acc) { acc.balance = (acc.balance || 0) - fen(rec.amount); acc.updatedAt = nowISO(); acc.updatedBy = cfg.deviceId; }
+        }
+        added++;
+      }
+    }
+    if (added) { await saveLedger(l, cfg); await markPending(cfg); }
+    return { added, skipped };
+  }
+
+  // —— 五项对账校验 ——
+  async function validateInstallments(loanId, params) {
+    const l = await getLedger();
+    const loan = (l.installments || []).find(x => x.id === loanId && !x.deleted);
+    if (!loan || !global.Amort) return [];
+    const A = global.Amort;
+    const loanY = Object.assign({}, loan, { principal: (loan.principal || 0) / 100 });
+    const hist = (l.rateHistories || []).filter(r => !r.deleted);
+    const ovs = (l.installmentOverrides || []).filter(o => !o.deleted);
+    // 由 records 反推复式分录：每期两条——
+    //   本金：借【负债科目】principalPart，贷【现金】principalPart（冲减负债，不构成费用）
+    //   利息：借【利息费用 E2001】interestPart，贷【现金】interestPart（当期费用）
+    const journal = [];
+    (l.records || []).filter(r => r && !r.deleted && r.sourceType === 'installment' && r.sourceId === loanId).forEach(r => {
+      const pp = (r.principalPart || 0) / 100, ip = (r.interestPart || 0) / 100;
+      if (pp) journal.push({ debit: pp, credit: pp, debitAccount: loan.liabilityAccountId || 'L3001', creditAccount: loan.payAccountId || 'A1001', type: 'principal' });
+      if (ip) journal.push({ debit: ip, credit: ip, debitAccount: 'E2001', creditAccount: loan.payAccountId || 'A1001', type: 'interest' });
+    });
+    const p = Object.assign({}, l.installParams || {}, params || {});
+    const checks = A.validate(loanY, hist, ovs, journal, p);
+    // 尚无账本明细时，本金/利息对账没有可核对的来源：标记「待补录」而非误报差异
+    const booked = (l.records || []).some(r => r && !r.deleted && r.sourceType === 'installment' && r.sourceId === loanId);
+    if (!booked) checks.forEach(c => {
+      if (c.id === 2 || c.id === 3) { c.ok = true; c.detail = '尚未补录账本明细，点「⟳ 补录明细」后自动核对'; }
+    });
+    return checks;
+  }
 
   function exportParts(l) {
     const now = nowISO();
@@ -2102,7 +2300,8 @@
     // v18.5：meta 由单一注册表 DATA_LAYOUT.meta 驱动，新增字段登记一次即自动纳入同步。
     const metaDefaults = {
       paymentMethodTombstones: [], paymentMethodAddedAt: {},
-      pmSeeded: l.pmSeeded === true, pmConfig: l.pmConfig || defaultPMConfig()
+      pmSeeded: l.pmSeeded === true, pmConfig: l.pmConfig || defaultPMConfig(),
+      installParams: l.installParams || defaultInstallParams()
     };
     const meta = { kind: 'meta', schemaVersion: SCHEMA, updatedAt: l.updatedAt || now };
     DATA_LAYOUT.meta.forEach(k => { meta[k] = (k in metaDefaults) ? metaDefaults[k] : l[k]; });
@@ -2194,6 +2393,7 @@
       if (part.goldPrice && typeof part.goldPrice === 'object') local.goldPrice = part.goldPrice;
       if (part.pmSeeded === true) local.pmSeeded = true;  // v11.0 预设项目播种标记
       if (part.pmConfig && typeof part.pmConfig === 'object') local.pmConfig = Object.assign(defaultPMConfig(), local.pmConfig || {}, part.pmConfig);
+      if (part.installParams && typeof part.installParams === 'object') local.installParams = Object.assign(defaultInstallParams(), local.installParams || {}, part.installParams);
       const applied = JSON.stringify(META_FIELDS.map(k => local[k])) !== before;
       return { applied };
     }
@@ -2749,6 +2949,10 @@
     pmLinkedPlatformIds, pmProjectMetrics, pmPlatformMetrics,
     // v18.2 孤儿数据扫描与清理（脏数据修复）
     pmScanOrphans, pmCleanOrphans,
+    // v19.0 资产负债 / 分期摊还
+    defaultInstallParams, setInstallParams, addInstallment, updateInstallment, deleteInstallment,
+    setRateHistory, setInstallmentOverride, getSchedule, computeRebill,
+    syncInstallmentRecords, validateInstallments,
     rememberPaymentMethod, addPaymentMethod, renamePaymentMethod, deletePaymentMethod,
     getLocalDirHandle, setLocalDirHandle, clearLocalDirHandle, fsSupported, storageMode, localDirPath,
     pickLocalDir, mirrorToLocalDir, saveJsonNative, importJsonNative, setActiveBookNameGetter, storageHealth

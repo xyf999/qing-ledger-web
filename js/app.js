@@ -1,9 +1,9 @@
-/* 轻账本 · 界面与交互 (app.js) v18.5 */
+/* 轻账本 · 界面与交互 (app.js) v20.0 */
 (function () {
   'use strict';
   // v18.5：暴露版本与四板块能力标记，供 index.html 部署自检识别「app.js 是否为旧版」。
   // 苹果端若只传了新 index.html 而漏传 app.js，会停在旧交互（tab 显示但点击无反应），此处让自检能报出来。
-  window.__QZB_APP_VER = '18.5';
+  window.__QZB_APP_VER = '20.0';
   window.__QZB_APP_PMVIEWS = true;
 
   const $ = id => document.getElementById(id);
@@ -25,7 +25,7 @@
   if (window.Store && Store.setActiveBookNameGetter) Store.setActiveBookNameGetter(() => activeBook && activeBook.name);
   let currentType = 'expense';
   let selectedCategory = null;
-  let atab = 'asset', loanFilter = 'lend';
+  let atab = 'overview', asub = 'asset', loanFilter = 'lend';  // v20.0：资产模块默认进总览
   let mineFilter = 'mine'; // 明细页：mine=只看我的（本机创建），all=查看全部
   // v17.5 项目流水显示偏好：默认不显示项目管理产生的流水，可勾选一起查看筛选。本机偏好，非业务数据。
   let showProjectFlows = (() => { try { return localStorage.getItem('qing_show_project_flows') === '1'; } catch (e) { return false; } })();
@@ -1078,9 +1078,391 @@
       <div class="a-amt debt">${yuan(a.balance)}</div><span class="arrow">›</span></div>`).join('') : '<div class="empty-mini">还没有负债，点右上角添加</div>';
     renderLoans();
     renderGold();
+    renderInstallmentsDash(s);
+    renderInstallmentList();
     $('assetList').querySelectorAll('[data-id]').forEach(el => el.onclick = () => openAccountForm('asset', el.dataset.id));
     $('liabilityList').querySelectorAll('[data-id]').forEach(el => el.onclick = () => openAccountForm('liability', el.dataset.id));
   }
+  // ================= v20.0 资产负债 / 分期摊还界面（按规格说明书重做布局分类）=================
+  let insCurrentLoanId = '';       // 当前查看明细的贷款
+  let insYear = '';                // 明细页年份筛选（''=全部）
+
+  function insMoney(n) { return '¥' + Number(n || 0).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
+
+  // —— 当前所有分期未还期月供合计（负债收入比分子）——
+  function insMonthlyPay() {
+    const loans = (ledger.installments || []).filter(x => !x.deleted);
+    let total = 0;
+    loans.forEach(loan => {
+      const loanY = Object.assign({}, loan, { principal: (loan.principal || 0) / 100 });
+      try {
+        const rows = window.Amort.buildSchedule(loanY, (ledger.rateHistories || []).filter(r => !r.deleted), (ledger.installmentOverrides || []).filter(o => !o.deleted), { rebase: loan.rebase });
+        const plan = rows.filter(r => r.status !== 'paid');
+        total += plan.length ? plan.reduce((a, r) => a + r.payment, 0) / plan.length : 0;
+      } catch (e) {}
+    });
+    return total;
+  }
+
+  // —— 财务健康诊断（规格第8节：指标解读 + 下钻）——
+  function renderInsHealth(s, params, monthlyPay) {
+    const box = $('insHealth'); if (!box) return;
+    const asset = s.totalAsset != null ? s.totalAsset : s.assetTotal;
+    const liab = s.liabilityTotal;
+    const ratio = asset > 0 ? liab / asset : 0;
+    const dti = params.monthlyIncome > 0 ? monthlyPay / params.monthlyIncome : null;
+    const items = [];
+    if (asset <= 0) items.push(['warn', '📊', '尚未录入资产，资产负债率无法计算，请先到「科目表 → 资产科目」添加。']);
+    else if (ratio > 0.7) items.push(['bad', '⚠️', `资产负债率 ${(ratio*100).toFixed(1)}%，高于 70% 警戒线，杠杆偏高，建议优先偿还高息负债。`]);
+    else if (ratio >= 0.6) items.push(['warn', '🏦', `资产负债率 ${(ratio*100).toFixed(1)}%，处于房贷常见 60%~70% 区间，属正常范围。`]);
+    else items.push(['good', '✅', `资产负债率 ${(ratio*100).toFixed(1)}%，低于 60%，负债水平健康。`]);
+    if (dti == null) items.push(['warn', '💵', '未设置「月税后收入」，负债收入比无法计算，请到总览「⚙ 账本参数」填写。']);
+    else if (dti > 0.5) items.push(['bad', '⚠️', `负债收入比 ${dti.toFixed(2)}，超过 1/2，月供压力过大。`]);
+    else if (dti > 1/3) items.push(['warn', '💵', `负债收入比 ${dti.toFixed(2)}，高于建议值 1/3，注意现金流。`]);
+    else items.push(['good', '✅', `负债收入比 ${dti.toFixed(2)}，低于 1/3，还款压力可控。`]);
+    if (s.netWorth < 0) items.push(['bad', '💸', `当前净资产为 ${insMoney(s.netWorth)}（负债大于资产），建议优先偿还高息负债。`]);
+    else items.push(['good', '🏦', `当前净资产 ${insMoney(s.netWorth)}，财务状况稳健。`]);
+    box.innerHTML = items.map(([lv, ic, tx]) => `<div class="ins-health-item ${lv}"><span class="ih-ic">${ic}</span><span>${esc(tx)}</span></div>`).join('');
+  }
+
+  // —— 科目余额速览（规格第8节：可下钻）——
+  function renderSubjectQuick(s) {
+    const box = $('insSubjectQuick'); if (!box) return;
+    const gc = goldCalc();
+    const cashBank = (ledger.accounts || []).filter(a => !a.deleted).reduce((a, x) => a + (x.balance || 0), 0) / 100;
+    const lendOpen = (ledger.loans || []).filter(l => !l.deleted && l.status === 'open' && l.direction === 'lend').reduce((a, l) => a + (l.amount || 0), 0) / 100;
+    const borrowOpen = (ledger.loans || []).filter(l => !l.deleted && l.status === 'open' && l.direction === 'borrow').reduce((a, l) => a + (l.amount || 0), 0) / 100;
+    const rows = [
+      ['💵', '现金 / 活期 / 投资', cashBank, 'asset', 'asset'],
+      ['🥇', '黄金持仓市值', gc.marketValue, 'asset', 'gold'],
+      ['🤝', '借出未收', lendOpen, 'asset', 'loan'],
+      ['💳', '负债科目合计', s.liabilityTotal, 'debt', 'liability'],
+      ['🙋', '借入未还', borrowOpen, 'debt', 'loan']
+    ];
+    box.innerHTML = rows.map(([ic, k, v, c, sub]) => `<div class="sq-item" data-sub="${sub}"><span class="sq-ic">${ic}</span><span class="sq-k">${k}</span><span class="sq-v ${c}">${insMoney(v)}</span><span class="sq-arrow">›</span></div>`).join('');
+    box.querySelectorAll('[data-sub]').forEach(el => el.onclick = () => {
+      const sub = el.dataset.sub;
+      if (sub === 'gold') { atab = 'gold'; syncAssetTabs(); }
+      else if (sub === 'loan') { atab = 'loan'; syncAssetTabs(); }
+      else { atab = 'subjects'; asub = sub; syncAssetTabs(); }
+    });
+  }
+
+  // —— 会计恒等式（规格第2节：资产 = 负债 + 净资产）——
+  function renderAstEquation(s) {
+    const box = $('astEquation'); if (!box) return;
+    s = s || Store.summary(ledger);
+    const asset = s.totalAsset != null ? s.totalAsset : s.assetTotal;
+    const liab = s.liabilityTotal;
+    const net = s.netWorth;
+    const diff = Math.abs(asset - liab - net);
+    const ok = diff <= (ledger.installParams?.tolerance || 0.01) + 0.01;
+    box.innerHTML = `<div class="ast-eq-row"><span>总资产</span><b class="asset">${insMoney(asset)}</b></div>
+      <div class="ast-eq-row"><span>总负债</span><b class="debt">${insMoney(liab)}</b></div>
+      <div class="ast-eq-row eq-total"><span>净资产（资产 − 负债）</span><b>${insMoney(net)}</b></div>
+      <div class="ast-eq-check ${ok ? 'ok' : 'bad'}">${ok ? '✓ 恒等式成立：资产 = 负债 + 净资产' : '✗ 恒等式偏差 ' + insMoney(diff) + '，请核对科目余额'}</div>
+      <div class="hint" style="margin-top:8px">科目余额由每笔分录汇总得出；分期负债只按剩余本金记账，与摊还计划表对账。</div>`;
+  }
+
+  // 仪表盘：六指标 + 健康诊断 + 科目速览（数据来自账本 summary + 分期）
+  function renderInstallmentsDash(s) {
+    if (!$('insNetWorth')) return;
+    s = s || Store.summary(ledger);
+    const params = ledger.installParams || Store.defaultInstallParams();
+    const asset = s.totalAsset != null ? s.totalAsset : s.assetTotal;
+    const monthlyPay = insMonthlyPay();
+    $('insNetWorth').textContent = insMoney(s.netWorth);
+    $('insAsset').textContent = insMoney(asset);
+    $('insLiability').textContent = insMoney(s.liabilityTotal);
+    const ratio = asset > 0 ? (s.liabilityTotal / asset) : 0;
+    $('insRatio').textContent = asset > 0 ? (ratio * 100).toFixed(1) + '%' : '—';
+    $('insDti').textContent = params.monthlyIncome > 0 ? (monthlyPay / params.monthlyIncome).toFixed(2) : '—';
+    $('insSurplus').textContent = insMoney((s.income || 0) - (s.expense || 0));
+    renderInsHealth(s, params, monthlyPay);
+    renderSubjectQuick(s);
+    renderAstEquation(s);
+  }
+
+  // 分期贷款列表（贷款台账卡片）
+  function renderInstallmentList() {
+    const loans = (ledger.installments || []).filter(x => !x.deleted);
+    const box = $('installmentList');
+    if (!box) return;
+    if (!loans.length) {
+      box.innerHTML = '<div class="empty-mini">还没有分期贷款，点右上「+ 新增贷款」。可先录入示例：70万 / 360期 / 3.6%，第13期降3.3%。</div>';
+      return;
+    }
+    const today = new Date().toISOString().slice(0, 10);
+    const soon = new Date(Date.now() + 30 * 86400 * 1000).toISOString().slice(0, 10);
+    box.innerHTML = loans.map(loan => {
+      const loanY = Object.assign({}, loan, { principal: (loan.principal || 0) / 100 });
+      let rows = [];
+      try {
+        rows = window.Amort.buildSchedule(loanY, (ledger.rateHistories || []).filter(r => !r.deleted), (ledger.installmentOverrides || []).filter(o => !o.deleted), { rebase: loan.rebase });
+      } catch (e) { rows = []; }
+      const paidRows = rows.filter(r => r.status === 'paid');
+      const paidP = paidRows.reduce((a, r) => a + r.principalPart, 0);
+      // 剩余本金 = 最后已还期后的剩余；未还款则为原始本金
+      const remain = paidRows.length ? paidRows[paidRows.length - 1].remainBalance : (rows.length ? rows[0].beginBalance : (loan.principal || 0) / 100);
+      const prog = loan.principal > 0 ? Math.min(100, paidP / ((loan.principal) / 100) * 100) : 0;
+      const next = rows.find(r => r.status !== 'paid');
+      const overdue = rows.some(r => r.status === 'late');
+      // 利率即将变动（30天内生效）：未还期中存在利率起始期且其到期日≤soon
+      const rateChangeSoon = rows.some(r => r.status !== 'paid' && r.rateStartPeriod === r.period && r.dueDate <= soon && r.dueDate >= today);
+      const badge = overdue ? '<span class="ins-loan-badge ins-badge-late">有逾期</span>'
+        : rateChangeSoon ? '<span class="ins-loan-badge ins-badge-rate">利率将变动</span>'
+        : '<span class="ins-loan-badge ins-badge-ok">正常</span>';
+      return `<div class="ins-loan" data-id="${loan.id}">
+        <div class="ins-loan-top"><span class="ins-loan-name">🏦 ${esc(loan.name)}</span>${badge}</div>
+        <div class="ins-loan-row"><span>原始本金 <b>${insMoney((loan.principal||0)/100)}</b></span><span>剩余本金 <b>${insMoney(remain)}</b></span></div>
+        <div class="ins-loan-row"><span>剩余 <b>${rows.filter(r=>r.status!=='paid').length}</b> 期 · ${loan.method==='equal_principal'?'等额本金':'等额本息'}</span><span>下次还款 <b>${next ? next.dueDate : '已结清'}</b></span></div>
+        <div class="ins-progress"><i style="width:${prog.toFixed(1)}%"></i></div>
+        <div class="ins-loan-row"><span>已还进度 ${prog.toFixed(1)}%</span><span>政策${loan.policy||'A'} · 详情 ›</span></div>
+      </div>`;
+    }).join('');
+    box.querySelectorAll('[data-id]').forEach(el => el.onclick = () => openInsDetail(el.dataset.id));
+  }
+
+  // 新建/编辑贷款表单
+  function openInstallmentForm(id) {
+    const exist = id ? (ledger.installments || []).find(x => x.id === id) : null;
+    const accOpts = ['<option value="">（不指定）</option>']
+      .concat((ledger.accounts || []).filter(a => !a.deleted).map(a => `<option value="${a.id}" ${exist&&exist.payAccountId===a.id?'selected':''}>${esc(a.name)}</option>`)).join('');
+    const liabOpts = ['<option value="">L3001（默认房贷本金）</option>']
+      .concat((ledger.liabilities || []).filter(a => !a.deleted).map(a => `<option value="${a.id}" ${exist&&exist.liabilityAccountId===a.id?'selected':''}>${esc(a.name)}</option>`)).join('');
+    openModal(`<h3>${exist ? '编辑' : '新增'}分期贷款</h3>
+      <div class="field"><label>贷款名称</label><input id="ifName" value="${esc(exist?exist.name:'')}" placeholder="例如：示例房贷"></div>
+      <div class="ins-form-row">
+        <div class="field"><label>原始本金（元）</label><input id="ifPrincipal" type="number" step="0.01" value="${exist?(exist.principal/100).toFixed(2):''}"></div>
+        <div class="field"><label>放款日</label><input id="ifStart" type="date" value="${exist?exist.startDate:today()}"></div>
+      </div>
+      <div class="ins-form-row">
+        <div class="field"><label>总期数（月）</label><input id="ifPeriods" type="number" min="1" value="${exist?exist.periods:360}"></div>
+        <div class="field"><label>还款方式</label><select id="ifMethod"><option value="equal_payment" ${!exist||exist.method==='equal_payment'?'selected':''}>等额本息</option><option value="equal_principal" ${exist&&exist.method==='equal_principal'?'selected':''}>等额本金</option></select></div>
+      </div>
+      <div class="ins-form-row">
+        <div class="field"><label>贷款类型</label><select id="ifType">${['房贷','车贷','消费贷','信用卡分期'].map(t=>`<option value="${t}" ${exist&&exist.type===t?'selected':''}>${t}</option>`).join('')}</select></div>
+        <div class="field"><label>利率政策</label><select id="ifPolicy"><option value="A" ${!exist||exist.policy==='A'?'selected':''}>A 不追溯</option><option value="B" ${exist&&exist.policy==='B'?'selected':''}>B 追溯重算</option></select></div>
+      </div>
+      <div class="field"><label>重算基准</label><select id="ifRebase"><option value="keep_term" ${!exist||exist.rebase==='keep_term'?'selected':''}>保持期数不变（重算月供）</option><option value="keep_payment" ${exist&&exist.rebase==='keep_payment'?'selected':''}>保持月供不变（缩短期数）</option></select></div>
+      <div class="ins-form-row">
+        <div class="field"><label>关联负债科目</label><select id="ifLiab">${liabOpts}</select></div>
+        <div class="field"><label>还款账户（自动扣款）</label><select id="ifPayAccount">${accOpts}</select></div>
+      </div>
+      <div class="field"><label>利率历史（生效期数 → 年利率%），每行一段</label>
+        <div id="ifRates"></div><button class="btn ghost small" id="ifAddRate" style="margin-top:6px">+ 加一段利率</button></div>
+      <div class="btn-row">${exist?'<button class="btn danger" id="ifDelete">删除</button>':''}
+        <button class="btn ghost" id="ifCancel">取消</button><button class="btn" id="ifSave">保存</button></div>`);
+    // 利率段编辑
+    const rates = exist ? (ledger.rateHistories || []).filter(r => !r.deleted && r.loanId === id).map(r => ({ startPeriod: r.startPeriod, annualRate: r.annualRate * 100, note: r.note || '' })) : [{ startPeriod: 1, annualRate: 3.6, note: '' }];
+    function paintRates() {
+      $('ifRates').innerHTML = rates.map((r, i) => `<div class="ins-rate-seg">
+        <div><label>生效期数</label><input type="number" min="1" value="${r.startPeriod}" data-i="${i}" class="irPeriod"></div>
+        <div><label>年利率%</label><input type="number" step="0.001" value="${r.annualRate}" data-i="${i}" class="irRate"></div>
+        <div><label>备注</label><input value="${esc(r.note)}" data-i="${i}" class="irNote"></div></div>`).join('');
+      $('ifRates').querySelectorAll('.irPeriod').forEach(el => el.onchange = () => rates[+el.dataset.i].startPeriod = parseInt(el.value) || 1);
+      $('ifRates').querySelectorAll('.irRate').forEach(el => el.onchange = () => rates[+el.dataset.i].annualRate = parseFloat(el.value) || 0);
+      $('ifRates').querySelectorAll('.irNote').forEach(el => el.onchange = () => rates[+el.dataset.i].note = el.value);
+    }
+    paintRates();
+    $('ifAddRate').onclick = () => { rates.push({ startPeriod: '', annualRate: 3.6, note: '' }); paintRates(); };
+    $('ifCancel').onclick = closeModal;
+    if (exist) $('ifDelete').onclick = async () => {
+      if (!confirm('确定删除该贷款？摊还计划与已录明细会保留，仅移除贷款配置。')) return;
+      await Store.deleteInstallment(id, cfg); closeModal(); toast('已删除'); renderAssets(); triggerSync();
+    };
+    $('ifSave').onclick = async () => {
+      const name = $('ifName').value.trim(), principal = parseFloat($('ifPrincipal').value), periods = parseInt($('ifPeriods').value);
+      if (!name || !isFinite(principal) || principal <= 0 || !periods || periods < 1) { toast('请填写名称、本金、期数'); return; }
+      const cleanRates = rates.filter(r => r.startPeriod >= 1).map(r => ({ startPeriod: r.startPeriod, annualRate: r.annualRate / 100, note: r.note }));
+      if (!cleanRates.some(r => r.startPeriod === 1)) { toast('利率历史必须有第 1 期起始利率'); return; }
+      const data = { name, type: $('ifType').value, principal, startDate: $('ifStart').value || today(), periods, method: $('ifMethod').value,
+        policy: $('ifPolicy').value, rebase: $('ifRebase').value, liabilityAccountId: $('ifLiab').value, payAccountId: $('ifPayAccount').value, note: '' };
+      let lid;
+      if (exist) { await Store.updateInstallment(id, data, cfg); lid = id; }
+      else { const n = await Store.addInstallment(data, cfg); lid = n.id; }
+      await Store.setRateHistory(lid, cleanRates, cfg);
+      closeModal(); toast('已保存'); renderAssets(); triggerSync();
+    };
+  }
+
+  // 逐期明细视图
+  async function openInsDetail(loanId) {
+    insCurrentLoanId = loanId;
+    const r = await Store.getSchedule(loanId);
+    if (!r) { toast('贷款不存在'); return; }
+    const loan = r.loan;
+    // 默认展开当前年度（规格4.2），若无当年数据则全部
+    const thisY = new Date().toISOString().slice(0, 4);
+    insYear = r.rows.some(x => (x.dueDate || '').slice(0, 4) === thisY) ? thisY : '';
+    atab = 'detail'; syncAssetTabs();
+    $('insDetailTitle').textContent = '🏦 ' + loan.name;
+    $('insDetailSub').textContent = `本金 ${insMoney(loan.principal)} · ${loan.periods}期 · ${loan.method==='equal_principal'?'等额本金':'等额本息'} · 政策${loan.policy||'A'}`;
+    paintInsDetail(r);
+  }
+
+  function paintInsDetail(r) {
+    const s = r.summary;
+    $('insDetailSummary').innerHTML = `<div class="ins-summary-grid">
+      <div><div class="k">已还本金合计</div><div class="v">${insMoney(s.paidPrincipal)}</div></div>
+      <div><div class="k">已还利息合计</div><div class="v">${insMoney(s.paidInterest)}</div></div>
+      <div><div class="k">剩余本金</div><div class="v">${insMoney(s.remainPrincipal)}</div></div>
+      <div><div class="k">剩余利息合计</div><div class="v">${insMoney(s.planInterest)}</div></div>
+      <div><div class="k">总利息</div><div class="v">${insMoney(s.totalInterest)}</div></div>
+      <div><div class="k">已还期数</div><div class="v">${s.paidPeriods} / ${s.periods}</div></div>
+    </div>`;
+    // 年份筛选
+    const years = [...new Set(r.rows.map(x => (x.dueDate || '').slice(0, 4)).filter(Boolean))];
+    $('insYearFilter').innerHTML = '<button data-y="" class="'+(insYear===''?'active':'')+'">全部</button>' + years.map(y => `<button data-y="${y}" class="${insYear===y?'active':''}">${y}年</button>`).join('');
+    $('insYearFilter').querySelectorAll('button').forEach(b => b.onclick = () => { insYear = b.dataset.y; paintInsDetail(r); });
+    // 表格（规格4.2：期数/应还日期/年利率/月供/本金/利息/剩余本金/状态）
+    const rows = insYear ? r.rows.filter(x => (x.dueDate || '').slice(0, 4) === insYear) : r.rows;
+    const today = new Date().toISOString().slice(0, 10);
+    let html = '<thead><tr><th>期数</th><th>应还日期</th><th>年利率</th><th>月供</th><th>本金</th><th>利息</th><th>剩余本金</th><th>状态</th></tr></thead><tbody>';
+    rows.forEach(x => {
+      const gi = r.rows.indexOf(x);
+      const prev = gi > 0 ? r.rows[gi - 1] : null;
+      const rateChange = x.rateStartPeriod === x.period && prev && prev.annualRate !== x.annualRate;
+      const overdueDays = x.status === 'late' ? Math.max(0, Math.round((Date.parse(today) - Date.parse(x.dueDate)) / 86400 / 1000)) : 0;
+      const cls = x.status === 'late' ? 'late' : rateChange ? 'rate-change' : x.status === 'paid' ? 'paid-row' : '';
+      let st;
+      if (x.status === 'paid') st = `已还 · ${x.actualDate || ''}<br><span class="ins-st-amt">实还 ${insMoney(x.actualAmount)}</span>`;
+      else if (x.status === 'late') st = `<span class="ins-late-txt">逾期 ${overdueDays} 天</span><br><span class="ins-st-amt">应还 ${insMoney(x.payment)}</span>`;
+      else st = '计划';
+      const flag = rateChange ? `<span class="ins-rate-flag" title="旧利率 ${(prev.annualRate*100).toFixed(3)}% → 新利率 ${(x.annualRate*100).toFixed(3)}%，自第 ${x.period} 期生效，政策${r.loan.policy||'A'}">利率调整</span>` : '';
+      html += `<tr class="${cls}" data-period="${x.period}"><td>${x.period}${flag}</td><td>${x.dueDate}</td><td>${(x.annualRate*100).toFixed(3)}%</td><td>${x.payment.toFixed(2)}</td><td>${x.principalPart.toFixed(2)}</td><td>${x.interestPart.toFixed(2)}</td><td>${x.remainBalance.toFixed(2)}</td><td>${st}</td></tr>`;
+      html += `<tr class="ins-split-row" data-split="${x.period}" style="display:none"><td colspan="8">📒 第 ${x.period} 期分录（复式记账，借贷必相等）：
+        <span class="ins-entry">借【负债·本金】${x.principalPart.toFixed(2)}　贷【还款账户】${x.principalPart.toFixed(2)}</span>
+        <span class="ins-entry">借【利息费用】${x.interestPart.toFixed(2)}　贷【还款账户】${x.interestPart.toFixed(2)}</span></td></tr>`;
+    });
+    html += `<tr class="ins-total-row"><td colspan="4">汇总（当前筛选 ${rows.length} 期）</td><td>${rows.reduce((a,x)=>a+x.principalPart,0).toFixed(2)}</td><td>${rows.reduce((a,x)=>a+x.interestPart,0).toFixed(2)}</td><td>${rows.length?rows[rows.length-1].remainBalance.toFixed(2):'0.00'}</td><td></td></tr>`;
+    html += '</tbody>';
+    $('insScheduleTable').innerHTML = html;
+    $('insScheduleTable').querySelectorAll('tr[data-period]').forEach(tr => tr.onclick = () => {
+      const sp = $('insScheduleTable').querySelector(`tr[data-split="${tr.dataset.period}"]`);
+      if (sp) sp.style.display = sp.style.display === 'none' ? '' : 'none';
+    });
+    renderInsRateHistory(r);
+    renderInsJournal(r);
+    Store.validateInstallments(insCurrentLoanId).then(checks => {
+      $('insChecks').innerHTML = checks.map(c => `<div class="ins-check"><span>${c.id ? '校验'+c.id+' '+c.name : c.name}</span><span class="${c.ok?'ok':'bad'}">${c.ok?'✓ 通过':'✗ '+c.detail}</span></div>`).join('') || '<div class="empty-mini">暂无校验项</div>';
+    });
+  }
+
+  // 利率历史表（规格5.2）
+  function renderInsRateHistory(r) {
+    const box = $('insRateHistory'); if (!box) return;
+    const hist = (ledger.rateHistories || []).filter(h => !h.deleted && h.loanId === r.loan.id).sort((a,b)=>a.startPeriod-b.startPeriod);
+    if (!hist.length) { box.innerHTML = '<div class="empty-mini">尚未登记利率段</div>'; return; }
+    const policy = r.loan.policy || 'A', rebase = r.loan.rebase === 'keep_payment' ? '保持月供不变' : '保持期数不变';
+    box.innerHTML = `<table class="ins-table ins-mini-table"><thead><tr><th>利率ID</th><th>生效期数</th><th>年利率</th><th>政策</th><th>重算基准</th><th>备注</th></tr></thead><tbody>` +
+      hist.map((h, i) => `<tr><td>${esc(h.id || ('R'+(i+1)))}</td><td>第 ${h.startPeriod} 期</td><td>${(h.annualRate*100).toFixed(3)}%</td><td>${esc(h.policy || policy)}</td><td>${esc(h.rebase || rebase)}</td><td>${esc(h.note || '')}</td></tr>`).join('') + '</tbody></table>';
+  }
+
+  // 交易分录表（规格5.2 / 第7节：每期还款两行分录）
+  function renderInsJournal(r) {
+    const box = $('insJournal'); if (!box) return;
+    const paid = r.rows.filter(x => x.status === 'paid');
+    if (!paid.length) { box.innerHTML = '<div class="empty-mini">还没有已还期分录。点「⟳ 补录明细」后用顶栏记账或点击某期展开查看计划分录。</div>'; return; }
+    let html = '<table class="ins-table ins-mini-table"><thead><tr><th>日期</th><th>期数</th><th>借方科目</th><th>借方金额</th><th>贷方科目</th><th>贷方金额</th><th>摘要</th></tr></thead><tbody>';
+    paid.forEach(x => {
+      html += `<tr><td>${x.actualDate || x.dueDate}</td><td>${x.period}</td><td>负债·本金</td><td>${x.principalPart.toFixed(2)}</td><td>还款账户</td><td>${x.principalPart.toFixed(2)}</td><td>第${x.period}期·本金冲减负债</td></tr>`;
+      html += `<tr><td>${x.actualDate || x.dueDate}</td><td>${x.period}</td><td>利息费用</td><td>${x.interestPart.toFixed(2)}</td><td>还款账户</td><td>${x.interestPart.toFixed(2)}</td><td>第${x.period}期·利息费用</td></tr>`;
+    });
+    html += '</tbody></table>';
+    box.innerHTML = html;
+  }
+
+  // 账本参数弹窗（规格5.2 参数表）
+  function openAstParams() {
+    const p = ledger.installParams || Store.defaultInstallParams();
+    openModal(`<h3>⚙ 账本参数</h3>
+      <div class="hint">全局口径：本位币、默认政策/基准、校验容差、月税后收入。修改后立即影响健康度与对账。</div>
+      <div class="ins-form-row">
+        <div class="field"><label>记账本位币</label><input id="apCurrency" value="${esc(p.currency||'CNY')}" placeholder="CNY"></div>
+        <div class="field"><label>月税后收入（元）</label><input id="apIncome" type="number" step="0.01" min="0" value="${p.monthlyIncome||0}"></div>
+      </div>
+      <div class="ins-form-row">
+        <div class="field"><label>默认利率政策</label><select id="apPolicy"><option value="A" ${p.policy==='A'?'selected':''}>A 不追溯</option><option value="B" ${p.policy==='B'?'selected':''}>B 追溯重算</option></select></div>
+        <div class="field"><label>默认重算基准</label><select id="apRebase"><option value="keep_term" ${p.rebase==='keep_term'?'selected':''}>保持期数不变</option><option value="keep_payment" ${p.rebase==='keep_payment'?'selected':''}>保持月供不变</option></select></div>
+      </div>
+      <div class="field"><label>校验容差（元）</label><input id="apTol" type="number" step="0.01" min="0" value="${p.tolerance||0.01}"></div>
+      <div class="btn-row"><button class="btn ghost" id="apCancel">取消</button><button class="btn" id="apSave">保存</button></div>`);
+    $('apCancel').onclick = closeModal;
+    $('apSave').onclick = async () => {
+      const np = { currency: $('apCurrency').value.trim() || 'CNY', monthlyIncome: parseFloat($('apIncome').value) || 0,
+        policy: $('apPolicy').value, rebase: $('apRebase').value, tolerance: parseFloat($('apTol').value) || 0.01 };
+      await Store.setInstallParams(np, cfg);
+      closeModal(); toast('参数已保存'); renderAssets(); triggerSync();
+    };
+  }
+
+  // 政策A/B对比弹窗（规格4.3）
+  async function openPolicyCompare() {
+    const r = await Store.getSchedule(insCurrentLoanId);
+    if (!r) return;
+    // 取最后一个利率段的利率作为追溯利率
+    const rates = (ledger.rateHistories || []).filter(h => !h.deleted && h.loanId === insCurrentLoanId).sort((a,b)=>b.startPeriod-a.startPeriod);
+    const theoryRate = rates.length ? rates[0].annualRate : (r.rows.length ? r.rows[r.rows.length-1].annualRate : 0.033);
+    const b = await Store.computeRebill(insCurrentLoanId, theoryRate, 0);
+    openModal(`<h3>⚖ 利率变动政策对比</h3>
+      <div class="hint">以追溯利率 ${(theoryRate*100).toFixed(3)}% 从第1期整表重算，与当前口径对比（规格6.4：差额通过一次性调整分录入账，不回改历史）。</div>
+      <div class="ins-confirm-grid">
+        <div><div class="k">政策A · 已还+计划利息（当前口径）</div><div class="v">${insMoney(b.actualPlusPlanInterest)}</div></div>
+        <div><div class="k">政策B · 理论总利息（追溯重算）</div><div class="v">${insMoney(b.theoryTotalInterest)}</div></div>
+        <div><div class="k">差额（B−A）</div><div class="v" style="color:${b.diff>=0?'#15803d':'#b91c1c'}">${insMoney(b.diff)}</div></div>
+        <div><div class="k">一次性调整分录</div><div class="v" style="font-size:13px">${b.adjustmentEntry.direction==='debit'?'借':'贷'} 利息费用-重算调整 ${insMoney(b.adjustmentEntry.amount)}</div></div>
+      </div>
+      <div class="hint">政策B只改「利息/本金拆分口径」，不回改历史现金流；差额通过一次性调整分录入账。当前贷款设置为政策${r.loan.policy||'A'}，如需改用B请在编辑贷款中切换。</div>
+      <div class="btn-row"><button class="btn ghost" id="pcClose">关闭</button></div>`);
+    $('pcClose').onclick = closeModal;
+  }
+
+  // CSV导出（与屏幕列一致）
+  function exportInsScheduleCsv() {
+    Store.getSchedule(insCurrentLoanId).then(r => {
+      if (!r) return;
+      const cols = ['期数','应还日期','年利率','月供','本金部分','利息部分','剩余本金','状态'];
+      const rows = (insYear ? r.rows.filter(x => (x.dueDate||'').slice(0,4) === insYear) : r.rows).map(x => [
+        x.period, x.dueDate, (x.annualRate*100).toFixed(3)+'%', x.payment.toFixed(2), x.principalPart.toFixed(2), x.interestPart.toFixed(2), x.remainBalance.toFixed(2), x.status
+      ]);
+      const csv = '\ufeff' + [cols.join(',')].concat(rows.map(r => r.map(c => /[",]/.test(String(c)) ? '"'+String(c).replace(/"/g,'""')+'"' : c).join(','))).join('\r\n');
+      exportJsonFile(csv, '摊还计划-' + r.loan.name + '.csv', '摊还计划已导出', true);
+    });
+  }
+
+  // 一次性绑定分期相关事件（在初始化区调用）
+  function bindInstallmentEvents() {
+    if ($('btnAddInstallment')) $('btnAddInstallment').onclick = () => openInstallmentForm();
+    if ($('btnInsSync')) $('btnInsSync').onclick = async () => {
+      const loans = (ledger.installments || []).filter(x => !x.deleted);
+      let added = 0;
+      for (const l of loans) { const r = await Store.syncInstallmentRecords(l.id, cfg); added += r.added; }
+      toast(added ? ('已补录 ' + added + ' 期到账本明细') : '没有需要补录的期数'); renderAssets(); triggerSync();
+    };
+    if ($('btnInsDetailBack')) $('btnInsDetailBack').onclick = () => { atab = 'installment'; syncAssetTabs(); };
+    if ($('btnInsExportCsv')) $('btnInsExportCsv').onclick = exportInsScheduleCsv;
+    if ($('btnPolicyCompare')) $('btnPolicyCompare').onclick = openPolicyCompare;
+    if ($('btnAstParams')) $('btnAstParams').onclick = openAstParams;
+    if ($('btnAstGoSubjects')) $('btnAstGoSubjects').onclick = () => { atab = 'subjects'; asub = 'asset'; syncAssetTabs(); };
+    if ($('btnInsEditRates')) $('btnInsEditRates').onclick = () => { if (insCurrentLoanId) openInstallmentForm(insCurrentLoanId); };
+    document.querySelectorAll('.ins-dash-card').forEach(el => el.onclick = () => {
+      const d = el.dataset.drill;
+      if (d === 'networth' || d === 'asset' || d === 'liability') { atab = 'subjects'; asub = (d === 'liability') ? 'liability' : 'asset'; syncAssetTabs(); }
+    });
+    // 科目表子标签
+    document.querySelectorAll('[data-asub]').forEach(b => b.onclick = () => { asub = b.dataset.asub; syncAssetTabs(); });
+  }
+
+  // 资产模块分类面板同步：overview/subjects/installment/gold/loan/detail + 科目子标签
+  function syncAssetTabs() {
+    document.querySelectorAll('[data-atab]').forEach(x => x.classList.toggle('active', x.dataset.atab === atab));
+    ['overview','subjects','installment','gold','loan'].forEach(k => { const el = $('atab-' + k); if (el) el.classList.toggle('hidden', k !== atab); });
+    const det = $('insDetail'); if (det) det.classList.toggle('hidden', atab !== 'detail');
+    document.querySelectorAll('[data-asub]').forEach(x => x.classList.toggle('active', x.dataset.asub === asub));
+    ['asset','liability'].forEach(k => { const el = $('asub-' + k); if (el) el.classList.toggle('hidden', k !== asub); });
+  }
+
   function renderLoans() {
     const list = (ledger.loans || []).filter(l => !l.deleted && l.direction === loanFilter);
     $('loanTitle').textContent = loanFilter === 'lend' ? '借出记录（别人欠我）' : '借入记录（我欠别人）';
@@ -1161,8 +1543,7 @@
   function syncLoanTabs() { document.querySelectorAll('[data-loanfilter]').forEach(b => b.classList.toggle('active', b.dataset.loanfilter === loanFilter)); }
   document.querySelectorAll('[data-atab]').forEach(b => b.onclick = () => {
     atab = b.dataset.atab;
-    document.querySelectorAll('[data-atab]').forEach(x => x.classList.toggle('active', x === b));
-    ['asset','liability','gold','loan'].forEach(k => { const el = $('atab-' + k); if (el) el.classList.toggle('hidden', k !== atab); });
+    syncAssetTabs();
     // 进入黄金页且开启自动更新时，联网刷新（静默，失败不影响手动价）
     if (atab === 'gold' && ledger && ledger.goldPrice && ledger.goldPrice.autoUpdate === '1') {
       const last = ledger.goldPrice.updatedAt ? Date.parse(ledger.goldPrice.updatedAt) : 0;
@@ -4558,6 +4939,7 @@
     refreshHeader();
     renderEmptyBookGuide();
     renderCategories(); renderAccountOptions(); renderPaymentMethods();
+    bindInstallmentEvents(); // v19.0 资产负债模块事件（一次绑定）
     // 默认打开即渲染明细页（视频式：进入就是明细列表）
     await renderList();
     // 支持 ?page=add 直接打开记账（便于调试/快捷入口）
@@ -4570,7 +4952,7 @@
       promptBookPassword(activeBook, () => { refreshCurrentPage(); refreshHeader(); triggerSync(true); });
     }
     if (Sync.configured(cfg)) setTimeout(() => triggerSync(), 600);
-    // v18.5 主动更新：注册 SW 后立即检查一次更新；发现新版本已下载并 ready，
+    // v19.0 主动更新：注册 SW 后立即检查一次更新；发现新版本已下载并 ready，
     // 让其跳过等待立即接管，并提示用户刷新即可用上新界面（数据不动）。
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.register('sw.js').then(reg => {

@@ -189,6 +189,8 @@
       if (pm.budgets && typeof pm.budgets === 'object') l.budgets = pm.budgets;
       if (Array.isArray(pm.splitPeople) && pm.splitPeople.length) l.splitPeople = pm.splitPeople.slice();
       if (typeof pm.feeRate === 'number') l.feeRate = pm.feeRate;
+      // v19.0 资产负债参数随 pm 往返
+      if (pm.installParams && typeof pm.installParams === 'object') l.installParams = pm.installParams;
     }
 
     // 补齐本系统字段
@@ -312,6 +314,8 @@
     pm.budgets = ledger.budgets || {};
     pm.splitPeople = (ledger.splitPeople || []).slice();
     pm.feeRate = typeof ledger.feeRate === 'number' ? ledger.feeRate : 1.6;
+    // v19.0 资产负债参数随 pm 往返
+    pm.installParams = ledger.installParams || null;
     return pm;
   }
 
