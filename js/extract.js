@@ -257,6 +257,8 @@
         if (!allowed.length) return cat;
       }
     }
+    // v20.8 收入未命中具体分类时默认「兼职」
+    if (type === 'income' && (!allowed.length || allowed.indexOf('兼职') >= 0)) return '兼职';
     return allowed[0] || '其他';
   }
 

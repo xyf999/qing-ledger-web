@@ -72,6 +72,7 @@
     });
   }
   function nowISO() { return new Date().toISOString(); }
+  function todayStr() { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
   function fen(v) { const n = Math.round(Number(v) * 100); return isFinite(n) ? n : 0; }
 
   function defaultCategories() {
@@ -79,6 +80,53 @@
       expense: ['餐饮', '交通', '购物', '居住', '娱乐', '医疗', '教育', '人情', '旅行', '其他'],
       income: ['工资', '奖金', '兼职', '理财', '红包', '报销', '其他']
     };
+  }
+
+  // v21.1 收支分类跨设备安全合并（与 v17.3 支付方式同构，按 支出/收入 类型分别裁决）：
+  // 候选名取并集（任何设备新增的分类都不会被另一端的旧列表覆盖删除），
+  // 删除用墓碑按时间戳裁决——删除时间晚于添加时间→剔除，重新添加时间晚于删除时间→复活。
+  const CAT_EPOCH = '1970-01-01T00:00:00.000Z';
+  function catKey(type, name) { return (type === 'income' ? 'income:' : 'expense:') + name; }
+  function catAddStamp(l, type, name) {
+    const t = (l.categoryTombstones || []).find(x => x && x.type === type && x.name === name);
+    let ts = nowISO();
+    if (t && t.deletedAt && String(ts) <= String(t.deletedAt)) ts = new Date(Date.parse(t.deletedAt) + 1).toISOString();
+    return ts;
+  }
+  function catDelStamp(l, type, name) {
+    const a = (l.categoryAddedAt || {})[catKey(type, name)];
+    let ts = nowISO();
+    if (a && String(ts) <= String(a)) ts = new Date(Date.parse(a) + 1).toISOString();
+    return ts;
+  }
+  function mergeCategories(local, part) {
+    const added = Object.assign({}, (local && local.categoryAddedAt) || {});
+    Object.keys((part && part.categoryAddedAt) || {}).forEach(k => {
+      const a = added[k], b = part.categoryAddedAt[k];
+      if (!a || String(b) > String(a)) added[k] = b;
+    });
+    const tomb = {};
+    ((local && local.categoryTombstones) || []).concat((part && part.categoryTombstones) || []).forEach(t => {
+      if (!t || !t.name) return;
+      const k = catKey(t.type, t.name);
+      if (!tomb[k] || String(t.deletedAt || '') > String(tomb[k].deletedAt || '')) tomb[k] = Object.assign({}, t);
+    });
+    const namesOf = (src, type) => (src && Array.isArray(src[type]) ? src[type] : []);
+    const out = { expense: [], income: [] };
+    ['expense', 'income'].forEach(type => {
+      const names = [];
+      namesOf(local && local.categories, type).concat(namesOf(part && part.categories, type)).forEach(n => {
+        if (n && names.indexOf(n) < 0) names.push(n);
+      });
+      names.forEach(n => { const k = catKey(type, n); if (!added[k]) added[k] = CAT_EPOCH; });
+      out[type] = names.filter(n => {
+        const k = catKey(type, n);
+        const d = tomb[k] && tomb[k].deletedAt;
+        return !d || String(added[k] || CAT_EPOCH) > String(d);
+      });
+      if (!out[type].length || out[type].indexOf('其他') < 0) out[type].push('其他');
+    });
+    return { categories: out, tombstones: Object.keys(tomb).map(k => tomb[k]), addedAt: added };
   }
 
   // v12.0 功能模块集：项目按勾选的功能决定专属页面（看板/快捷操作/子页）
@@ -121,6 +169,9 @@
       goldTrades: [],
       goldPrice: null,
       categories: defaultCategories(),
+      // v21.1 收支分类可安全新增/删除：跨设备并集 + 删除墓碑，新增分类不再被云端旧列表覆盖删除
+      categoryTombstones: [],   // [{ type:'expense'|'income', name, deletedAt }]
+      categoryAddedAt: {},      // { ['expense:'+name | 'income:'+name]: ISO }
       budgets: {},
       splitPeople: ['我', '家人', '朋友'],
       feeRate: 1.6,
@@ -159,7 +210,10 @@
       installments: [],        // 贷款台账 [{id,name,type,principal(分),startDate,periods,method,policy,rebase,liabilityAccountId,payAccountId,note}]
       rateHistories: [],       // 利率历史 [{id,loanId,startPeriod,annualRate}]
       installmentOverrides: [],// 逐期状态覆盖 [{id,loanId,period,status,actualDate,actualAmount}]
-      installParams: null      // 参数（对象）：policy/rebase/tolerance/monthlyIncome/currency — 默认见 defaultInstallParams()
+      installParams: null,     // 参数（对象）：policy/rebase/tolerance/monthlyIncome/currency — 默认见 defaultInstallParams()
+      // v20.9 存钱计划（对象，金额单位均为「元」）：
+      // { monthlyIncome, annualTarget, savePercent, mode, emergencyMonths, fixedExpenses:[{id,name,amount,category}], createdAt }
+      savingsPlan: null
     };
   }
 
@@ -168,13 +222,18 @@
     return { policy: 'A', rebase: 'keep_term', tolerance: 0.01, monthlyIncome: 0, currency: 'CNY' };
   }
 
+  // v20.9 存钱计划默认配置（金额单位：元）；v21.2 固定支出与创建时间；v21.3 薪资来源优先取薪资记录
+  function defaultSavingsPlan() {
+    return { monthlyIncome: 0, incomeMode: 'salary', annualTarget: 0, savePercent: 0, mode: 'amount', emergencyMonths: 3, fixedExpenses: [], createdAt: '' };
+  }
+
   // 项目管理默认配置（字段显隐/排序/别名/默认值 + 公式 + 默认分类）
   function defaultPMConfig() {
     return {
       fieldVisibility: {},   // { sale: { buyer:false, freight:true }, ... }
       fieldOrder: {},        // { sale: ['date','product','qty','price','fee',...] }
       fieldAliases: {},      // { fee: '闲鱼抽成', buyer: '买家' }
-      defaults: {},          // { project:'', platform:'闲鱼', expenseCategory:'日用', incomeCategory:'兼职' }
+      defaults: { incomeCategory: '兼职', saleIncomeCategory: '兼职' }, // { project:'', platform:'闲鱼', expenseCategory:'', rechargeExpenseCategory:'', incomeCategory:'兼职', saleIncomeCategory:'兼职' }
       formula: '({销售额}-{手续费})-{成本}-{运费}',
       freightInCost: true,   // 运费计入产品成本
       xianyuRate: 1.6,      // v11.0 闲鱼手续费率（%），可在自定义里修改
@@ -274,6 +333,27 @@
       return !t || !t.deletedAt || String(l.paymentMethodAddedAt[n] || PM_EPOCH) > String(t.deletedAt);
     });
     if (l.lastPaymentMethod && l.paymentMethods.indexOf(l.lastPaymentMethod) < 0) l.lastPaymentMethod = '';
+    // v21.1 分类墓碑与添加时间：老账本补 1970，任何删除时间都能盖过它
+    if (!Array.isArray(l.categoryTombstones)) l.categoryTombstones = [];
+    if (!l.categoryAddedAt || typeof l.categoryAddedAt !== 'object' || Array.isArray(l.categoryAddedAt)) l.categoryAddedAt = {};
+    const CAT_EPOCH = '1970-01-01T00:00:00.000Z';
+    l.categories = l.categories || defaultCategories();
+    l.categories.expense = Array.isArray(l.categories.expense) ? l.categories.expense : [];
+    l.categories.income = Array.isArray(l.categories.income) ? l.categories.income : [];
+    ['expense', 'income'].forEach(type => {
+      (l.categories[type] || []).forEach(name => {
+        const k = catKey(type, name);
+        if (!l.categoryAddedAt[k]) l.categoryAddedAt[k] = CAT_EPOCH;
+      });
+    });
+    // 应用墓碑：删除时间晚于添加时间的，从候选列表剔除（「其他」保底始终保留）
+    ['expense', 'income'].forEach(type => {
+      l.categories[type] = (l.categories[type] || []).filter(name => {
+        const t = (l.categoryTombstones || []).find(x => x && x.type === type && x.name === name);
+        return !t || !t.deletedAt || String(l.categoryAddedAt[catKey(type, name)] || CAT_EPOCH) > String(t.deletedAt);
+      });
+      if (!l.categories[type].length || l.categories[type].indexOf('其他') < 0) l.categories[type].push('其他');
+    });
     l.conflicts = l.conflicts || [];
     // 项目管理实体（v9.0）：惰性初始化，老账本升级后自动补齐
     ['projects', 'products', 'prepaid', 'purchases', 'inventory', 'usage', 'sales', 'pmRules',
@@ -327,6 +407,10 @@
     bridgeLegacyIncomes(l);
     if (!l.pmConfig || typeof l.pmConfig !== 'object') l.pmConfig = defaultPMConfig();
     else l.pmConfig = Object.assign(defaultPMConfig(), l.pmConfig);
+    // v20.8 默认分类配置惰性补齐：收入默认「兼职」；仅补缺失/空值，不覆盖用户已设值
+    l.pmConfig.defaults = Object.assign({}, defaultPMConfig().defaults, l.pmConfig.defaults || {});
+    if (!l.pmConfig.defaults.incomeCategory) l.pmConfig.defaults.incomeCategory = '兼职';
+    if (!l.pmConfig.defaults.saleIncomeCategory) l.pmConfig.defaults.saleIncomeCategory = '兼职';
     if (!Array.isArray(l.pmConfig.customTemplates)) l.pmConfig.customTemplates = [];
     // v12.0：项目功能模块归一化——旧项目补全量功能（行为与 v11 一致），新字段缺省补齐
     (l.projects || []).forEach(p => {
@@ -711,7 +795,22 @@
     }
   }
   // 作废充值：回退平台余额 + 软删余额流水 + 软删账本支出流水 + 软删充值记录
+  // v20.2 作废充值防倒挂：回退充值前先校验该平台余额是否足够，不足则阻止并说明已被消耗多少。
+  // 避免"作废项目里的充值流水 → 平台余额被扣成负数（倒挂）"。
+  function assertRechargeVoidable(l, rch) {
+    if (!rch || !rch.accountId) return;
+    const acc = (l.prepaid || []).find(a => a.id === rch.accountId && !a.deleted);
+    if (!acc) return;
+    const bal = pmBalanceOf(l, rch.accountId), amt = (rch.amount || 0) + (rch.fee || 0);
+    if (bal < amt) {
+      const consumed = amt - bal;
+      throw new Error('无法作废：平台「' + (acc.platform || '') + '」当前余额 ' + (bal / 100).toFixed(2) +
+        ' 元，本笔充值 ' + (amt / 100).toFixed(2) + ' 元中已有 ' + (consumed / 100).toFixed(2) +
+        ' 元被消耗/支出，作废会导致余额倒挂。请先核对平台流水，或选择与余额相符的记录作废。');
+    }
+  }
   function voidRechargeInLedger(l, rch, cfg) {
+    assertRechargeVoidable(l, rch);
     const ts = nowISO();
     if (rch.accountId) {
       const acc = (l.prepaid || []).find(a => a.id === rch.accountId && !a.deleted);
@@ -725,22 +824,71 @@
     const rec = (l.records || []).find(x => !x.deleted && (x.id === rch.flowRecordId || x.sourceId === rch.id));
     if (rec) { rec.deleted = true; rec.updatedAt = ts; rec.updatedBy = cfg.deviceId; }
     rch.deleted = true; rch.updatedAt = ts; rch.updatedBy = cfg.deviceId;
+    // v20.3 作废后按权威公式校准余额，确保与「记充值总额 − 消耗金额」一致
+    if (rch.accountId) {
+      const acc = (l.prepaid || []).find(a => a.id === rch.accountId && !a.deleted);
+      if (acc) acc.balance = pmBalanceOf(l, rch.accountId);
+    }
   }
+  // v21.6 按 allocs 精确退回原库存批次（替代新建无主回退批次，防止批次错位导致采购单永远删不掉）
+  // 返回 true 表示已按批次精确回退；无 allocs 的历史单据返回 false，由调用方走原回退逻辑。
+  function restoreStockByAllocs(l, doc, ts, cfg, noteLabel) {
+    if (!Array.isArray(doc.allocs) || !doc.allocs.length) return false;
+    l.inventory = l.inventory || [];
+    doc.allocs.forEach(al => {
+      const q = Number(al.qty) || 0;
+      if (q <= 0) return;
+      const b = l.inventory.find(x => x.id === al.batchId && !x.deleted);
+      if (b) {
+        b.remainQty = (b.remainQty || 0) + q;
+        b.updatedAt = ts; b.updatedBy = cfg.deviceId;
+      } else {
+        // 原批次已不存在/被软删：新建仍关联原 purchaseId 的回退批次，保留来源归属与单号追溯
+        l.inventory.push(Object.assign(baseEntity({}, cfg), {
+          productId: doc.productId, projectId: al.projectId || doc.projectId || '',
+          purchaseId: al.purchaseId || '', inQty: q, remainQty: q,
+          unitCost: al.unitCost != null ? al.unitCost : Math.round((al.cost || 0) / q),
+          inDate: doc.date || ts.slice(0, 10), unitFixed: true, note: noteLabel
+        }));
+      }
+    });
+    return true;
+  }
+
   // 作废销售单：回退库存 + 清出库留痕 + 软删收入流水 + 软删销售单
   function voidSaleInLedger(l, sale, cfg) {
     const ts = nowISO();
     const qty = sale.qty || 0;
-    if (qty > 0) {
-      const unitCost = Math.round((sale.cost || 0) / qty);
-      (l.inventory = l.inventory || []).push(Object.assign(baseEntity({}, cfg), {
-        productId: sale.productId, projectId: sale.projectId || '', purchaseId: '',
-        inQty: qty, remainQty: qty, unitCost, inDate: sale.date || nowISO().slice(0, 10),
-        unitFixed: true, note: '作废销售回退'
-      }));
+    // v20.7 跨项目销售作废：按 transferOutIds 把回退批次归还各原来源项目并软删调拨记录，
+    // 与成本转嫁口径一致；历史销售单无此字段时回退到 sale.projectId，行为不变。
+    const outs = (Array.isArray(sale.transferOutIds) && sale.transferOutIds.length)
+      ? (l.usage || []).filter(t => !t.deleted && sale.transferOutIds.indexOf(t.id) >= 0)
+      : [];
+    const backRows = [];
+    let remainQty = qty, remainCost = sale.cost || 0;
+    outs.forEach(t => {
+      const q = Math.min(remainQty, t.qty || 0);
+      if (q <= 0) return;
+      backRows.push({ projectId: t.projectId || '', qty: q, cost: t.cost || 0 });
+      remainQty -= q; remainCost -= (t.cost || 0);
+    });
+    if (remainQty > 0) backRows.push({ projectId: sale.projectId || '', qty: remainQty, cost: Math.max(0, remainCost) });
+    (l.inventory = l.inventory || []);
+    if (!restoreStockByAllocs(l, sale, ts, cfg, '作废销售回退')) {
+      backRows.forEach(row => {
+        if (row.qty <= 0) return;
+        const unitCost = Math.round(row.cost / row.qty);
+        l.inventory.push(Object.assign(baseEntity({}, cfg), {
+          productId: sale.productId, projectId: row.projectId, purchaseId: '',
+          inQty: row.qty, remainQty: row.qty, unitCost, inDate: sale.date || ts.slice(0, 10),
+          unitFixed: true, note: '作废销售回退'
+        }));
+      });
     }
+    outs.forEach(t => { t.deleted = true; t.updatedAt = ts; t.updatedBy = cfg.deviceId; });
     (l.usage || []).forEach(u => {
       if (!u.deleted && u.usageType === 'sale' && u.productId === sale.productId &&
-        u.date === sale.date && u.qty === qty) { u.deleted = true; u.updatedAt = ts; u.updatedBy = cfg.deviceId; }
+        u.date === sale.date && u.qty === qty && (!u.sourceId || u.sourceId === sale.id)) { u.deleted = true; u.updatedAt = ts; u.updatedBy = cfg.deviceId; }
     });
     const rec = (l.records || []).find(x => !x.deleted && x.sourceType === 'sale' && x.sourceId === sale.id);
     if (rec) { rec.deleted = true; rec.updatedAt = ts; rec.updatedBy = cfg.deviceId; }
@@ -768,7 +916,7 @@
     const rec = Object.assign(baseEntity(input, cfg), {
       type: input.type === 'income' ? 'income' : 'expense',
       amount: fen(input.amount),
-      category: (input.category || '其他').trim() || '其他',
+      category: String(input.category || '').trim() || (input.type === 'income' ? pmDefaultCategory(l, 'income') : '其他'),
       note: (input.note || '').trim(),
       date: input.date || nowISO().slice(0, 10),
       accountId: input.accountId || null,
@@ -788,6 +936,9 @@
       sourceModule: input.sourceModule || undefined,
       sourceType: input.sourceType || undefined,
       sourceId: input.sourceId || undefined,
+      // v20.6 自用留痕标记：自用成本已在采购时计费，此流水仅作用途/支出分类留痕，不重复计入收支
+      noCharge: input.noCharge ? true : undefined,
+      chargeAmount: input.chargeAmount != null ? input.chargeAmount : undefined,
       // v11.0 项目归属：预充值/收益/自用等流水标记所属项目，供按项目查收支
       projectId: input.projectId || undefined,
       flowKind: input.flowKind || undefined,  // recharge/platform_income/purchase/sale/self_use 等
@@ -935,9 +1086,30 @@
     const l = await getLedger();
     return (l[coll] || []).filter(x => includeDeleted || !x.deleted);
   }
+  // v20.8 统一默认分类解析（纯函数）：
+  // kind = 'recharge'(记充值支出) | 'sale'(记销售/销售额收入) | 'income'(通用收入) | 'expense'(通用支出)
+  function pmDefaultCategory(l, kind) {
+    const d = (l && l.pmConfig && l.pmConfig.defaults) || {};
+    const cats = (l && l.categories) || {};
+    const listOf = arr => (Array.isArray(arr) ? arr.map(x => typeof x === 'string' ? x : ((x && x.name) || '')).filter(Boolean) : []);
+    const pick = (want, list, fallback) => {
+      if (want && (!list.length || list.indexOf(want) >= 0)) return want;
+      if (fallback && (!list.length || list.indexOf(fallback) >= 0)) return fallback;
+      return list[0] || fallback || '其他';
+    };
+    if (kind === 'recharge') return pick(d.rechargeExpenseCategory || d.expenseCategory, listOf(cats.expense), '其他');
+    if (kind === 'sale') return pick(d.saleIncomeCategory || d.incomeCategory, listOf(cats.income), '兼职');
+    if (kind === 'income') return pick(d.incomeCategory, listOf(cats.income), '兼职');
+    return pick(d.expenseCategory, listOf(cats.expense), '其他');
+  }
+
   async function pmConfig(patch, cfg) {
     const l = await getLedger();
-    l.pmConfig = Object.assign(defaultPMConfig(), l.pmConfig || {}, patch || {});
+    const next = Object.assign(defaultPMConfig(), l.pmConfig || {}, patch || {});
+    // v20.8 defaults 按键深合并：避免只改某个默认分类时把 platform/incomeCategory 等其他默认项清空
+    if (patch && patch.defaults) next.defaults = Object.assign({}, (l.pmConfig && l.pmConfig.defaults) || {}, patch.defaults);
+    next.defaults = Object.assign({}, defaultPMConfig().defaults, next.defaults || {});
+    l.pmConfig = next;
     await saveLedger(l, cfg); await markPending(cfg);
     return l.pmConfig;
   }
@@ -1020,6 +1192,29 @@
 
   // 采购入库：移动加权平均成本；运费计入成本（默认）
   // 返回更新后的库存实体。unitCost = (货款 + 运费) / 数量
+  // v21.6 采购单可读编号：CG-YYYYMMDD-序号（按当日已有编号递增，保证同日唯一）
+  function nextPurchaseBillNo(l, date) {
+    const d = String(date || nowISO().slice(0, 10)).replace(/-/g, '');
+    const prefix = 'CG-' + d + '-';
+    let maxN = 0;
+    (l.purchases || []).forEach(p => {
+      if (!p.deleted && p.billNo && String(p.billNo).indexOf(prefix) === 0) {
+        const n = parseInt(String(p.billNo).slice(prefix.length), 10);
+        if (isFinite(n) && n > maxN) maxN = n;
+      }
+    });
+    return prefix + String(maxN + 1).padStart(3, '0');
+  }
+  // 历史无 billNo 的采购单：按同日 createdAt 顺序计算稳定展示编号（纯计算不落库）
+  function pmPurchaseBillNoOf(l, p) {
+    if (!p) return '';
+    if (p.billNo) return p.billNo;
+    const peers = (l.purchases || []).filter(x => !x.deleted && x.date === p.date)
+      .sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')) || String(a.id).localeCompare(String(b.id)));
+    const idx = peers.findIndex(x => x.id === p.id);
+    return 'CG-' + String(p.date || '').replace(/-/g, '') + '-' + String(idx >= 0 ? idx + 1 : 1).padStart(3, '0');
+  }
+
   async function pmPurchaseIn(input, cfg) {
     const l = await getLedger();
     const qty = Math.max(0, Number(input.qty) || 0);
@@ -1032,7 +1227,8 @@
       qty, unitPrice: fen(input.unitPrice), total: totalFen, freight: freightFen,
       supplier: (input.supplier || '').trim(), date: input.date || nowISO().slice(0, 10),
       payType: input.payType || 'cash', accountId: input.accountId || null,
-      note: (input.note || '').trim(), unitCost, unitFixed: true
+      note: (input.note || '').trim(), unitCost, unitFixed: true,
+      billNo: nextPurchaseBillNo(l, input.date || nowISO().slice(0, 10))
     });
     l.purchases = l.purchases || []; l.purchases.push(purchase);
     // 库存批次（移动加权平均：新增一条入库批次，出库时按加权平均扣减）
@@ -1080,6 +1276,7 @@
     if (consumed <= 0) return { consumed: 0, cost: 0, parts: [] };
     let remaining = consumed, cost = 0;
     const parts = [];
+    const allocs = []; // v21.6：精确记录扣了哪个批次（采购单），作废时可原路退回原批次
     const addPart = (bpid, q, c) => {
       const p = parts.find(x => x.projectId === bpid);
       if (p) { p.qty += q; p.cost += c; } else parts.push({ projectId: bpid || '', qty: q, cost: c });
@@ -1091,21 +1288,26 @@
       b.remainQty -= take; remaining -= take; cost += c;
       b.updatedAt = nowISO(); b.updatedBy = cfg.deviceId;
       addPart(b.projectId || '', take, c);
+      allocs.push({ batchId: b.id, purchaseId: b.purchaseId || '', projectId: b.projectId || '', qty: take, unitCost: b.unitCost || 0, cost: c });
     }
     // 跨项目挪用留痕：来源项目自动生成「调拨出库」usage 记录（成本划归使用方，不重复记支出）
+    // v20.7：同时返回 transferOutIds 供使用方单据精确关联，作废时可逐笔回退到原来源项目
     const date = (opts && opts.date) || nowISO().slice(0, 10);
     (l.usage = l.usage || []);
+    const transferOutIds = [];
     parts.forEach(pt => {
       if (pid && pt.projectId && pt.projectId !== pid) {
-        l.usage.push(Object.assign(baseEntity({}, cfg), {
+        const ent = Object.assign(baseEntity({}, cfg), {
           productId, qty: pt.qty, usageType: 'transfer_out',
           projectId: pt.projectId, toProjectId: pid, cost: pt.cost,
           date, expenseCategory: null, unitFixed: true
-        }));
+        });
+        l.usage.push(ent);
+        transferOutIds.push(ent.id);
       }
     });
     await saveLedger(l, cfg); await markPending(cfg);
-    return { consumed, cost, parts };
+    return { consumed, cost, parts, transferOutIds, allocs };
   }
 
   // ============ v17.8 充值记录（权威实体）与销售单编辑/作废 ============
@@ -1189,6 +1391,56 @@
     return { ok: true };
   }
 
+  // v20.2 历史错配充值自动迁回：
+  // 把「projectId 指向项目 P、但 accountId 不在 P 关联平台中」的充值，连同平台余额流水、
+  // 账本支出流水一起迁到 P 的第一个关联平台，保持余额守恒（来源平台扣回、目标平台加回）。
+  // 若来源平台余额不足以扣回（迁回会导致倒挂），或 P 无关联平台，则跳过并列入 skipped 清单。
+  // 迁移后 rch.accountId 落入关联平台，天然幂等，重复执行不会重复迁移。
+  async function pmRepairMislinkedRecharges(cfg) {
+    const l = await getLedger();
+    const accounts = (l.prepaid || []).filter(a => !a.deleted && a.kind === 'account');
+    const byId = id => accounts.find(a => a.id === id);
+    const moved = [], skipped = [];
+    const ts = nowISO();
+    for (const rch of (l.recharges || []).filter(x => !x.deleted && x.projectId)) {
+      const linked = pmLinkedPlatformIds(l, rch.projectId);
+      if (!linked.length) {
+        skipped.push({ id: rch.id, amount: rch.amount || 0, reason: '项目无关联平台' });
+        continue;
+      }
+      if (linked.includes(rch.accountId)) continue; // 已归属正确平台
+      const fromAcc = byId(rch.accountId), toAcc = byId(linked[0]);
+      if (!fromAcc || !toAcc) {
+        skipped.push({ id: rch.id, amount: rch.amount || 0, reason: '来源或目标平台不存在' });
+        continue;
+      }
+      const amt = rch.amount || 0;
+      if ((fromAcc.balance || 0) < amt) {
+        skipped.push({ id: rch.id, amount: amt, from: fromAcc.platform, to: toAcc.platform,
+          reason: '来源平台余额不足（' + ((fromAcc.balance || 0) / 100).toFixed(2) + ' < ' + (amt / 100).toFixed(2) + ' 元）' });
+        continue;
+      }
+      // 余额守恒迁回
+      fromAcc.balance = (fromAcc.balance || 0) - amt; fromAcc.updatedAt = ts; fromAcc.updatedBy = cfg.deviceId;
+      toAcc.balance = (toAcc.balance || 0) + amt; toAcc.updatedAt = ts; toAcc.updatedBy = cfg.deviceId;
+      // 平台余额流水
+      (l.prepaid || []).forEach(t => {
+        if (!t.deleted && t.kind === 'txn' && (t.id === rch.txnId || t.sourceId === rch.id)) {
+          t.accountId = toAcc.id; t.updatedAt = ts; t.updatedBy = cfg.deviceId;
+        }
+      });
+      // 账本支出流水（只改平台名，金额含手续费不变）
+      const rec = (l.records || []).find(x => !x.deleted && (x.id === rch.flowRecordId || x.sourceId === rch.id));
+      if (rec) { rec.accountName = toAcc.platform || ''; rec.updatedAt = ts; rec.updatedBy = cfg.deviceId; }
+      // 充值权威实体
+      rch.accountId = toAcc.id; rch.platformName = toAcc.platform || '';
+      rch.updatedAt = ts; rch.updatedBy = cfg.deviceId;
+      moved.push({ id: rch.id, amount: amt, from: fromAcc.platform, to: toAcc.platform });
+    }
+    if (moved.length) { await saveLedger(l, cfg); await markPending(cfg); }
+    return { moved, skipped };
+  }
+
   // 编辑销售单：数量与成本锁定（避免库存错乱），其余字段与账本收入流水同步重算
   async function pmEditSale(id, patch, cfg) {
     const l = await getLedger();
@@ -1234,12 +1486,19 @@
   // 消耗只扣平台余额、不进账本明细；销售额与收益记收入进账本明细。
 
   // 由关联绑定自动补齐单据的 accountId / projectId（不强制归属，用户仍可手选）
+  // v20.4：关联两种建立方式（项目 platformRefs / 平台 projectId）双向对称解析，
+  // 保证无论从项目侧还是平台侧录入，单据都同时带正确的 accountId 与 projectId，两侧看到同一条。
+  function pmLinkedProjectOf(l, accountId) {
+    const acc = (l.prepaid || []).find(a => a.id === accountId && !a.deleted && a.kind === 'account');
+    if (acc && acc.projectId && (l.projects || []).some(p => p.id === acc.projectId && !p.deleted)) return acc.projectId;
+    const proj = (l.projects || []).find(p => !p.deleted && Array.isArray(p.platformRefs) && p.platformRefs.includes(accountId));
+    return proj ? proj.id : '';
+  }
   function pmResolveLink(l, input) {
     let accountId = input.accountId || '';
     let projectId = input.projectId || '';
     if (accountId && !projectId) {
-      const acc = (l.prepaid || []).find(a => a.id === accountId && !a.deleted && a.kind === 'account');
-      if (acc && acc.projectId) projectId = acc.projectId;
+      projectId = pmLinkedProjectOf(l, accountId);
     }
     if (!accountId && projectId) {
       const proj = (l.projects || []).find(p => p.id === projectId && !p.deleted);
@@ -1263,7 +1522,7 @@
       projectId: c.projectId || '', productName: c.productName || '', platformName: c.platformName || '',
       qty: c.qty || 0, unitPrice: c.salePrice || 0, amount,
       date: c.date || ts.slice(0, 10), note: opts.note || c.note || '销售额',
-      category: opts.category || c.category || '其他', consumeId: c.id, unitFixed: true
+      category: opts.category || '兼职', consumeId: c.id, unitFixed: true
     });
     const flow = Object.assign(baseEntity({}, cfg), {
       type: 'income', amount, category: s.category,
@@ -1366,7 +1625,7 @@
       accountId: link.accountId, projectId: link.projectId, platformName: link.platformName,
       itemId: input.itemId || '', productId: input.productId || '', productName: input.productName || '',
       qty: Number(input.qty) || 0, unitPrice: fen(input.unitPrice), amount,
-      date, note: (input.note || '').trim() || '销售额', category: input.category || '其他',
+      date, note: (input.note || '').trim() || '销售额', category: input.category || pmDefaultCategory(l, 'sale'),
       consumeId: input.consumeId || '', unitFixed: true
     });
     (l.appSales = l.appSales || []).push(ent);
@@ -1516,7 +1775,7 @@
     const inc = Object.assign(baseEntity({}, cfg), {
       accountId: link.accountId, projectId: input.projectId || link.projectId || '',
       platformName: link.platformName || input.platformName || '',
-      amount, date, note: String(input.note || '').trim(), category: input.category || '其他',
+      amount, date, note: String(input.note || '').trim(), category: input.category || pmDefaultCategory(l, 'income'),
       flowRecordId: '', txnId: '', unitFixed: true
     });
     const flow = Object.assign(baseEntity({}, cfg), {
@@ -1613,6 +1872,141 @@
     return ids;
   }
 
+  // v20.3 平台余额权威公式：余额 = 记充值金额总额(含手续费) − 消耗金额
+  // 记充值 = recharges 之和(amount+fee)；消耗 = 录入消耗(appConsumes) + 余额支付采购等直接扣余额的 prepaid(consume) 流水。
+  // 用 sourceId 去重，避免 appConsumes 派生的 prepaid 流水被重复扣减。
+  // 与平台详情「累计充值」「消耗合计」口径完全一致，用户可直接相减核对；不依赖易漂移的 acc.balance 增量字段。
+  function pmConsumeOf(l, accountId) {
+    const own = x => !x.deleted && x.accountId === accountId;
+    const consumes = (l.appConsumes || []).filter(own);
+    const consumeIds = new Set(consumes.map(x => x.id));
+    const appC = consumes.reduce((s, x) => s + (x.amount || 0), 0);
+    const extraTxn = (l.prepaid || []).filter(t =>
+      !t.deleted && t.kind === 'txn' && t.accountId === accountId && t.type === 'consume' &&
+      !consumeIds.has(t.sourceId) && !consumeIds.has(t.id)
+    ).reduce((s, t) => s + (t.amount || 0), 0);
+    return appC + extraTxn;
+  }
+  function pmBalanceOf(l, accountId) {
+    const own = x => !x.deleted && x.accountId === accountId;
+    const recharge = (l.recharges || []).filter(own).reduce((s, x) => s + (x.amount || 0) + (x.fee || 0), 0);
+    return recharge - pmConsumeOf(l, accountId);
+  }
+  // 一键按公式重算所有平台余额并写回 acc.balance（幂等，仅改派生余额字段，不动任何单据），
+  // 供导出/同步/防倒挂校验等依赖 acc.balance 的路径对齐。
+  async function pmRecalcPlatformBalances(cfg) {
+    const l = await getLedger();
+    const ts = nowISO();
+    const accounts = (l.prepaid || []).filter(a => !a.deleted && a.kind === 'account');
+    const changes = [];
+    accounts.forEach(a => {
+      const target = pmBalanceOf(l, a.id);
+      const old = a.balance || 0;
+      if (old !== target) {
+        a.balance = target; a.updatedAt = ts; a.updatedBy = cfg.deviceId;
+        changes.push({ id: a.id, platform: a.platform || '', from: old, to: target });
+      }
+    });
+    if (changes.length) { await saveLedger(l, cfg); await markPending(cfg); }
+    return { changes, total: accounts.length };
+  }
+
+  // ============ v20.5 继承历史流水：平台下归属已删项目的单据重挂到新项目 ============
+  // 场景：删除关联项目P后新建项目Q并关联同一平台A，P时期的历史单据仍带 projectId=P(已删)，
+  //       导致平台A详情看得到全部、新项目Q操作流水却看不到，两侧口径不一致。
+  // 勾选继承后，把这些单据（含派生账本明细与平台余额流水）的 projectId 改为 Q，使两侧完全对齐。
+  // 只改归属字段，不动金额/日期/平台归属，故平台余额公式与账本明细金额均不受影响。
+  function pmInheritableFlows(l, accountId) {
+    const live = new Set((l.projects || []).filter(p => !p.deleted).map(p => p.id));
+    const dead = pid => !!pid && !live.has(pid);
+    const ownDead = x => !x.deleted && x.accountId === accountId && dead(x.projectId);
+    const recharges = (l.recharges || []).filter(ownDead);
+    const consumes = (l.appConsumes || []).filter(ownDead);
+    const sales = (l.appSales || []).filter(ownDead);
+    const incomes = (l.platformIncomes || []).filter(ownDead);
+    const main = [...recharges, ...consumes, ...sales, ...incomes];
+    const linkedIds = new Set();
+    main.forEach(e => { if (e.flowRecordId) linkedIds.add(e.flowRecordId); if (e.txnId) linkedIds.add(e.txnId); if (e.id) linkedIds.add(e.id); });
+    const txns = (l.prepaid || []).filter(t => !t.deleted && t.kind === 'txn' && dead(t.projectId) &&
+      (ownDead(t) || linkedIds.has(t.id) || linkedIds.has(t.sourceId)));
+    const acc = (l.prepaid || []).find(a => a.id === accountId && !a.deleted && a.kind === 'account');
+    const pname = (acc && acc.platform) || '';
+    const recs = (l.records || []).filter(r => !r.deleted && dead(r.projectId) && (
+      linkedIds.has(r.id) || linkedIds.has(r.sourceId) ||
+      (pname && r.accountName === pname && ['recharge', 'platform_income', 'app_sale'].indexOf(r.flowKind) >= 0)
+    ));
+    const business = recharges.length + consumes.length + sales.length + incomes.length;
+    return {
+      recharges: recharges.length, consumes: consumes.length, sales: sales.length, incomes: incomes.length,
+      txns: txns.length, recs: recs.length, business,
+      total: business + txns.length + recs.length
+    };
+  }
+  async function pmInheritOrphanFlows(accountId, targetProjectId, cfg) {
+    const l = await getLedger();
+    const proj = (l.projects || []).find(p => p.id === targetProjectId && !p.deleted);
+    if (!proj) throw new Error('目标项目不存在或已删除');
+    const acc = (l.prepaid || []).find(a => a.id === accountId && !a.deleted && a.kind === 'account');
+    if (!acc) throw new Error('预充值平台不存在或已删除');
+    const live = new Set((l.projects || []).filter(p => !p.deleted).map(p => p.id));
+    const dead = pid => !!pid && !live.has(pid);
+    const ownDead = x => !x.deleted && x.accountId === accountId && dead(x.projectId);
+    const ts = nowISO();
+    const upd = e => { if (e && !e.deleted) { e.projectId = targetProjectId; e.updatedAt = ts; e.updatedBy = cfg.deviceId; } };
+    let n = 0;
+    const main = [];
+    ['recharges', 'appConsumes', 'appSales', 'platformIncomes'].forEach(coll => {
+      (l[coll] || []).filter(ownDead).forEach(e => { upd(e); main.push(e); n++; });
+    });
+    const linkedIds = new Set();
+    main.forEach(e => { if (e.flowRecordId) linkedIds.add(e.flowRecordId); if (e.txnId) linkedIds.add(e.txnId); if (e.id) linkedIds.add(e.id); });
+    (l.prepaid || []).filter(t => !t.deleted && t.kind === 'txn' && dead(t.projectId) &&
+      (ownDead(t) || linkedIds.has(t.id) || linkedIds.has(t.sourceId))
+    ).forEach(t => { upd(t); n++; });
+    const pname = acc.platform || '';
+    (l.records || []).filter(r => !r.deleted && dead(r.projectId) && (
+      linkedIds.has(r.id) || linkedIds.has(r.sourceId) ||
+      (pname && r.accountName === pname && ['recharge', 'platform_income', 'app_sale'].indexOf(r.flowKind) >= 0)
+    )).forEach(r => { upd(r); n++; });
+    if (n > 0) { await saveLedger(l, cfg); await markPending(cfg); }
+    return { changed: n, accountId, targetProjectId };
+  }
+
+  // ============ v20.6 自愈：历史「采购+自用」重复计费修正 ============
+  // 旧版在「记自用」时除写 usage 出库单据外，又额外记了一笔 flowKind='self_use' 的支出流水，
+  // 与采购支出重复计费同一笔成本。这里把这类历史重复支出流水转为 0 元不计费留痕
+  // （保留支出分类、日期、成本金额到 chargeAmount 与备注），幂等、写墓碑随同步传播。
+  // 只处理项目模块生成的 self_use 流水，绝不碰用户手工记账。
+  async function pmDedupeSelfUseCharges(cfg) {
+    const l = await getLedger();
+    const ts = nowISO();
+    const changes = [];
+    (l.records || []).forEach(r => {
+      if (r.deleted || r.flowKind !== 'self_use' || r.sourceModule !== 'project_mgmt') return;
+      if (r.noCharge || !(r.amount > 0)) return;
+      const old = r.amount;
+      r.chargeAmount = old;
+      r.amount = 0;
+      r.noCharge = true;
+      r.note = (r.note || '') + '（成本 ' + (old / 100).toFixed(2) + ' 元已含在采购支出，此处仅留痕不重复计费）';
+      r.updatedAt = ts; r.updatedBy = cfg.deviceId;
+      changes.push({ id: r.id, from: old, to: 0 });
+    });
+    if (changes.length) { await saveLedger(l, cfg); await markPending(cfg); }
+    return { changes, total: changes.length };
+  }
+
+  // v20.7 跨项目成本转嫁核算：以 transfer_out 调拨记录为唯一依据（每笔转出有且仅有一个 toProjectId）。
+  // A 项目转出库存 → 转出成本从 A 扣除；B 项目转入并自用/销售/损耗 → 转入成本计入 B。
+  // 总账仍只保留采购时的一笔真实支出，项目维度按实际消耗方归属，不重复计费、不漏记成本。
+  function pmCostTransferOf(l, projectId) {
+    const usages = (l.usage || []).filter(x => !x.deleted);
+    const sum = arr => arr.reduce((s, x) => s + (x.cost || 0), 0);
+    const transferOut = sum(usages.filter(u => u.usageType === 'transfer_out' && u.projectId === projectId));
+    const transferIn = sum(usages.filter(u => u.usageType === 'transfer_out' && u.toProjectId === projectId));
+    return { transferOut, transferIn, transferNet: transferIn - transferOut };
+  }
+
   function pmProjectMetrics(l, projectId) {
     const platformIds = pmLinkedPlatformIds(l, projectId);
     const linked = platformIds.length > 0;
@@ -1631,24 +2025,26 @@
     const consume = sum(consumes);
     const appSale = sum(appSales);
     const manualIncome = sum(incomes);
-    const purchaseCost = sum(purchases, x => (x.total || 0) + (x.freight || 0));
+    const purchaseGross = sum(purchases, x => (x.total || 0) + (x.freight || 0));
+    const costXfer = pmCostTransferOf(l, projectId);
+    // v20.7 净采购成本 = 本项目原始采购 − 调拨转出 + 调拨转入（成本按实际消耗方归属）
+    const purchaseCost = purchaseGross - costXfer.transferOut + costXfer.transferIn;
     const saleIncome = sum(sales, x => x.income || 0);
     const saleProfit = sum(sales, x => x.profit || 0);
     const selfUseCost = sum(usages.filter(u => u.usageType === 'self_use'), u => u.cost || 0);
     const income = linked ? (appSale - consume) : manualIncome;    // 累计收益 / 收益合计
     const gross = linked ? income : saleProfit;                     // 毛利
-    // v18.1 总投入 = 所有计费项：充值(含手续费) + 采购(含运费) + 采购自用成本；手续费已含在 recharge 内、另单列展示
-    const totalCost = linked ? (recharge + purchaseCost + selfUseCost) : purchaseCost;
+    // v20.6 总投入 = 充值(含手续费) + 净采购(含运费、含跨项目转嫁)。自用成本已包含在采购成本里，不重复计入（自用仅留痕）。
+    const totalCost = linked ? (recharge + purchaseCost) : purchaseCost;
     const totalIncome = linked ? appSale : saleIncome;              // 总收入
     // v18.1 毛利率 = 收益合计 ÷ 总投入（旧版为 ÷ 消耗额，分母改为全部计费项）
     const marginBase = linked ? totalCost : purchaseCost;
     const margin = marginBase > 0 ? gross / marginBase : 0;
     const net = linked ? (appSale - recharge) : (manualIncome - recharge); // 净收益
-    const balance = platformIds.reduce((s, id) => {
-      const a = (l.prepaid || []).find(x => x.id === id && !x.deleted); return s + (a?.balance || 0);
-    }, 0);
+    const balance = platformIds.reduce((s, id) => s + pmBalanceOf(l, id), 0);
     return {
       linked, platformIds, recharge, rechargeFee, consume, appSale, manualIncome,
+      purchaseGross, transferOutCost: costXfer.transferOut, transferInCost: costXfer.transferIn,
       purchaseCost, saleIncome, saleProfit, selfUseCost, income, totalCost, totalIncome,
       gross, margin, net, balance,
       counts: {
@@ -1664,11 +2060,11 @@
     const sum = (arr, f) => arr.reduce((s, x) => s + (f ? (f(x) || 0) : (x.amount || 0)), 0);
     const acc = (l.prepaid || []).find(a => a.id === accountId && !a.deleted && a.kind === 'account');
     const recharge = sum((l.recharges || []).filter(own), x => (x.amount || 0) + (x.fee || 0));
-    const consume = sum((l.appConsumes || []).filter(own));
+    const consume = pmConsumeOf(l, accountId);
     const appSale = sum((l.appSales || []).filter(own));
     const manualIncome = sum((l.platformIncomes || []).filter(own));
     return {
-      balance: acc?.balance || 0, recharge, consume, appSale, manualIncome,
+      balance: pmBalanceOf(l, accountId), recharge, consume, appSale, manualIncome,
       income: appSale - recharge,        // 平台收益合计 = 销售额 − 累计充值
       projectIncome: appSale - consume,  // 项目参考口径 = 销售额 − 消耗额
       counts: {
@@ -1810,55 +2206,251 @@
     return { stat, total };
   }
 
-  // 作废采购单：回退库存并清流水；批次已被消耗则拒绝，避免库存为负
-  async function pmVoidPurchase(id, cfg) {
+  // —— v21.6 采购流水精确定位（替代原来只按 日期+金额 猜流水导致删错/删不掉的 bug）——
+  // 优先按 sourceId === p.id 精确匹配；历史未绑定（sourceId 为空）流水按同日同额有效采购单排位一一对应，不串单。
+  function findPurchaseRecordsIn(l, p) {
+    if (!p) return [];
+    const isPRec = r => r && !r.deleted && (r.sourceType === 'purchase' || r.flowKind === 'purchase');
+    const exact = (l.records || []).filter(r => isPRec(r) && r.sourceId === p.id);
+    if (exact.length) return exact;
+    const unbound = (l.records || []).filter(r => isPRec(r) && !r.sourceId &&
+      r.date === p.date && (r.amount === (p.total || 0) || r.amount === (p.total || 0) + (p.freight || 0)));
+    if (!unbound.length) return [];
+    // 只把「未绑定 sourceId 的有效采购单」与「未绑定流水」按录入先后一一配对，已有专属绑定的采购单不参与抢占
+    const hasBound = x => (l.records || []).some(r => isPRec(r) && r.sourceId === x.id);
+    const sortByCreated = (a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')) || String(a.id).localeCompare(String(b.id));
+    const legacyPeers = (l.purchases || []).filter(x => !x.deleted && x.date === p.date &&
+      (x.total === (p.total || 0) || x.total + (x.freight || 0) === (p.total || 0)) && !hasBound(x)).sort(sortByCreated);
+    unbound.sort(sortByCreated);
+    const idx = legacyPeers.findIndex(x => x.id === p.id);
+    const pick = (idx >= 0 && idx < unbound.length) ? unbound[idx] : unbound[0];
+    return pick ? [pick] : [];
+  }
+
+  function findPurchaseTxnsIn(l, p) {
+    if (!p) return [];
+    const isCTxn = t => t && !t.deleted && t.kind === 'txn' && t.type === 'consume';
+    const exact = (l.prepaid || []).filter(t => isCTxn(t) && (t.sourceId === p.id || t.purchaseId === p.id));
+    if (exact.length) return exact;
+    if (!p.accountId) return [];
+    const cands = (l.prepaid || []).filter(t => isCTxn(t) && !t.sourceId && !t.purchaseId &&
+      t.accountId === p.accountId && t.date === p.date && t.amount === (p.total || 0));
+    return cands.length ? [cands[0]] : [];
+  }
+
+  // 孤儿采购账本流水：带 purchase 标记，但已不被任何未作废采购单认领（典型为历史作废未删干净的残留流水）
+  function pmFindOrphanPurchaseRecords(l) {
+    const claimed = new Set();
+    (l.purchases || []).filter(p => !p.deleted).forEach(p => findPurchaseRecordsIn(l, p).forEach(r => claimed.add(r.id)));
+    return (l.records || []).filter(r => r && !r.deleted && (r.sourceType === 'purchase' || r.flowKind === 'purchase') && !claimed.has(r.id));
+  }
+
+  async function pmCleanOrphanPurchaseRecords(cfg) {
+    const l = await getLedger();
+    const orphans = pmFindOrphanPurchaseRecords(l);
+    if (!orphans.length) return { removed: 0, amountFen: 0 };
+    const ts = nowISO();
+    let amountFen = 0;
+    orphans.forEach(r => { r.deleted = true; r.updatedAt = ts; r.updatedBy = cfg.deviceId; amountFen += (r.amount || 0); });
+    await saveLedger(l, cfg); await markPending(cfg);
+    return { removed: orphans.length, amountFen };
+  }
+
+  // 采购作废影响预览：批次占用、关联出库/自用/销售（新数据按 allocs 精确命中，历史数据按项目/产品候选）、将删流水与退款
+  function pmPurchaseVoidPreview(l, id) {
+    const p = (l.purchases || []).find(x => x.id === id && !x.deleted);
+    if (!p) return null;
+    const allBatches = (l.inventory || []).filter(b => b.purchaseId === id);
+    const batchIds = new Set(allBatches.map(b => b.id));
+    const liveBatches = allBatches.filter(b => !b.deleted);
+    const inQty = liveBatches.reduce((s, b) => s + (b.inQty || 0), 0);
+    const remainQty = liveBatches.reduce((s, b) => s + (b.remainQty || 0), 0);
+    const projName = pid => (l.projects || []).find(x => x.id === pid && !x.deleted)?.name || (pid ? '未知项目' : '未指定项目');
+    const prodName = (l.products || []).find(x => x.id === p.productId && !x.deleted)?.name || '未指定产品';
+    const outsMap = {};
+    (l.usage || []).forEach(t => { if (!t.deleted && t.usageType === 'transfer_out') outsMap[t.id] = t; });
+    const involvesProj = (doc, toPid) => {
+      if (doc.projectId === p.projectId && String(doc.date || '') >= String(p.date || '')) return true;
+      if (Array.isArray(doc.fromProjectIds) && doc.fromProjectIds.includes(p.projectId)) return true;
+      if (Array.isArray(doc.transferOutIds) && doc.transferOutIds.some(tid => outsMap[tid] && outsMap[tid].projectId === p.projectId)) return true;
+      return Object.values(outsMap).some(t => t.projectId === p.projectId && t.toProjectId === toPid && t.productId === doc.productId);
+    };
+    const downstream = [];
+    (l.usage || []).filter(u => !u.deleted && u.usageType !== 'transfer_out' && u.productId === p.productId).forEach(u => {
+      const hasAllocs = Array.isArray(u.allocs) && u.allocs.length > 0;
+      const exact = hasAllocs && u.allocs.some(a => batchIds.has(a.batchId) || (a.purchaseId && a.purchaseId === id));
+      if (exact) downstream.push({ kind: 'usage', id: u.id, key: 'usage:' + u.id, date: u.date, qty: u.qty || 0, cost: u.cost || 0,
+        typeLabel: u.usageType === 'self_use' ? '自用' : (u.usageType === 'loss' ? '损耗' : '出库'),
+        projName: projName(u.projectId), exact: true, selected: true });
+      else if (!hasAllocs && involvesProj(u, u.projectId))
+        downstream.push({ kind: 'usage', id: u.id, key: 'usage:' + u.id, date: u.date, qty: u.qty || 0, cost: u.cost || 0,
+          typeLabel: u.usageType === 'self_use' ? '自用' : (u.usageType === 'loss' ? '损耗' : '出库'),
+          projName: projName(u.projectId), exact: false, selected: true });
+    });
+    (l.sales || []).filter(s => !s.deleted && s.productId === p.productId).forEach(s => {
+      const hasAllocs = Array.isArray(s.allocs) && s.allocs.length > 0;
+      const exact = hasAllocs && s.allocs.some(a => batchIds.has(a.batchId) || (a.purchaseId && a.purchaseId === id));
+      if (exact) downstream.push({ kind: 'sale', id: s.id, key: 'sale:' + s.id, date: s.date, qty: s.qty || 0, cost: s.cost || 0,
+        typeLabel: '销售', projName: projName(s.projectId), exact: true, selected: true });
+      else if (!hasAllocs && involvesProj(s, s.projectId))
+        downstream.push({ kind: 'sale', id: s.id, key: 'sale:' + s.id, date: s.date, qty: s.qty || 0, cost: s.cost || 0,
+          typeLabel: '销售', projName: projName(s.projectId), exact: false, selected: true });
+    });
+    downstream.sort((a, b) => String(a.date).localeCompare(String(b.date)));
+    const recs = findPurchaseRecordsIn(l, p);
+    const txns = findPurchaseTxnsIn(l, p);
+    const payAcc = p.accountId ? (l.prepaid || []).find(a => a.id === p.accountId) : null;
+    const totalLiveStock = (l.inventory || []).filter(b => !b.deleted).reduce((s, b) => s + (b.remainQty || 0), 0);
+    return {
+      purchase: p, billNo: pmPurchaseBillNoOf(l, p), prodName, projName: projName(p.projectId),
+      inQty, remainQty, usedQty: Math.max(0, inQty - remainQty),
+      downstream, exactCount: downstream.filter(d => d.exact).length,
+      recs, recAmountFen: recs.reduce((s, r) => s + (r.amount || 0), 0),
+      txns, payAccName: payAcc ? payAcc.platform || payAcc.name || '预充值平台' : '', txnAmountFen: txns.reduce((s, t) => s + (t.amount || 0), 0),
+      totalLiveStock, targetStockAfter: totalLiveStock - inQty,
+      hasUsage: downstream.length > 0 || inQty !== remainQty
+    };
+  }
+
+  // 作废采购单（v21.6 重写）：
+  //   opts.cascadeKeys：要一并作废的下游单据键数组（['usage:<id>', 'sale:<id>']）。
+  //     不传时默认采用预览中 selected=true 的下游；传 [] 表示用户明确不勾选任何下游（仅删本单及库存）。
+  //   无论批次是否被消耗都允许作废：级联作废勾选的下游单据后，软删本采购全部批次，
+  //   并做「总库存净减少 = 本单入库量」守恒校正（吸收历史无主回退批次差异），精确删除账本支出流水、
+  //   软删平台余额扣款流水并按公式恢复平台余额，全程一次事务落库，删除墓碑同步其他设备。
+  async function pmVoidPurchase(id, cfg, opts) {
     const l = await getLedger();
     const p = (l.purchases || []).find(x => x.id === id && !x.deleted);
     if (!p) throw new Error('采购单不存在或已作废');
-    const batches = (l.inventory || []).filter(b => !b.deleted && b.purchaseId === id);
-    if (batches.some(b => (b.inQty || 0) !== (b.remainQty || 0))) throw new Error('该采购批次已被出库/销售消耗，不能作废（避免库存错乱）');
-    batches.forEach(b => { b.deleted = true; b.updatedAt = nowISO(); b.updatedBy = cfg.deviceId; });
-    if (p.payType === 'balance' && p.accountId) {
-      const acc = (l.prepaid || []).find(a => a.id === p.accountId && !a.deleted);
-      if (acc) { acc.balance = (acc.balance || 0) + (p.total || 0); acc.updatedAt = nowISO(); acc.updatedBy = cfg.deviceId; }
-      const txn = (l.prepaid || []).find(t => !t.deleted && t.kind === 'txn' && t.accountId === p.accountId && t.type === 'consume' && t.date === p.date && t.amount === (p.total || 0));
-      if (txn) { txn.deleted = true; txn.updatedAt = nowISO(); }
+    const o = opts || {};
+    const ts = nowISO(), uid = cfg.deviceId;
+    const pv = pmPurchaseVoidPreview(l, id);
+    const cascadeKeys = Array.isArray(o.cascadeKeys) ? o.cascadeKeys : pv.downstream.filter(d => d.selected && d.exact).map(d => d.key);
+
+    // 1) 库存守恒基准：作废前全库可用库存与本单批次入库总量
+    const stockBefore = (l.inventory || []).filter(b => !b.deleted).reduce((s, b) => s + (b.remainQty || 0), 0);
+    const preBatchIds = new Set((l.inventory || []).map(b => b.id));
+    const inQtyTotal = (l.inventory || []).filter(b => !b.deleted && b.purchaseId === id).reduce((s, b) => s + (b.inQty || 0), 0);
+
+    // 2) 级联作废勾选的下游单据（内联操作同一 l，不重复读写库）
+    let voidedUsage = 0, voidedSales = 0;
+    cascadeKeys.forEach(key => {
+      const i = key.indexOf(':'); const kind = key.slice(0, i), kid = key.slice(i + 1);
+      if (kind === 'usage') {
+        const u = (l.usage || []).find(x => x.id === kid && !x.deleted && x.usageType !== 'transfer_out');
+        if (u) { voidUsageInLedger(l, u, ts, cfg); voidedUsage++; }
+      } else if (kind === 'sale') {
+        const s = (l.sales || []).find(x => x.id === kid && !x.deleted);
+        if (s) { voidSaleInLedger(l, s, cfg); voidedSales++; }
+      }
+    });
+
+    // 3) 软删本采购单全部未删批次（库存直接扣除剩余量，不再产生新无主批次）
+    (l.inventory || []).filter(b => !b.deleted && b.purchaseId === id).forEach(b => {
+      b.deleted = true; b.updatedAt = ts; b.updatedBy = uid;
+    });
+
+    // 4) 库存守恒校正：实际比目标多出的部分 = stockAfter - (stockBefore - inQtyTotal)。
+    //    只回收本次新产生的回退批次（默认），可选同时清理历史无主回退批次（cleanOrphanFallback）。
+    //    若级联作废了跨批次出库把货退回了其他未删采购批次，属于正常退回，目标库存已相应提高，不会误扣其他批次。
+    const stockAfter = (l.inventory || []).filter(b => !b.deleted).reduce((s, b) => s + (b.remainQty || 0), 0);
+    let excess = stockAfter - (stockBefore - inQtyTotal);
+    if (excess > 0) {
+      let pool = (l.inventory || []).filter(b => !b.deleted && !preBatchIds.has(b.id) && (b.remainQty || 0) > 0);
+      if (o.cleanOrphanFallback) {
+        const orphanFb = (l.inventory || []).filter(b => !b.deleted && preBatchIds.has(b.id) && !b.purchaseId &&
+          /回退/.test(b.note || '') && (b.remainQty || 0) > 0);
+        pool = pool.concat(orphanFb.filter(x => pool.every(y => y.id !== x.id)));
+      }
+      // 仅回收本采购单相关的回退批次（本单批次或本产品的回退批次），绝不碰其他无关产品批次
+      pool = pool.filter(b => b.productId === p.productId);
+      pool.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+      for (const b of pool) {
+        if (excess <= 0) break;
+        const take = Math.min(b.remainQty, excess);
+        b.remainQty -= take; excess -= take; b.updatedAt = ts; b.updatedBy = uid;
+        if (b.remainQty === 0 && b.inQty > 0) { b.deleted = true; b.updatedAt = ts; b.updatedBy = uid; }
+      }
     }
-    p.deleted = true; p.updatedAt = nowISO(); p.updatedBy = cfg.deviceId;
-    const rec = (l.records || []).find(r => !r.deleted && r.flowKind === 'purchase' && r.date === p.date && r.amount === (p.total || 0));
-    if (rec) { rec.deleted = true; rec.updatedAt = nowISO(); rec.updatedBy = cfg.deviceId; }
+
+    // 5) 平台余额支付：软删关联的余额扣款流水（含 sourceId 精确绑定与历史回退），按权威公式恢复平台余额
+    const txns = findPurchaseTxnsIn(l, p);
+    txns.forEach(t => { t.deleted = true; t.updatedAt = ts; t.updatedBy = uid; });
+    let balanceRestoredFen = 0;
+    if (p.payType === 'balance' || txns.length) {
+      const accIds = new Set(txns.map(t => t.accountId).concat(p.accountId ? [p.accountId] : []));
+      accIds.forEach(aid => {
+        const acc = (l.prepaid || []).find(a => a.id === aid && !a.deleted && a.kind === 'account');
+        if (acc) { acc.balance = pmBalanceOf(l, aid); acc.updatedAt = ts; acc.updatedBy = uid; }
+      });
+      balanceRestoredFen = txns.reduce((s, t) => s + (t.amount || 0), 0);
+    }
+
+    // 6) 软删采购单关联的账本支出流水（优先 sourceId 精确绑定，兼容历史未绑定排位配对）
+    const recs = findPurchaseRecordsIn(l, p);
+    recs.forEach(r => { r.deleted = true; r.updatedAt = ts; r.updatedBy = uid; });
+
+    p.deleted = true; p.updatedAt = ts; p.updatedBy = uid;
     await saveLedger(l, cfg); await markPending(cfg);
-    return { ok: true };
+    return { ok: true, removedRecords: recs.length, removedTxns: txns.length, balanceRestoredFen, voidedUsage, voidedSales };
   }
 
   // 作废出库：回退库存并清流水；不动历史批次，改为新建一个回退批次
+  // v20.7 跨项目回退归属还原：优先按 usage.transferOutIds 精确找到对应「调拨出库」，
+  // 把回退批次按来源项目分别归还（原 A 的货回 A、自有货回自己），同步软删这些调拨记录，
+  // 使成本转嫁与库存归属一起回滚；兼容无 transferOutIds 的历史数据（按产品/日期/目标项目匹配）。
+  function voidUsageInLedger(l, u, ts, cfg) {
+    const qty = u.qty || 0;
+    const outs = (Array.isArray(u.transferOutIds) && u.transferOutIds.length)
+      ? (l.usage || []).filter(t => !t.deleted && u.transferOutIds.indexOf(t.id) >= 0)
+      : (Array.isArray(u.fromProjectIds) && u.fromProjectIds.length)
+        ? (l.usage || []).filter(t => !t.deleted && t.usageType === 'transfer_out' &&
+            t.toProjectId === u.projectId && t.productId === u.productId && t.date === u.date)
+        : [];
+    const backRows = [];
+    let remainQty = qty, remainCost = u.cost || 0;
+    outs.forEach(t => {
+      const q = Math.min(remainQty, t.qty || 0);
+      if (q <= 0) return;
+      backRows.push({ projectId: t.projectId || '', qty: q, cost: t.cost || 0 });
+      remainQty -= q; remainCost -= (t.cost || 0);
+    });
+    if (remainQty > 0) {
+      const fallbackPid = (Array.isArray(u.fromProjectIds) && u.fromProjectIds[0]) || u.projectId || '';
+      backRows.push({ projectId: fallbackPid, qty: remainQty, cost: Math.max(0, remainCost) });
+    }
+    (l.inventory = l.inventory || []);
+    if (!restoreStockByAllocs(l, u, ts, cfg, '作废出库回退')) {
+      backRows.forEach(row => {
+        if (row.qty <= 0) return;
+        const uc = row.qty > 0 ? Math.round(row.cost / row.qty) : 0;
+        l.inventory.push(Object.assign(baseEntity({}, cfg), {
+          productId: u.productId, projectId: row.projectId, purchaseId: '',
+          inQty: row.qty, remainQty: row.qty, unitCost: uc,
+          inDate: u.date || ts.slice(0, 10), unitFixed: true, note: '作废出库回退'
+        }));
+      });
+    }
+    outs.forEach(t => { t.deleted = true; t.updatedAt = ts; t.updatedBy = cfg.deviceId; });
+    u.deleted = true; u.updatedAt = ts; u.updatedBy = cfg.deviceId;
+    if (u.usageType === 'self_use') {
+      // v20.6 留痕流水按 sourceId=usage.id 精确匹配；兼容历史以 productId 为 sourceId 的旧流水
+      const rec = (l.records || []).find(r => !r.deleted && r.flowKind === 'self_use' &&
+        (r.sourceId === u.id || (r.date === u.date && r.sourceId === u.productId && (r.amount === (u.cost || 0) || r.chargeAmount === (u.cost || 0)))));
+      if (rec) { rec.deleted = true; rec.updatedAt = ts; rec.updatedBy = cfg.deviceId; }
+    }
+  }
+
   async function pmVoidUsage(id, cfg) {
     const l = await getLedger();
     const u = (l.usage || []).find(x => x.id === id && !x.deleted);
     if (!u) throw new Error('出库记录不存在或已作废');
-    const qty = u.qty || 0;
-    const unitCost = qty > 0 ? Math.round((u.cost || 0) / qty) : 0;
-    (l.inventory = l.inventory || []).push(Object.assign(baseEntity({}, cfg), {
-      productId: u.productId, projectId: u.projectId || '', purchaseId: '',
-      inQty: qty, remainQty: qty, unitCost,
-      inDate: u.date || nowISO().slice(0, 10), unitFixed: true, note: '作废出库回退'
-    }));
-    if (Array.isArray(u.fromProjectIds) && u.fromProjectIds.length) {
-      (l.usage || []).forEach(t => {
-        if (!t.deleted && t.usageType === 'transfer_out' && t.toProjectId === u.projectId &&
-          t.productId === u.productId && t.date === u.date) { t.deleted = true; t.updatedAt = nowISO(); }
-      });
-    }
-    u.deleted = true; u.updatedAt = nowISO(); u.updatedBy = cfg.deviceId;
-    if (u.usageType === 'self_use') {
-      const rec = (l.records || []).find(r => !r.deleted && r.flowKind === 'self_use' && r.date === u.date && r.sourceId === u.productId && r.amount === (u.cost || 0));
-      if (rec) { rec.deleted = true; rec.updatedAt = nowISO(); }
-    }
+    voidUsageInLedger(l, u, nowISO(), cfg);
     await saveLedger(l, cfg); await markPending(cfg);
     return { ok: true };
   }
 
-  // 编辑采购单：批次未消耗可改数量/金额并同步库存与流水；已消耗只允许改供应商/备注/日期
+  // 编辑采购单：批次未消耗可改数量/金额并同步库存与流水（v21.6 用改前快照定位流水，按 ID 优先精确更新）
   async function pmEditPurchase(id, patch, cfg) {
     const l = await getLedger();
     const p = (l.purchases || []).find(x => x.id === id && !x.deleted);
@@ -1868,7 +2460,8 @@
     const wantQty = patch.qty != null ? Math.max(0, Number(patch.qty) || 0) : p.qty;
     const wantTotal = patch.total != null ? fen(patch.total) : p.total;
     const moneyChanged = wantQty !== p.qty || wantTotal !== p.total || (patch.freight != null && fen(patch.freight) !== p.freight);
-    if (locked && moneyChanged) throw new Error('该批次已被消耗，数量/金额不可改；只能改供应商/备注/日期。如需调整请先作废未被消耗部分或重新录入');
+    if (locked && moneyChanged) throw new Error('该批次已被出库/销售消耗，数量与金额锁定（避免库存错乱）。如需整张调整，可先点「作废」（可连同关联出库一起作废）后重新录入');
+    const prevSnap = Object.assign({}, p);
     const freight = patch.freight != null ? fen(patch.freight) : p.freight;
     const inCost = wantTotal + (l.pmConfig && l.pmConfig.freightInCost !== false ? freight : 0);
     const unitCost = wantQty > 0 ? Math.round(inCost / wantQty) : 0;
@@ -1879,9 +2472,23 @@
       updatedAt: nowISO(), updatedBy: cfg.deviceId
     });
     if (!locked && batches.length) {
-      batches.forEach(b => { b.inQty = wantQty; b.remainQty = wantQty; b.unitCost = unitCost; b.inDate = p.date; b.updatedAt = nowISO(); });
-      const rec = (l.records || []).find(r => !r.deleted && r.flowKind === 'purchase' && r.date === p.date && r.amount === (p.total || 0));
-      if (rec && moneyChanged) { rec.amount = wantTotal; rec.date = p.date; rec.updatedAt = nowISO(); }
+      const ts = nowISO();
+      batches.forEach(b => { b.inQty = wantQty; b.remainQty = wantQty; b.unitCost = unitCost; b.inDate = p.date; b.updatedAt = ts; b.updatedBy = cfg.deviceId; });
+      // 先按改前快照/ID 定位原流水，再写入新日期与新金额（修复原来先改 p.total 再按新金额找旧流水找不到的 bug）
+      const recs = findPurchaseRecordsIn(l, prevSnap);
+      if (!recs.length) recs.push(...findPurchaseRecordsIn(l, p));
+      const uniq = [...new Set(recs.map(r => r.id))].map(rid => recs.find(r => r.id === rid));
+      uniq.forEach(rec => {
+        rec.amount = wantTotal; rec.date = p.date; rec.sourceId = p.id; rec.sourceType = 'purchase'; rec.flowKind = 'purchase';
+        rec.updatedAt = ts; rec.updatedBy = cfg.deviceId;
+      });
+      // 同步平台余额扣款流水与平台余额（公式自动重算）
+      const txns = findPurchaseTxnsIn(l, prevSnap);
+      txns.forEach(t => { t.amount = wantTotal; t.date = p.date; t.sourceId = p.id; t.purchaseId = p.id; t.updatedAt = ts; t.updatedBy = cfg.deviceId; });
+      if (txns.length && p.accountId) {
+        const acc = (l.prepaid || []).find(a => a.id === p.accountId && !a.deleted);
+        if (acc) { acc.balance = pmBalanceOf(l, acc.id); acc.updatedAt = ts; acc.updatedBy = cfg.deviceId; }
+      }
     }
     await saveLedger(l, cfg); await markPending(cfg);
     return { ok: true };
@@ -1897,7 +2504,8 @@
     if (patch.note !== undefined) u.note = String(patch.note).trim();
     u.updatedAt = nowISO(); u.updatedBy = cfg.deviceId;
     if (u.usageType === 'self_use') {
-      const rec = (l.records || []).find(r => !r.deleted && r.flowKind === 'self_use' && r.date === u.date && r.sourceId === u.productId && r.amount === (u.cost || 0));
+      const rec = (l.records || []).find(r => !r.deleted && r.flowKind === 'self_use' &&
+        (r.sourceId === u.id || (r.date === u.date && r.sourceId === u.productId && (r.amount === (u.cost || 0) || r.chargeAmount === (u.cost || 0)))));
       if (rec) { rec.date = u.date; if (patch.expenseCategory !== undefined) rec.category = u.expenseCategory || rec.category; rec.updatedAt = nowISO(); }
     }
     await saveLedger(l, cfg); await markPending(cfg);
@@ -2031,11 +2639,21 @@
     await saveLedger(l, cfg); await markPending(cfg);
   }
   async function setCategories(cats, cfg) {
-    const l = await getLedger(); l.categories = cats;
+    const l = await getLedger();
+    const prev = l.categories || { expense: [], income: [] };
+    l.categoryAddedAt = l.categoryAddedAt || {};
+    // 只给本次真正新增的分类打时间戳，且保证晚于可能的旧墓碑 → 重新添加能压过删除
+    ['expense', 'income'].forEach(type => {
+      const before = prev[type] || [], after = (cats && cats[type]) || [];
+      after.forEach(n => { if (before.indexOf(n) < 0) l.categoryAddedAt[catKey(type, n)] = catAddStamp(l, type, n); });
+    });
+    l.categories = cats;
     await saveLedger(l, cfg); await markPending(cfg);
+    return l.categories;
   }
   // 删除一个分类。policy: 'keep' 保留历史记录的分类名（仍可按此分类查询）；
   // 'reclassify' 把使用该分类的记录改为「其他」。返回受影响记录数。
+  // v21.1：写删除墓碑，让删除能跨设备传播且不被其他设备的旧列表并集复活。
   async function deleteCategory(type, name, policy, cfg) {
     const l = await getLedger();
     const list = (l.categories && l.categories[type]) || [];
@@ -2051,7 +2669,10 @@
         }
       });
     }
+    const delAt = catDelStamp(l, type, name);
     l.categories[type] = list.filter(c => c !== name);
+    l.categoryTombstones = (l.categoryTombstones || []).filter(t => !(t && t.type === type && t.name === name));
+    l.categoryTombstones.push({ type, name, deletedAt: delAt });
     await saveLedger(l, cfg); await markPending(cfg);
     return affected;
   }
@@ -2096,12 +2717,12 @@
       'records', 'accounts', 'liabilities', 'loans', 'goldTrades',
       'projects', 'products', 'prepaid', 'purchases', 'inventory', 'usage', 'sales', 'pmRules',
       'appConsumes', 'appSales', 'projectItems', 'recharges', 'platformIncomes',
-      'installments', 'rateHistories', 'installmentOverrides'
+      'installments', 'rateHistories', 'installmentOverrides', 'salaryRecords', 'salaryTemplates'
     ],
     meta: [
-      'displayName', 'categories', 'budgets', 'devices', 'splitPeople', 'feeRate',
+      'displayName', 'categories', 'categoryTombstones', 'categoryAddedAt', 'budgets', 'devices', 'splitPeople', 'feeRate',
       'paymentMethods', 'lastPaymentMethod', 'paymentMethodTombstones', 'paymentMethodAddedAt',
-      'catMeta', 'quickAmounts', 'p2pSource', 'goldPrice', 'pmSeeded', 'pmConfig', 'installParams'
+      'catMeta', 'quickAmounts', 'p2pSource', 'goldPrice', 'pmSeeded', 'pmConfig', 'installParams', 'savingsPlan'
     ],
     qzbTopLevels: ['records', 'accounts', 'liabilities', 'loans', 'goldTrades']
   };
@@ -2114,10 +2735,11 @@
   // —— 贷款台账 CRUD ——
   async function addInstallment(input, cfg) {
     const l = await getLedger();
+    const principalFen = fen(input.principal);
     const ent = Object.assign(baseEntity(input, cfg), {
       name: (input.name || '未命名贷款').trim(),
       type: input.type || '房贷',
-      principal: fen(input.principal),                  // 元→分
+      principal: principalFen,                          // 元→分
       startDate: input.startDate || nowISO().slice(0, 10),
       periods: Math.max(1, Math.round(Number(input.periods) || 1)),
       method: input.method === 'equal_principal' ? 'equal_principal' : 'equal_payment',
@@ -2127,9 +2749,52 @@
       payAccountId: input.payAccountId || '',
       note: (input.note || '').trim()
     });
+    // v20.1 负债联动：贷款必定对应一个负债科目（余额=本金），随每期本金自动冲减。
+    // 用户指定且该负债仍存在 → 直接以它承载本贷款（余额重置为本金）；
+    // 否则自动新建并回填 ent.liabilityAccountId。
+    let liab = ent.liabilityAccountId ? (l.liabilities || []).find(a => a.id === ent.liabilityAccountId && !a.deleted) : null;
+    if (liab) {
+      liab.balance = principalFen;
+      liab.type = 'loan';
+      liab.updatedAt = nowISO(); liab.updatedBy = cfg.deviceId;
+    } else {
+      liab = Object.assign(baseEntity({}, cfg), {
+        name: `${ent.type}·${ent.name}（本金）`,
+        type: 'loan', balance: principalFen,
+        note: '分期贷款自动生成，每期本金自动冲减；对应摊还计划',
+        autoFromInstallment: ent.id
+      });
+      (l.liabilities = l.liabilities || []).push(liab);
+      ent.liabilityAccountId = liab.id;
+    }
     l.installments.push(ent);
     await saveLedger(l, cfg); await markPending(cfg);
     return ent;
+  }
+
+  // v20.1 负债联动补齐：为历史贷款（无有效负债科目者）补建负债，余额=本金−已入账本金。
+  // 只新建缺失项，不改动用户已有负债科目的余额，避免影响已录入数据。
+  async function ensureInstallmentLiabilities(cfg) {
+    const l = await getLedger();
+    let changed = false;
+    (l.installments || []).filter(x => !x.deleted).forEach(loan => {
+      const liab = (l.liabilities || []).find(a => a.id === loan.liabilityAccountId && !a.deleted);
+      if (liab) return; // 已有有效负债科目 → 用户数据优先，不碰
+      const bookedPrincipal = (l.records || []).filter(r => r && !r.deleted && r.sourceType === 'installment' && r.sourceId === loan.id)
+        .reduce((s, r) => s + (r.principalPart || 0), 0);
+      const remain = Math.max(0, (loan.principal || 0) - bookedPrincipal);
+      const ent = Object.assign(baseEntity({}, cfg), {
+        name: `${loan.type || '贷款'}·${loan.name}（本金）`,
+        type: 'loan', balance: remain,
+        note: '分期贷款自动补建，每期本金自动冲减',
+        autoFromInstallment: loan.id
+      });
+      (l.liabilities = l.liabilities || []).push(ent);
+      loan.liabilityAccountId = ent.id;
+      changed = true;
+    });
+    if (changed) { await saveLedger(l, cfg); await markPending(cfg); }
+    return changed;
   }
   async function updateInstallment(id, patch, cfg) {
     const l = await getLedger();
@@ -2141,15 +2806,89 @@
     await saveLedger(l, cfg); await markPending(cfg);
     return merged;
   }
-  async function deleteInstallment(id, cfg) {
+  // v21.5 删除分期影响预览（纯函数）：列出该分期已生成的还贷款明细、还款账户扣款、自动/原有关联负债科目
+  function installmentDeletePreview(l, id) {
+    const loan = ((l && l.installments) || []).find(x => x.id === id) || null;
+    const recs = ((l && l.records) || []).filter(r => r && !r.deleted && r.sourceId === id &&
+      (r.sourceType === 'installment' || r.flowKind === 'installment'));
+    const amountFen = recs.filter(r => r.type !== 'income').reduce((s, r) => s + (r.amount || 0), 0);
+    const principalFen = recs.reduce((s, r) => s + (r.principalPart || 0), 0);
+    const interestFen = recs.reduce((s, r) => s + (r.interestPart || 0), 0);
+    const accMap = {};
+    recs.filter(r => r.type !== 'income').forEach(r => {
+      const aid = r.accountId || (loan && loan.payAccountId) || '';
+      if (aid) accMap[aid] = (accMap[aid] || 0) + (r.amount || 0);
+    });
+    const accounts = Object.keys(accMap).map(aid => {
+      const a = (l.accounts || []).find(x => x.id === aid);
+      return { id: aid, name: a ? a.name : '原还款账户', refundFen: accMap[aid], exists: !!(a && !a.deleted) };
+    });
+    const liabilities = (l.liabilities || []).filter(x => !x.deleted &&
+      (x.autoFromInstallment === id || (loan && x.id === loan.liabilityAccountId)));
+    const autoLiabs = liabilities.filter(x => x.autoFromInstallment === id);
+    const sharedLiabs = liabilities.filter(x => x.autoFromInstallment !== id);
+    const rateCount = (l.rateHistories || []).filter(r => !r.deleted && r.loanId === id).length;
+    const overrideCount = (l.installmentOverrides || []).filter(r => !r.deleted && r.loanId === id).length;
+    return {
+      loan, recordsCount: recs.length, amountFen, principalFen, interestFen,
+      accounts, autoLiabs, sharedLiabs, rateCount, overrideCount,
+      refundTotalFen: accounts.filter(a => a.exists).reduce((s, a) => s + a.refundFen, 0),
+      hasGenerated: recs.length > 0 || autoLiabs.length > 0 || overrideCount > 0
+    };
+  }
+
+  // v21.5 deleteInstallment(id, cfg, opts)：
+  //   不传 opts（或 removeGenerated:false）→ 保持原行为：仅软删分期/利率段/覆盖，保留已录账本明细。
+  //   opts.removeGenerated === true → 连同该分期自动生成的还贷款账本明细一起软删（墓碑同步其他设备）；
+  //     opts.restoreAccounts !== false（默认 true）：把当期扣掉的还款账户余额退回；
+  //     opts.removeAutoLiability !== false（默认 true）：软删分期自动创建的负债科目（autoFromInstallment===id）；
+  //     opts.restoreLiability !== false（默认 true）：对用户原有关联负债科目，把已冲减的本金加回（未删的自动负债同理）。
+  async function deleteInstallment(id, cfg, opts) {
     const l = await getLedger();
     const e = (l.installments || []).find(x => x.id === id);
-    if (!e) return;
-    e.deleted = true; e.updatedAt = nowISO(); e.updatedBy = cfg.deviceId;
-    // 关联利率/状态覆盖一并软删（不碰账本明细，已录流水保留）
-    (l.rateHistories || []).filter(r => r.loanId === id).forEach(r => { r.deleted = true; r.updatedAt = e.updatedAt; });
-    (l.installmentOverrides || []).filter(r => r.loanId === id).forEach(r => { r.deleted = true; r.updatedAt = e.updatedAt; });
+    if (!e) return null;
+    const o = opts || {};
+    const now = nowISO(), uid = cfg && cfg.deviceId;
+    const pv = installmentDeletePreview(l, id);
+    const summary = { removedRecords: 0, restoredAccountAmount: 0, removedLiabilities: 0, restoredLiabilityAmount: 0, keptRecords: 0 };
+
+    e.deleted = true; e.updatedAt = now; e.updatedBy = uid;
+    // 关联利率/状态覆盖一并软删
+    (l.rateHistories || []).filter(r => r.loanId === id).forEach(r => { r.deleted = true; r.updatedAt = now; r.updatedBy = uid; });
+    (l.installmentOverrides || []).filter(r => r.loanId === id).forEach(r => { r.deleted = true; r.updatedAt = now; r.updatedBy = uid; });
+
+    if (o.removeGenerated) {
+      const restoreAcc = o.restoreAccounts !== false;
+      const restoreLiab = o.restoreLiability !== false;
+      const rmAutoLiab = o.removeAutoLiability !== false;
+      (l.records || []).forEach(r => {
+        if (!r || r.deleted || r.sourceId !== id || (r.sourceType !== 'installment' && r.flowKind !== 'installment')) return;
+        if (restoreAcc && r.type !== 'income') {
+          const aid = r.accountId || e.payAccountId;
+          const acc = aid ? (l.accounts || []).find(a => a.id === aid && !a.deleted) : null;
+          if (acc) { acc.balance = (acc.balance || 0) + (r.amount || 0); acc.updatedAt = now; acc.updatedBy = uid; summary.restoredAccountAmount += (r.amount || 0); }
+        }
+        r.deleted = true; r.updatedAt = now; r.updatedBy = uid;
+        summary.removedRecords++;
+      });
+      // 自动创建的负债科目：整个删除则无需恢复余额；选择保留则恢复已冲减本金
+      (l.liabilities || []).forEach(li => {
+        if (li.deleted) return;
+        const isAuto = li.autoFromInstallment === id;
+        const isLinked = li.id === e.liabilityAccountId;
+        if (!isAuto && !isLinked) return;
+        if (isAuto && rmAutoLiab) {
+          li.deleted = true; li.updatedAt = now; li.updatedBy = uid; summary.removedLiabilities++;
+        } else if (restoreLiab) {
+          li.balance = (li.balance || 0) + pv.principalFen;
+          li.updatedAt = now; li.updatedBy = uid; summary.restoredLiabilityAmount += pv.principalFen;
+        }
+      });
+    } else {
+      summary.keptRecords = pv.recordsCount;
+    }
     await saveLedger(l, cfg); await markPending(cfg);
+    return summary;
   }
   async function setRateHistory(loanId, segments, cfg) {
     const l = await getLedger();
@@ -2181,6 +2920,643 @@
     l.installParams = Object.assign(defaultInstallParams(), l.installParams || {}, patch || {});
     await saveLedger(l, cfg); await markPending(cfg);
     return l.installParams;
+  }
+
+  // ================= v21.3 薪资独立记录（每月金额不同 + 组成明细 + 补税/退税）=================
+  // 金额单位：元（与 savingsPlan 一致；区别于 records 的「分」）。独立保存，不自动生成账本明细，零改动已录入数据。
+  // 明细 dir：plus=应发（基本工资/绩效/补贴等）、minus=扣缴（社保/公积金/个税等）、
+  //          tax_refund=退税（加回实发）、tax_back=补税（扣减实发）。
+  const SALARY_DIRS = ['plus', 'minus', 'tax_refund', 'tax_back'];
+  const SALARY_ITEM_TEMPLATES = [
+    { name: '基本工资', amount: 0, dir: 'plus' }, { name: '绩效奖金', amount: 0, dir: 'plus' },
+    { name: '补贴', amount: 0, dir: 'plus' }, { name: '加班费', amount: 0, dir: 'plus' },
+    { name: '社保', amount: 0, dir: 'minus' }, { name: '公积金', amount: 0, dir: 'minus' },
+    { name: '个税', amount: 0, dir: 'minus' }, { name: '补税', amount: 0, dir: 'tax_back' },
+    { name: '退税', amount: 0, dir: 'tax_refund' }, { name: '其他扣款', amount: 0, dir: 'minus' }
+  ];
+  const SALARY_DIR_NAMES = { plus: '应发', minus: '扣缴', tax_refund: '退税', tax_back: '补税' };
+  function normSalaryItems(items) {
+    if (!Array.isArray(items)) return [];
+    return items.map(x => ({
+      name: String((x && x.name) || '').trim(),
+      amount: Math.round(((Number(x && x.amount) || 0) + Number.EPSILON) * 100) / 100,
+      dir: SALARY_DIRS.indexOf(x && x.dir) >= 0 ? x.dir : 'plus'
+    })).filter(x => x.name || x.amount);
+  }
+  function salarySummary(rec) {
+    const items = normSalaryItems(rec && rec.items);
+    const sum = dir => Math.round((items.filter(i => i.dir === dir).reduce((s, i) => s + i.amount, 0) + Number.EPSILON) * 100) / 100;
+    const gross = sum('plus'), deduction = sum('minus'), taxRefund = sum('tax_refund'), taxBack = sum('tax_back');
+    const net = Math.round((gross - deduction + taxRefund - taxBack + Number.EPSILON) * 100) / 100;
+    return { items, gross, deduction, taxRefund, taxBack, taxNet: Math.round((taxRefund - taxBack + Number.EPSILON) * 100) / 100, net };
+  }
+  // v21.7 总金额自动找平：按实发(net)或应发(gross)口径，把未对应明细的差额自动记入「其他部分」
+  const SALARY_OTHER_NAME = '其他部分';
+  const _salR2 = n => Math.round((n + Number.EPSILON) * 100) / 100;
+  function salaryTotalHasVal(totalAmount) {
+    return totalAmount !== '' && totalAmount !== null && totalAmount !== undefined && isFinite(Number(totalAmount));
+  }
+  function salaryTotalDiff(items, totalAmount, totalMode) {
+    const mode = totalMode === 'gross' ? 'gross' : 'net';
+    if (!salaryTotalHasVal(totalAmount)) return { hasTotal: false, mode, total: 0, base: 0, diff: 0, dir: 'plus', amount: 0 };
+    const total = _salR2(Number(totalAmount));
+    // 「其他部分」本身就是找平桶：计算基数时先剔除，保证重复计算/重复保存幂等（绝不把上次补差再累加）
+    const keep = normSalaryItems(items).filter(i => i.name !== SALARY_OTHER_NAME);
+    const s = salarySummary({ items: keep });
+    const base = mode === 'gross' ? s.gross : s.net;
+    const diff = _salR2(total - base);
+    // 实发口径负差额用「扣缴」冲减实发；应发口径必须用「应发」负金额冲减（minus 只进扣缴，不影响 gross）
+    const dir = mode === 'gross' ? 'plus' : (diff < 0 ? 'minus' : 'plus');
+    const itemAmount = mode === 'gross' ? diff : Math.abs(diff);
+    return { hasTotal: true, mode, total, base, diff, dir, itemAmount, amount: Math.abs(diff) };
+  }
+  function applySalaryTotal(items, totalAmount, totalMode) {
+    const d = salaryTotalDiff(items, totalAmount, totalMode);
+    const keep = normSalaryItems(items).filter(i => i.name !== SALARY_OTHER_NAME);
+    if (!d.hasTotal) return normSalaryItems(items);
+    if (Math.abs(d.diff) >= 0.005) keep.push({ name: SALARY_OTHER_NAME, amount: d.itemAmount, dir: d.dir });
+    return normSalaryItems(keep);
+  }
+  function salaryRecordsOf(l) {
+    return ((l && l.salaryRecords) || []).filter(r => !r.deleted)
+      .sort((a, b) => String(b.month || '').localeCompare(String(a.month || '')) || String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+  }
+  function salaryMonthlyAverages(l, months) {
+    const n = Math.max(1, Math.min(24, Number(months) || 6));
+    const list = salaryRecordsOf(l);
+    const latest = list.length ? salarySummary(list[0]).net : 0;
+    const active = list.filter(r => salarySummary(r).net > 0).slice(0, n);
+    const avg = active.length ? Math.round((active.reduce((s, r) => s + salarySummary(r).net, 0) / active.length + Number.EPSILON) * 100) / 100 : 0;
+    return {
+      count: list.length, latest, avg, sampleMonths: active.length, items: list,
+      source: active.length > 1 ? `薪资记录（近 ${active.length} 个月实发均）` : (active.length === 1 ? '薪资记录（最近 1 个月实发）' : '')
+    };
+  }
+  async function saveSalaryRecord(input, cfg) {
+    const l = await getLedger();
+    const p = input || {};
+    const month = String(p.month || (p.payDate || '').slice(0, 7) || todayStr().slice(0, 7)).slice(0, 7);
+    const totalMode = p.totalMode === 'gross' ? 'gross' : 'net';
+    const hasTotal = salaryTotalHasVal(p.totalAmount);
+    const items = applySalaryTotal(p.items, hasTotal ? Number(p.totalAmount) : '', totalMode);
+    if (!items.length) throw new Error('薪资组成明细不能为空');
+    const s = salarySummary({ items });
+    const arr = Array.isArray(l.salaryRecords) ? l.salaryRecords.slice() : [];
+    const id = p.id || ('sal_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6));
+    const idx = arr.findIndex(x => x.id === id);
+    const rec = {
+      id, month, payDate: String(p.payDate || ''), items: s.items,
+      totalAmount: hasTotal ? _salR2(Number(p.totalAmount)) : null, totalMode: hasTotal ? totalMode : '',
+      gross: s.gross, deduction: s.deduction, taxRefund: s.taxRefund, taxBack: s.taxBack, taxNet: s.taxNet, net: s.net,
+      note: String(p.note || ''), createdAt: (idx >= 0 && arr[idx].createdAt) || todayStr(),
+      updatedAt: nowISO(), updatedBy: cfg && cfg.deviceId, deleted: false
+    };
+    if (idx >= 0) arr[idx] = rec; else arr.push(rec);
+    l.salaryRecords = arr;
+    await saveLedger(l, cfg); await markPending(cfg);
+    return rec;
+  }
+  async function deleteSalaryRecord(id, cfg) {
+    const l = await getLedger();
+    const e = (l.salaryRecords || []).find(x => x.id === id && !x.deleted);
+    if (!e) return false;
+    e.deleted = true; e.updatedAt = nowISO(); e.updatedBy = cfg && cfg.deviceId;
+    await saveLedger(l, cfg); await markPending(cfg);
+    return true;
+  }
+
+  // ================= v21.4 薪资组成模板（后台自定义保存 / 修改 / 删除，每月一键套用固定组成部分）=================
+  // 模板 = 一整套薪资组成明细（名称 + 固定金额 + 类别），自定义模板落库在 salaryTemplates，
+  // 内置模板为只读示例；删除均写墓碑，跨设备同步、导出/导入自动覆盖（已登记 DATA_LAYOUT.arrays）。
+  const SALARY_BUILTIN_TEMPLATES = [
+    { id: 'stpl_basic', name: '标准月薪结构', builtin: true, items: [
+      { name: '基本工资', amount: 0, dir: 'plus' }, { name: '绩效奖金', amount: 0, dir: 'plus' },
+      { name: '社保', amount: 0, dir: 'minus' }, { name: '公积金', amount: 0, dir: 'minus' },
+      { name: '个税', amount: 0, dir: 'minus' }
+    ]},
+    { id: 'stpl_tax', name: '含补税 / 退税', builtin: true, items: [
+      { name: '基本工资', amount: 0, dir: 'plus' }, { name: '社保', amount: 0, dir: 'minus' },
+      { name: '公积金', amount: 0, dir: 'minus' }, { name: '个税', amount: 0, dir: 'minus' },
+      { name: '补税', amount: 0, dir: 'tax_back' }, { name: '退税', amount: 0, dir: 'tax_refund' }
+    ]}
+  ];
+  function salaryTemplatesOf(l) {
+    const arr = (l && l.salaryTemplates) || [];
+    const deleted = new Set(arr.filter(t => t.deleted).map(t => t.id));
+    const builtin = SALARY_BUILTIN_TEMPLATES.filter(t => !deleted.has(t.id))
+      .map(t => ({ id: t.id, name: t.name, builtin: true, items: normSalaryItems(t.items), createdAt: '', updatedAt: '' }));
+    const custom = arr.filter(t => !t.deleted).map(t => ({
+      id: t.id, name: String(t.name || '未命名模板'), builtin: false,
+      items: normSalaryItems(t.items), createdAt: t.createdAt || '', updatedAt: t.updatedAt || ''
+    }));
+    return builtin.concat(custom);
+  }
+  async function saveSalaryTemplate(input, cfg) {
+    const l = await getLedger();
+    const p = input || {};
+    const items = normSalaryItems(p.items);
+    if (!items.length) throw new Error('模板组成明细不能为空');
+    const name = String(p.name || '').trim() || '自定义模板';
+    const arr = Array.isArray(l.salaryTemplates) ? l.salaryTemplates.slice() : [];
+    const id = p.id || ('stpl_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6));
+    const idx = arr.findIndex(x => x.id === id);
+    const rec = {
+      id, name, items, builtin: false,
+      createdAt: (idx >= 0 && arr[idx].createdAt) || todayStr(),
+      updatedAt: nowISO(), updatedBy: cfg && cfg.deviceId, deleted: false
+    };
+    if (idx >= 0) arr[idx] = rec; else arr.push(rec);
+    l.salaryTemplates = arr;
+    await saveLedger(l, cfg); await markPending(cfg);
+    return rec;
+  }
+  async function deleteSalaryTemplate(id, cfg) {
+    const l = await getLedger();
+    const arr = Array.isArray(l.salaryTemplates) ? l.salaryTemplates.slice() : [];
+    const idx = arr.findIndex(x => x.id === id);
+    if (idx >= 0) {
+      if (arr[idx].deleted) return false;
+      arr[idx].deleted = true; arr[idx].updatedAt = nowISO(); arr[idx].updatedBy = cfg && cfg.deviceId;
+    } else if (SALARY_BUILTIN_TEMPLATES.some(t => t.id === id)) {
+      arr.push({ id, deleted: true, updatedAt: nowISO(), updatedBy: cfg && cfg.deviceId });
+    } else return false;
+    l.salaryTemplates = arr;
+    await saveLedger(l, cfg); await markPending(cfg);
+    return true;
+  }
+
+  // ================= v20.9 存钱计划与薪资规划引擎（纯计算，不落库）=================
+  // 设计口径：
+  //   1) 目标可用「一年存多少钱」或「想存住薪资的百分之几」两种视角设定，二者自动双向换算；
+  //   2) 月薪基数优先级（v21.3）：薪资记录实发月均 > 计划内手动填写 > 账本参数「月税后收入」> 近 3~6 个有收入月份的实际月均；
+  //   3) 分配比例以经典 50/30/20 为基线，随目标存钱率自适应（储蓄率越高、弹性消费越先压缩），
+  //      三类百分比之和恒等于 100%；目标存钱率 > 70% 视为不可持续，给出 80% 上限与分期/增收方案；
+  //   4) 结合当前实际收支与分类，给出达成诊断、可执行削减建议与分步骤后续方案。
+  async function setSavingsPlan(patch, cfg) {
+    const l = await getLedger();
+    const p = patch || {};
+    const base = Object.assign(defaultSavingsPlan(), l.savingsPlan || {});
+    if (Array.isArray(p.fixedExpenses)) base.fixedExpenses = normFixedExpenses(p.fixedExpenses);
+    if ('createdAt' in p) base.createdAt = String(p.createdAt || '');
+    l.savingsPlan = Object.assign(base, p, { fixedExpenses: base.fixedExpenses });
+    if (!l.savingsPlan.createdAt) {
+      const d = new Date();
+      l.savingsPlan.createdAt = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+    }
+    await saveLedger(l, cfg); await markPending(cfg);
+    return l.savingsPlan;
+  }
+
+  // v21.2 固定支出项规范化（金额单位：元）
+  function normFixedExpenses(list) {
+    const r2 = x => Math.round(((Number(x) || 0) + Number.EPSILON) * 100) / 100;
+    if (!Array.isArray(list)) return [];
+    return list.map((x, i) => ({
+      id: String((x && x.id) || ('fx' + Date.now().toString(36) + i)),
+      name: String((x && x.name) || '').trim() || '未命名固定支出',
+      amount: r2(Math.max(0, Number(x && x.amount) || 0)),
+      category: String((x && x.category) || '').trim()
+    })).filter(x => x.amount > 0);
+  }
+
+  // 固定支出项 → 某月分类实际支出匹配（优先指定分类，其次同名分类，最后关键词；每个分类只认领一次）
+  function matchFixedActual(fx, catMap, used) {
+    const r2 = x => Math.round(((Number(x) || 0) + Number.EPSILON) * 100) / 100;
+    const keys = Object.keys(catMap || {});
+    const take = k => {
+      if (used && used.has(k)) return 0;
+      if (used) used.add(k);
+      return r2(catMap[k]);
+    };
+    const name = String((fx && fx.name) || '').trim();
+    if (fx.category && catMap[fx.category] != null) return take(fx.category);
+    if (name && catMap[name] != null) return take(name);
+    const hits = keys.filter(k => name && (k.indexOf(name) >= 0 || (name.length >= 3 && name.indexOf(k) >= 0)));
+    if (hits.length) return r2(hits.reduce((s, k) => s + take(k), 0));
+    return 0;
+  }
+
+  function computeSavingsPlan(l, opts) {
+    const o = opts || {};
+    const r2 = x => Math.round(((Number(x) || 0) + Number.EPSILON) * 100) / 100;
+    const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+    const plan = Object.assign(defaultSavingsPlan(), (l && l.savingsPlan) || {});
+    const fixedItems = normFixedExpenses(plan.fixedExpenses);
+    const fixedTotal = r2(fixedItems.reduce((s, x) => s + x.amount, 0));
+    const mode = plan.mode === 'percent' ? 'percent' : 'amount';
+    const emergencyMonths = clamp(Math.round(Number(plan.emergencyMonths) || 3), 1, 12);
+    const recs = ((l && l.records) || []).filter(r => !r.deleted);
+    const eff = r => (r.noCharge ? 0 : (r.amount || 0)) / 100; // records 金额单位为分，noCharge 留痕不计
+    const yuan = x => '¥' + r2(x).toFixed(2).replace(/\.00$/, '');
+
+    // —— 月薪基数（v21.3：存款计划直接调用已保存的薪资记录实发月均）——
+    let income = 0, incomeSource = '', sampleMonths = 0;
+    const salaryInfo = salaryMonthlyAverages(l, 6);
+    const manualMode = plan.incomeMode === 'manual';
+    if (!manualMode && salaryInfo.avg > 0) {
+      income = salaryInfo.avg; incomeSource = salaryInfo.source; sampleMonths = salaryInfo.sampleMonths;
+    } else if (r2(plan.monthlyIncome) > 0) {
+      income = r2(plan.monthlyIncome); incomeSource = '计划内手动填写的月税后薪资';
+    } else if (salaryInfo.avg > 0) {
+      income = salaryInfo.avg; incomeSource = salaryInfo.source; sampleMonths = salaryInfo.sampleMonths;
+    }
+    if (!(income > 0)) {
+      const pInc = r2((l && l.installParams && l.installParams.monthlyIncome) || 0);
+      if (pInc > 0) { income = pInc; incomeSource = '账本参数「月税后收入」'; }
+    }
+    if (!(income > 0)) {
+      // 取近 6 个自然月中有收入记录的月份平均（不把空月拉低）
+      const now = new Date();
+      const buckets = {};
+      recs.filter(r => r.type === 'income').forEach(r => {
+        const mk = (r.date || '').slice(0, 7);
+        if (!mk) return;
+        buckets[mk] = (buckets[mk] || 0) + eff(r);
+      });
+      const keys = Object.keys(buckets).sort().slice(-6);
+      const active = keys.filter(k => buckets[k] > 0);
+      if (active.length) {
+        income = r2(active.reduce((s, k) => s + buckets[k], 0) / active.length);
+        sampleMonths = active.length;
+        incomeSource = `近 ${active.length} 个有收入月份的实际月均（自动估算）`;
+      }
+    }
+    if (!(income > 0)) incomeSource = '未设置（请填写月税后薪资，或先记一笔收入）';
+
+    // —— 目标双向换算：年薪金额 ⇄ 存钱百分比 ——
+    const annualGross = r2(income * 12);
+    let annualTarget = r2(plan.annualTarget);
+    let savePercent = r2(plan.savePercent);
+    if (mode === 'percent') {
+      annualTarget = annualGross > 0 ? r2(annualGross * clamp(savePercent, 0, 100) / 100) : 0;
+    } else if (annualGross > 0 && annualTarget > 0) {
+      savePercent = r2(annualTarget / annualGross * 100);
+    } else if (annualGross > 0 && savePercent > 0 && annualTarget <= 0) {
+      annualTarget = r2(annualGross * clamp(savePercent, 0, 100) / 100);
+    }
+    const targetSet = annualTarget > 0 || savePercent > 0;
+    const monthlySave = r2(annualTarget / 12);
+    const targetSavePct = annualGross > 0 ? clamp(monthlySave / income * 100, 0, 100) : 0;
+
+    // —— 百分比金额划分（50/30/20 自适应，三者合计 = 收入；v21.2 自定义固定支出优先占位）——
+    const sPct = targetSavePct;
+    let necessaryPct, flexPct, effSavePct, overStretched = false;
+    if (sPct <= 40) { necessaryPct = 50; flexPct = 50 - sPct; effSavePct = sPct; }
+    else if (sPct <= 70) { necessaryPct = 100 - sPct - 10; flexPct = 10; effSavePct = sPct; }
+    else { necessaryPct = 15; flexPct = 5; effSavePct = 80; overStretched = true; }
+    let effSaveAmount = r2(income * effSavePct / 100);
+    let necessaryAmount = r2(income * necessaryPct / 100);
+    let flexAmount = r2(income * flexPct / 100);
+    let fixedSqueeze = 0;
+    // 固定支出属于「必要支出」的明细：先由必要支出额度覆盖，不够再压缩弹性消费，仍不够则挤占储蓄
+    if (fixedTotal > 0 && income > 0) {
+      const spendable = r2(income - effSaveAmount);
+      if (fixedTotal > necessaryAmount) {
+        necessaryAmount = fixedTotal;
+        flexAmount = r2(Math.max(0, spendable - fixedTotal));
+        if (fixedTotal > spendable) {
+          fixedSqueeze = r2(fixedTotal - spendable);
+          effSaveAmount = r2(Math.max(0, income - fixedTotal));
+          necessaryAmount = r2(Math.min(fixedTotal, income));
+          flexAmount = 0;
+        }
+      }
+      necessaryPct = r2(necessaryAmount / income * 100);
+      flexPct = r2(flexAmount / income * 100);
+      effSavePct = r2(effSaveAmount / income * 100);
+    }
+
+    // 应急金：现金类科目余额与「应急月数 × 必要支出」的差额，从储蓄里优先拨备
+    const cashNow = r2(((l && l.accounts) || []).filter(a => !a.deleted &&
+      (a.type === 'cash' || a.type === 'savings' || /现金|活期|余额|储蓄|备用/.test(a.name || '')))
+      .reduce((s, a) => s + (a.balance || 0), 0) / 100);
+    const emergencyTarget = r2(necessaryAmount * emergencyMonths);
+    const emergencyGap = r2(Math.max(0, emergencyTarget - cashNow));
+    const emergencyMonthly = emergencyGap > 0 ? r2(Math.min(effSaveAmount * 0.2, emergencyGap / 6)) : 0;
+    const longTermMonthly = r2(Math.max(0, effSaveAmount - emergencyMonthly));
+
+    const allocation = [
+      { key: 'save', name: '强制储蓄 / 投资', pct: effSavePct, amount: effSaveAmount, color: '#16a34a',
+        desc: overStretched ? '目标超 70%，暂按可持续上限 80% 规划（含应急拨备）' :
+          (fixedSqueeze > 0 ? `固定支出 ${yuan(fixedTotal)} 已挤占储蓄空间 ${yuan(fixedSqueeze)}，实际可存降至 ${yuan(effSaveAmount)}` : '发薪日先存后花，含应急金拨备') },
+      { key: 'necessary', name: '必要支出（居住·餐饮·交通·水电）', pct: necessaryPct, amount: necessaryAmount, color: '#4f46e5',
+        desc: fixedTotal > 0 ? `含已设 ${fixedItems.length} 项固定支出合计 ${yuan(fixedTotal)}，其余 ${yuan(Math.max(0, necessaryAmount - fixedTotal))} 供刚性生活开销` : '刚性生活成本上限，优先保障' },
+      { key: 'flex', name: '弹性消费（购物·娱乐·社交）', pct: flexPct, amount: flexAmount, color: '#f59e0b',
+        desc: `日均约 ${yuan(flexAmount / 30)}，可自由调节` }
+    ];
+
+    // —— 实际收支对比（本月/所选月由 opts 显式传入，0 也算明确值）——
+    let actualIncome = r2(o.actualIncome), actualExpense = r2(o.actualExpense);
+    if (o.actualIncome === undefined && o.actualExpense === undefined) {
+      const now = new Date();
+      const months = [];
+      for (let i = 0; i < 3; i++) {
+        const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+        months.push(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`);
+      }
+      const mInc = {}, mExp = {};
+      recs.forEach(r => {
+        const mk = (r.date || '').slice(0, 7);
+        if (months.indexOf(mk) < 0) return;
+        if (r.type === 'income') mInc[mk] = (mInc[mk] || 0) + eff(r);
+        else if (r.type === 'expense') mExp[mk] = (mExp[mk] || 0) + eff(r);
+      });
+      const n = new Set([...Object.keys(mInc), ...Object.keys(mExp)].filter(k => mInc[k] > 0 || mExp[k] > 0)).size || 1;
+      actualIncome = r2(Object.values(mInc).reduce((s, x) => s + x, 0) / n);
+      actualExpense = r2(Object.values(mExp).reduce((s, x) => s + x, 0) / n);
+    }
+    const byCat = o.byCat || (() => {
+      const m = {};
+      recs.filter(r => r.type === 'expense').forEach(r => { m[r.category || '其他'] = (m[r.category || '其他'] || 0) + eff(r); });
+      return Object.entries(m).map(([name, amount]) => ({ name, amount: r2(amount) })).sort((a, b) => b.amount - a.amount);
+    })();
+    const topCats = (Array.isArray(byCat) ? byCat : Object.entries(byCat).map(([name, amount]) => ({ name, amount })))
+      .map(c => ({ name: c.name, amount: r2(c.amount || 0) })).sort((a, b) => b.amount - a.amount);
+    const actualMonthlySave = r2(actualIncome - actualExpense);
+    const actualSaveRate = actualIncome > 0 ? r2(actualMonthlySave / actualIncome * 100) : 0;
+    const gap = r2(monthlySave - actualMonthlySave);
+    const spendCap = r2(necessaryAmount + flexAmount);
+    const spendOver = r2(Math.max(0, actualExpense - spendCap));
+    const achievePct = monthlySave > 0 ? r2(actualMonthlySave / monthlySave * 100) : 0;
+    const status = !targetSet ? 'none' : overStretched ? 'infeasible' :
+      gap <= 0 ? 'ontrack' : gap <= monthlySave * 0.1 ? 'close' : 'behind';
+
+    // —— 可执行建议 ——
+    const advice = [];
+    const add = (kind, ico, text) => advice.push({ kind, ico, text });
+    if (!(income > 0)) {
+      add('warn', '💵', '先到分析页填写「月税后薪资」，或记下收入，才能按薪资生成百分比金额划分。');
+    }
+    if (!targetSet) {
+      add('warn', '🎯', `按经典 50/30/20 给出建议：储蓄 ${yuan(effSaveAmount)}、必要支出 ${yuan(necessaryAmount)}、弹性消费 ${yuan(flexAmount)}。设定一年存钱金额或存钱百分比后，会自动改为按目标分配。`);
+    } else if (overStretched) {
+      add('warn', '🚨', `目标存钱率 ${r2(sPct)}% 超过 70%，几乎不留生活空间，难以长期坚持。建议先按 80% 上限（每月 ${yuan(effSaveAmount)}）执行，差额 ${yuan(monthlySave - effSaveAmount)} 通过增收或把达成周期延长至 ${Math.ceil(annualTarget / Math.max(1, effSaveAmount))} 个月来补齐。`);
+    }
+    if (targetSet && income > 0) {
+      if (status === 'ontrack') add('good', '✅', `按当前收支，每月可结余 ${yuan(actualMonthlySave)}（存钱率 ${r2(actualSaveRate)}%），已达成每月需存 ${yuan(monthlySave)} 的目标，全年可存 ${yuan(Math.max(annualTarget, actualMonthlySave * 12))}。`);
+      else if (status === 'close') add('warn', '🟡', `距离每月存 ${yuan(monthlySave)} 仅差 ${yuan(gap)}（达成 ${Math.round(achievePct)}%），稍微收紧弹性消费即可达标。`);
+      else add('warn', '⚠️', `每月需存 ${yuan(monthlySave)}，按当前实际结余 ${yuan(actualMonthlySave)} 还差 ${yuan(gap)}（达成 ${Math.round(achievePct)}%），需要调整支出或增加收入。`);
+    }
+    if (actualExpense > 0 && income > 0) {
+      if (spendOver > 0) {
+        const cutNames = topCats.slice(0, 2).map(c => `「${c.name}」`).join('、') || '大额支出';
+        add('warn', '✂️', `建议月支出上限 ${yuan(spendCap)}（必要 ${yuan(necessaryAmount)}＋弹性 ${yuan(flexAmount)}），当前月均支出超 ${yuan(spendOver)}。优先从 ${cutNames} 合计压缩 ${yuan(spendOver)}，即可腾出目标月存。`);
+      } else if (actualExpense > necessaryAmount) {
+        add('good', '🛍️', `月均支出 ${yuan(actualExpense)} 在预算上限 ${yuan(spendCap)} 内，但已超过必要支出 ${yuan(necessaryAmount)}，弹性消费 ${yuan(actualExpense - necessaryAmount)} 仍有优化空间。`);
+      } else {
+        add('good', '🧾', `月均支出 ${yuan(actualExpense)} 控制在必要支出 ${yuan(necessaryAmount)} 以内，节流表现优秀。`);
+      }
+      if (gap > flexAmount && flexAmount > 0) {
+        add('warn', '📈', `仅靠压缩弹性消费（每月最多 ${yuan(flexAmount)}）还填不平 ${yuan(gap)} 的缺口，建议每月增收 ${yuan(gap - flexAmount)}，或把 ${yuan(annualTarget)} 的年目标分摊到 ${Math.ceil(annualTarget / Math.max(1, actualMonthlySave))} 个月完成。`);
+      }
+    }
+    if (fixedTotal > 0) {
+      if (fixedSqueeze > 0) add('warn', '🧱', `已设 ${fixedItems.length} 项固定支出合计 ${yuan(fixedTotal)}，已超出可花额度并挤占储蓄 ${yuan(fixedSqueeze)}，实际每月最多只能存 ${yuan(effSaveAmount)}；建议下调固定支出或提高月收入。`);
+      else add('info', '🧱', `固定支出 ${fixedItems.length} 项合计 ${yuan(fixedTotal)}（占收入 ${income > 0 ? r2(fixedTotal / income * 100) : 0}%），已优先计入必要支出；其余必要支出额度 ${yuan(Math.max(0, necessaryAmount - fixedTotal))}、弹性消费 ${yuan(flexAmount)}。`);
+    }
+    if (emergencyGap > 0) {
+      add('info', '🛟', `应急备用金建议备足 ${emergencyMonths} 个月必要支出（${yuan(emergencyTarget)}），当前现金类约 ${yuan(cashNow)}，还差 ${yuan(emergencyGap)}；每月先从储蓄拨 ${yuan(emergencyMonthly)}，其余 ${yuan(longTermMonthly)} 用于长期储蓄/投资。`);
+    } else if (emergencyTarget > 0) {
+      add('good', '🛟', `应急备用金已达 ${emergencyMonths} 个月必要支出（${yuan(emergencyTarget)}），储蓄可全额转入长期目标。`);
+    }
+
+    // —— 后续方案（分步骤、带具体金额）——
+    const steps = [];
+    if (income > 0) {
+      steps.push(`发薪日第一时间把 ${yuan(monthlySave)} 自动转入独立储蓄账户（先存后花），剩余 ${yuan(Math.max(0, income - monthlySave))} 再安排当月开支。`);
+      if (fixedTotal > 0) steps.push(`固定支出 ${fixedItems.map(f => `${f.name} ${yuan(f.amount)}`).join('、')} 合计 ${yuan(fixedTotal)} 优先预留，月末在「超支 / 合理」页逐项核对实际与预算。`);
+      steps.push(`必要支出封顶 ${yuan(necessaryAmount)}，弹性消费封顶 ${yuan(flexAmount)}（日均约 ${yuan(flexAmount / 30)}）；大额非必要消费前先核对当月剩余额度。`);
+      if (spendOver > 0) steps.push(`本月先从 ${topCats.slice(0, 2).map(c => `「${c.name}」`).join('、') || '最大支出分类'} 压缩 ${yuan(spendOver)}，把月均支出降到 ${yuan(spendCap)} 以内。`);
+      steps.push(`每月末用「分析」核对一次存钱达成率；连续 3 个月达标后，可把年目标上调 10% 或将多出的结余转入投资。`);
+      if (emergencyGap > 0) steps.push(`先攒够 ${emergencyMonths} 个月必要支出 ${yuan(emergencyTarget)} 作应急金（每月拨 ${yuan(emergencyMonthly)}），补足后把这笔拨备并入长期储蓄。`);
+      if (gap > flexAmount && flexAmount > 0) steps.push(`若支出已无压缩空间，优先提升月收入 ${yuan(gap - flexAmount)}，或与当前节奏匹配把目标周期延长至 ${Math.ceil(annualTarget / Math.max(1, actualMonthlySave))} 个月。`);
+    } else {
+      steps.push('先在分析页填写月税后薪资，或记下第一笔收入，再设定一年存钱金额或存钱百分比。');
+    }
+
+    // —— v21.2：创建计划后的每月记录 + 本月自动核对（纯汇总历史记录，不改动任何账本数据）——
+    const checkMonth = o.month || (() => { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0'); })();
+    const monthlyRecords = savingsMonthlyRecords(l, plan, { monthlySave, upTo: checkMonth, limit: 36 });
+    const monthCheck = savingsMonthCheck(l, plan, {
+      month: checkMonth, monthlySave, necessaryAmount, flexAmount,
+      spendCap, monthlyRecords, allocation
+    });
+
+    return {
+      income, incomeSource, sampleMonths, incomeMode: manualMode ? 'manual' : 'salary',
+      salaryAvg: salaryInfo.avg, salaryLatest: salaryInfo.latest, salaryCount: salaryInfo.count,
+      salaryItems: salaryInfo.items,
+      annualGross, annualTarget, savePercent, mode,
+      monthlySave, targetSavePct, targetSet, overStretched,
+      necessaryPct, flexPct, effSavePct, necessaryAmount, flexAmount, effSaveAmount,
+      fixedItems, fixedTotal, fixedSqueeze, createdAt: plan.createdAt || '',
+      emergencyMonths, cashNow, emergencyTarget, emergencyGap, emergencyMonthly, longTermMonthly,
+      allocation, actualIncome, actualExpense, actualMonthlySave, actualSaveRate,
+      gap, spendCap, spendOver, achievePct, status, topCats, advice, steps,
+      checkMonth, monthlyRecords, monthCheck
+    };
+  }
+
+  // v21.2 每月记录：按自然月汇总账本真实收入/支出，自动套用存钱计划目标与固定支出（不改历史数据）
+  function savingsMonthlyRecords(l, planInput, opts) {
+    const o = opts || {};
+    const r2 = x => Math.round(((Number(x) || 0) + Number.EPSILON) * 100) / 100;
+    const plan = Object.assign(defaultSavingsPlan(), (l && l.savingsPlan) || {}, planInput || {});
+    const fixed = normFixedExpenses(plan.fixedExpenses);
+    const recs = ((l && l.records) || []).filter(r => !r.deleted);
+    const eff = r => (r.noCharge ? 0 : (r.amount || 0)) / 100;
+    const buckets = {};
+    recs.forEach(r => {
+      const mk = (r.date || '').slice(0, 7);
+      if (!/^\d{4}-\d{2}$/.test(mk)) return;
+      const b = buckets[mk] || (buckets[mk] = { income: 0, expense: 0, byCat: {}, count: 0 });
+      const v = eff(r);
+      b.count++;
+      if (r.type === 'income') b.income += v;
+      else if (r.type === 'expense') { b.expense += v; const c = r.category || '其他'; b.byCat[c] = (b.byCat[c] || 0) + v; }
+    });
+    // 默认汇总全部有记录的月份（便于回溯历史各月超支/合理）；仅显式 sinceCreate 时从创建月算起
+    const startMk = o.sinceCreate ? String(plan.createdAt || '').slice(0, 7) : '';
+    const target = r2(o.monthlySave);
+    let keys = Object.keys(buckets).filter(k => (!startMk || k >= startMk) && (!o.upTo || k <= o.upTo)).sort();
+    if (o.limit) keys = keys.slice(-o.limit);
+    const fixedBudgetByCat = {};
+    fixed.forEach(fx => { if (fx.category) fixedBudgetByCat[fx.category] = (fixedBudgetByCat[fx.category] || 0) + fx.amount; });
+    return keys.reverse().map(mk => {
+      const b = buckets[mk];
+      const inc = r2(b.income), exp = r2(b.expense), net = r2(inc - exp);
+      const cats = Object.entries(b.byCat).map(([name, amount]) => ({ name, amount: r2(amount) })).sort((a, b2) => b2.amount - a.amount);
+      const reason = expenseReasonableness(cats, { income: Math.round(inc * 100), expense: Math.round(exp * 100) });
+      const used = new Set();
+      const fixedItems = fixed.map(fx => {
+        const actual = matchFixedActual(fx, b.byCat, used);
+        const diff = r2(actual - fx.amount);
+        return { id: fx.id, name: fx.name, category: fx.category, budget: fx.amount, actual, diff,
+          status: actual <= 0 ? 'none' : (diff > fx.amount * 0.02 + 0.01 ? 'over' : 'ok') };
+      });
+      const catChecks = cats.map(c => {
+        const g = reason.groups.find(x => x.categories.some(y => y.name === c.name));
+        const cap = fixedBudgetByCat[c.name] != null ? r2(fixedBudgetByCat[c.name]) : null;
+        let status = 'ok';
+        if (cap != null && c.amount > cap * 1.02 + 0.01) status = 'over';
+        else if (g && g.status === 'high') status = 'over';
+        else if (g && g.status === 'low') status = 'low';
+        return { name: c.name, amount: c.amount, pct: exp > 0 ? r2(c.amount / exp * 100) : 0, cap, status,
+          group: g ? g.name : '其他 / 未归类' };
+      });
+      const status = !target ? 'no_target' : net >= target ? 'ontrack' : net >= target * 0.9 ? 'close' : 'behind';
+      return {
+        month: mk, income: inc, expense: exp, net, actualSave: net, targetSave: target,
+        achieved: target > 0 && net >= target,
+        achievePct: target > 0 ? r2(net / target * 100) : 0,
+        status, categories: cats, fixedItems, catChecks,
+        overCats: catChecks.filter(c => c.status === 'over'),
+        okCats: catChecks.filter(c => c.status === 'ok'),
+        reason, count: b.count
+      };
+    });
+  }
+
+  // v21.2 指定月份的「超支 / 合理」核对：固定支出逐项、计划三项额度、分类逐项
+  function savingsMonthCheck(l, planInput, opts) {
+    const o = opts || {};
+    const r2 = x => Math.round(((Number(x) || 0) + Number.EPSILON) * 100) / 100;
+    const yuan = x => '¥' + r2(x).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const plan = Object.assign(defaultSavingsPlan(), (l && l.savingsPlan) || {}, planInput || {});
+    const rec = (o.monthlyRecords || []).find(x => x.month === o.month) || null;
+    const inc = rec ? rec.income : 0, exp = rec ? rec.expense : 0, net = r2(inc - exp);
+    const needBudget = r2(o.necessaryAmount), flexBudget = r2(o.flexAmount), saveBudget = r2(o.monthlySave);
+    const fixedItems = rec ? rec.fixedItems : normFixedExpenses(plan.fixedExpenses).map(fx => ({
+      id: fx.id, name: fx.name, category: fx.category, budget: fx.amount, actual: 0, diff: -fx.amount, status: 'none'
+    }));
+    const groups = rec && rec.reason ? rec.reason.groups : expenseReasonableness(rec ? rec.categories : [], { income: Math.round(inc * 100), expense: Math.round(exp * 100) }).groups;
+    const needKeys = ['debt', 'housing', 'living'];
+    const actualNeed = r2(groups.filter(g => needKeys.indexOf(g.key) >= 0).reduce((s, g) => s + g.amount / 100, 0));
+    const actualFlex = r2(groups.filter(g => needKeys.indexOf(g.key) < 0).reduce((s, g) => s + g.amount / 100, 0));
+    const mkItem = (key, name, budget, actual, isSave) => {
+      const diff = r2(actual - budget);
+      const status = isSave
+        ? (budget <= 0 ? 'none' : (diff >= -0.01 ? 'ok' : 'short'))
+        : (actual <= 0 ? 'none' : (diff > budget * 0.02 + 0.01 ? 'over' : 'ok'));
+      return { key, name, budget, actual, diff, status };
+    };
+    const planItems = [
+      mkItem('necessary', '必要支出（含固定支出）', needBudget, actualNeed, false),
+      mkItem('flex', '弹性消费', flexBudget, actualFlex, false),
+      mkItem('save', '强制储蓄（本月结余）', saveBudget, net, true)
+    ];
+    const catChecks = rec ? rec.catChecks : [];
+    const overItems = [...fixedItems.filter(x => x.status === 'over').map(x => ({ ...x, scope: '固定支出' })),
+      ...planItems.filter(x => x.status === 'over' || x.status === 'short').map(x => ({ ...x, scope: '计划额度' })),
+      ...catChecks.filter(x => x.status === 'over').map(x => ({ name: x.name, budget: x.cap, actual: x.amount, diff: x.cap != null ? r2(x.amount - x.cap) : null, status: 'over', scope: '分类' }))];
+    const okItems = [...fixedItems.filter(x => x.status === 'ok').map(x => ({ ...x, scope: '固定支出' })),
+      ...planItems.filter(x => x.status === 'ok').map(x => ({ ...x, scope: '计划额度' })),
+      ...catChecks.filter(x => x.status === 'ok').map(x => ({ name: x.name, actual: x.amount, status: 'ok', scope: '分类' }))];
+    const spendOver = r2(Math.max(0, exp - (needBudget + flexBudget)));
+    const saveShort = r2(Math.max(0, saveBudget - net));
+    const overTotal = r2(spendOver + saveShort);
+    const notes = [];
+    if (!rec || !rec.count) notes.push(`${o.month || '本月'}暂无账本收支记录，记一笔后会自动纳入计划并给出超支/合理核对。`);
+    else if (overTotal > 0) {
+      const worst = overItems.filter(x => x.diff > 0).sort((a, b) => b.diff - a.diff).slice(0, 2).map(x => `「${x.name}」`).join('、');
+      notes.push(`${o.month} 实际收入 ${yuan(inc)}、支出 ${yuan(exp)}、结余 ${yuan(net)}，合计超支/缺口 ${yuan(overTotal)}。` +
+        (worst ? `主要超出：${worst}，建议优先核对并压降。` : '建议核对下方各项。'));
+    } else notes.push(`${o.month} 实际收入 ${yuan(inc)}、支出 ${yuan(exp)}、结余 ${yuan(net)}，各项均在计划额度内，支出结构合理。`);
+    return { month: o.month || '', income: inc, expense: exp, net, hasData: !!(rec && rec.count),
+      fixedItems, planItems, catChecks, overItems, okItems, overTotal, spendOver, saveShort, notes, reason: rec ? rec.reason : null };
+  }
+
+  // —— v21.0 支出占比合理性分析（纯函数，按语义归组，兼容自定义分类名）——
+  // 参考经典 50/30/20 与常见家庭理财基准，给出「占支出比」合理区间 + 「占收入比」红线。
+  // byCat: [{name, amount(分)}] 或 {name: 分}；opts: {income(分), expense(分), label}
+  const EXPENSE_GROUPS = [
+    { key: 'debt', name: '贷款 / 债务', icon: '🏦', color: '#dc2626', low: 0, high: 20, incRedline: 25,
+      re: /贷款|房贷|车贷|还款|月供|按揭|花呗|借呗|信用卡|分期|利息|债务|负债/,
+      desc: '月供、利息等刚性债务，建议不超过支出 20%（且不超过收入 25%）' },
+    { key: 'housing', name: '住房 / 房租', icon: '🏠', color: '#4f46e5', low: 15, high: 35, incRedline: 30,
+      re: /房租|租房|住房|居住|物业|水电|燃气|水费|电费|宽带|网费|话费|通讯|房费|租金/,
+      desc: '房租、物业、水电等居住成本，建议不超过支出 35%（且不超过收入 30%）' },
+    { key: 'living', name: '生活必需', icon: '🍚', color: '#0d9488', low: 25, high: 55, incRedline: 0,
+      re: /餐饮|吃饭|生活|日用|交通|通勤|公交|地铁|加油|医疗|医药|医院|健康|教育|学费|学习|书|保险|买菜|超市|菜场/,
+      desc: '餐饮、交通、医疗、教育等刚性生活成本' },
+    { key: 'fun', name: '娱乐 / 弹性', icon: '🎮', color: '#f59e0b', low: 0, high: 20, incRedline: 0,
+      re: /娱乐|购物|旅行|旅游|游戏|社交|人情|休闲|影音|电影|聚餐|咖啡|奶茶|运动|爱好|礼物|红包|KTV|会员|服饰|美妆/,
+      desc: '购物、娱乐、旅行等可自由调节的弹性消费' },
+    { key: 'other', name: '其他 / 未归类', icon: '📦', color: '#64748b', low: 0, high: 10, incRedline: 0,
+      re: null,
+      desc: '未命中上述分组的分类，可统一命名以便更精准分析' }
+  ];
+  function expenseReasonableness(byCatInput, opts) {
+    const o = opts || {};
+    const r2 = x => Math.round(((Number(x) || 0) + Number.EPSILON) * 100) / 100;
+    const yuan = x => '¥' + r2(x / 100).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const entries = Array.isArray(byCatInput)
+      ? byCatInput.map(x => [String(x.name || ''), Number(x.amount) || 0])
+      : Object.entries(byCatInput || {}).map(([k, v]) => [String(k), Number(v) || 0]);
+    const total = entries.reduce((s, x) => s + Math.max(0, x[1]), 0);
+    const expense = o.expense > 0 ? o.expense : total;
+    const income = Math.max(0, o.income || 0);
+    const matched = {};
+    const groups = EXPENSE_GROUPS.map(g => {
+      const cats = [];
+      entries.forEach(([name, amount]) => {
+        if (amount <= 0) return;
+        const hit = g.re ? g.re.test(name) : true;
+        // other 组仅收纳未被前面任一组认领的分类
+        if (!g.re && matched[name]) return;
+        if (hit) { cats.push({ name, amount }); matched[name] = g.key; }
+      });
+      const amount = cats.reduce((s, c) => s + c.amount, 0);
+      const expPct = expense > 0 ? r2(amount / expense * 100) : 0;
+      const incPct = income > 0 ? r2(amount / income * 100) : null;
+      let status = 'none';
+      if (amount > 0) {
+        if (expPct > g.high + 0.05) status = 'high';
+        else if (g.low > 0 && expPct < g.low - 0.05) status = 'low';
+        else status = 'ok';
+      }
+      const overAmount = status === 'high' ? Math.max(0, Math.round(amount - expense * g.high / 100)) : 0;
+      let advice = status === 'none' ? '暂无该类支出。' : '';
+      if (status === 'high') {
+        advice = `占支出 ${expPct}%，高于建议上限 ${g.high}%，超出约 ${yuan(overAmount)}，建议优先压缩。`;
+        if (g.incRedline > 0 && incPct != null && incPct > g.incRedline)
+          advice += ` 且占收入 ${incPct}%，超过 ${g.incRedline}% 常见红线。`;
+      } else if (status === 'low') {
+        advice = `仅占支出 ${expPct}%，低于常见 ${g.low}%（可能分类口径偏细或统计不全），可核对是否漏记。`;
+      } else if (status === 'ok') {
+        advice = `占支出 ${expPct}%，处于建议区间 ${g.low}%~${g.high}%，比例合理。`;
+        if (g.incRedline > 0 && incPct != null && incPct > g.incRedline)
+          advice += ` 但占收入 ${incPct}% 已超 ${g.incRedline}% 红线，需留意。`;
+      }
+      return { key: g.key, name: g.name, icon: g.icon, color: g.color, low: g.low, high: g.high,
+        incRedline: g.incRedline, desc: g.desc, categories: cats.sort((a, b) => b.amount - a.amount),
+        amount, expPct, incPct, status, overAmount, advice };
+    });
+    const byKey = {}; groups.forEach(g => { byKey[g.key] = g; });
+    const highGroups = groups.filter(g => g.status === 'high');
+    const rigidIncPct = income > 0 ? r2((byKey.housing.amount + byKey.debt.amount) / income * 100) : null;
+    const notes = [];
+    let status = 'none';
+    if (expense > 0) {
+      if (rigidIncPct != null && rigidIncPct > 50) {
+        status = 'bad';
+        notes.push(`🏠 住房＋债务合计占收入 ${rigidIncPct}%，超过 50% 刚性负担红线，房租与月供压力偏大，建议控制新增负债或考虑调整居住成本。`);
+      }
+      if (highGroups.length) {
+        if (status !== 'bad') status = 'warn';
+        const saveSum = highGroups.reduce((s, g) => s + g.overAmount, 0);
+        notes.push(`⚖️ ${highGroups.map(g => g.name).join('、')} 占比偏高，合计超出建议区间约 ${yuan(saveSum)}，优先从这几类压缩可最快改善结余。`);
+      }
+      if (byKey.fun.expPct > 20) {
+        if (status === 'none') status = 'warn';
+        notes.push(`🎮 娱乐 / 弹性消费占支出 ${byKey.fun.expPct}%，建议控制在 20% 以内，把省下的额度转入储蓄目标。`);
+      }
+      if (status === 'none') {
+        status = 'good';
+        notes.push('✅ 房租、贷款、生活、娱乐等各项占比均在合理区间，支出结构健康，可把结余稳步投入存钱计划。');
+      }
+    }
+    return { groups, byKey, total, expense, income, highGroups, rigidIncPct, notes, status };
   }
 
   // —— 摊还计算（读内存账本，纯计算，不落库）——
@@ -2256,6 +3632,14 @@
           const acc = (l.accounts || []).find(a => a.id === loan.payAccountId && !a.deleted);
           if (acc) { acc.balance = (acc.balance || 0) - fen(rec.amount); acc.updatedAt = nowISO(); acc.updatedBy = cfg.deviceId; }
         }
+        // v20.1 负债联动：本金部分冲减对应负债科目余额（幂等，仅本次新增期数才扣减）
+        if (loan.liabilityAccountId && rec.principalPart) {
+          const liab = (l.liabilities || []).find(a => a.id === loan.liabilityAccountId && !a.deleted);
+          if (liab) {
+            liab.balance = Math.max(0, (liab.balance || 0) - fen(rec.principalPart));
+            liab.updatedAt = nowISO(); liab.updatedBy = cfg.deviceId;
+          }
+        }
         added++;
       }
     }
@@ -2300,8 +3684,10 @@
     // v18.5：meta 由单一注册表 DATA_LAYOUT.meta 驱动，新增字段登记一次即自动纳入同步。
     const metaDefaults = {
       paymentMethodTombstones: [], paymentMethodAddedAt: {},
+      categoryTombstones: l.categoryTombstones || [], categoryAddedAt: l.categoryAddedAt || {},
       pmSeeded: l.pmSeeded === true, pmConfig: l.pmConfig || defaultPMConfig(),
-      installParams: l.installParams || defaultInstallParams()
+      installParams: l.installParams || defaultInstallParams(),
+      savingsPlan: l.savingsPlan || defaultSavingsPlan()
     };
     const meta = { kind: 'meta', schemaVersion: SCHEMA, updatedAt: l.updatedAt || now };
     DATA_LAYOUT.meta.forEach(k => { meta[k] = (k in metaDefaults) ? metaDefaults[k] : l[k]; });
@@ -2372,7 +3758,13 @@
       const META_FIELDS = DATA_LAYOUT.meta;
       const before = JSON.stringify(META_FIELDS.map(k => local[k]));
       if (part.displayName) local.displayName = part.displayName;
-      if (part.categories && part.categories.expense?.length) local.categories = part.categories;
+      // v21.1：分类改为并集 + 删除墓碑合并，新增分类不再被云端旧列表覆盖删除
+      if (part.categories || Array.isArray(part.categoryTombstones) || part.categoryAddedAt) {
+        const mc = mergeCategories(local, part);
+        local.categories = mc.categories;
+        local.categoryTombstones = mc.tombstones;
+        local.categoryAddedAt = mc.addedAt;
+      }
       if (part.budgets) local.budgets = Object.assign({}, part.budgets, local.budgets || {});
       if (part.devices) local.devices = Object.assign({}, part.devices, local.devices || {});
       if (Array.isArray(part.splitPeople) && part.splitPeople.length) local.splitPeople = part.splitPeople;
@@ -2427,7 +3819,12 @@
       });
     });
     if (remote.displayName) local.displayName = remote.displayName;
-    if (remote.categories && remote.categories.expense?.length) local.categories = remote.categories;
+    if (remote.categories) {
+      const mc = mergeCategories(local, remote);
+      local.categories = mc.categories;
+      local.categoryTombstones = mc.tombstones;
+      local.categoryAddedAt = mc.addedAt;
+    }
     local.devices = Object.assign({}, remote.devices || {}, local.devices || {});
     local.budgets = Object.assign({}, remote.budgets || {}, local.budgets || {});
     if (Array.isArray(remote.splitPeople) && remote.splitPeople.length) local.splitPeople = remote.splitPeople;
@@ -2933,24 +4330,35 @@
     addAccount, updateAccount, deleteAccount,
     addLoan, updateLoan, settleLoan, deleteLoan,
     addGoldTrade, updateGoldTrade, deleteGoldTrade, setGoldPrice,
-    setBudget, setCategories, deleteCategory, reorderCategory, setLedgerMeta, mergeEntities, mergeRemoteLegacy, resolveConflict,
+    setBudget, setCategories, deleteCategory, reorderCategory, mergeCategories, setLedgerMeta, mergeEntities, mergeRemoteLegacy, resolveConflict,
     exportParts, mergePartIntoLedger, mergeRemotePartsApply,
     exportJSON, importJSON, exportCSV, importCSV, exportConfigJSON, importConfigJSON, resetLedger, resetLedgerLocalOnly, resumeBookSync, requestPersistence,
     // v9.0 项目管理
     defaultPMConfig, PM_KEYS, PROJECT_TYPES, PRESET_PROJECTS, freshPresetProjects, ALL_PM_FEATURES,
-    pmUpsert, pmRemove, pmGet, pmConfig,
+    pmUpsert, pmRemove, pmGet, pmConfig, pmDefaultCategory,
     pmPurchaseIn, pmStockOf, pmConsume,
+    pmPurchaseBillNoOf, pmPurchaseVoidPreview, pmFindOrphanPurchaseRecords, pmCleanOrphanPurchaseRecords,
     pmAppConsume, pmAppSale, pmEditAppConsume, pmVoidAppConsume, pmEditAppSale, pmVoidAppSale,
     pmAddConsumeWithSale,
     pmVoidPurchase, pmVoidUsage, pmEditPurchase, pmEditUsage,
-    pmAddRecharge, pmEditRecharge, pmVoidRecharge, pmEditSale, pmVoidSale,
+    pmAddRecharge, pmEditRecharge, pmVoidRecharge, pmRepairMislinkedRecharges, pmEditSale, pmVoidSale,
     pmAddPlatformIncome, pmEditPlatformIncome, pmVoidPlatformIncome,
     // v18.0 统一口径计算（纯函数，供看板/卡片/操作流水/平台详情共用）
-    pmLinkedPlatformIds, pmProjectMetrics, pmPlatformMetrics,
+    pmLinkedPlatformIds, pmLinkedProjectOf, pmCostTransferOf, pmProjectMetrics, pmPlatformMetrics,
+    pmBalanceOf, pmConsumeOf, pmRecalcPlatformBalances, pmInheritableFlows, pmInheritOrphanFlows, pmDedupeSelfUseCharges,
     // v18.2 孤儿数据扫描与清理（脏数据修复）
     pmScanOrphans, pmCleanOrphans,
     // v19.0 资产负债 / 分期摊还
-    defaultInstallParams, setInstallParams, addInstallment, updateInstallment, deleteInstallment,
+    defaultInstallParams, setInstallParams, addInstallment, ensureInstallmentLiabilities, updateInstallment, deleteInstallment, installmentDeletePreview,
+    // v20.9 存钱计划与薪资规划；v21.2 固定支出 + 每月记录 + 超支/合理核对
+    defaultSavingsPlan, setSavingsPlan, computeSavingsPlan, savingsMonthlyRecords, savingsMonthCheck,
+    // v21.3 薪资独立记录（组成明细 + 补税/退税，供存钱计划直接调用）
+    SALARY_DIRS, SALARY_ITEM_TEMPLATES, SALARY_DIR_NAMES, SALARY_OTHER_NAME, normSalaryItems, salarySummary,
+    salaryTotalHasVal, salaryTotalDiff, applySalaryTotal,
+    salaryRecordsOf, salaryMonthlyAverages, saveSalaryRecord, deleteSalaryRecord,
+    SALARY_BUILTIN_TEMPLATES, salaryTemplatesOf, saveSalaryTemplate, deleteSalaryTemplate,
+    // v21.0 支出占比合理性分析
+    EXPENSE_GROUPS, expenseReasonableness,
     setRateHistory, setInstallmentOverride, getSchedule, computeRebill,
     syncInstallmentRecords, validateInstallments,
     rememberPaymentMethod, addPaymentMethod, renamePaymentMethod, deletePaymentMethod,

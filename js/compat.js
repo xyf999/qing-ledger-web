@@ -141,6 +141,9 @@
       income: namesOf(cats.income).length ? namesOf(cats.income) : ['工资', '奖金', '兼职', '投资', '理财', '红包', '报销', '其他']
     };
     l.catMeta = meta;
+    // v21.1 分类删除墓碑与添加时间随 qzb 往返，避免导入后已删除分类被复活
+    if (p.settings && Array.isArray(p.settings.categoryTombstones)) l.categoryTombstones = p.settings.categoryTombstones.slice();
+    if (p.settings && p.settings.categoryAddedAt && typeof p.settings.categoryAddedAt === 'object') l.categoryAddedAt = Object.assign({}, p.settings.categoryAddedAt);
     if (p.settings && Array.isArray(p.settings.quick)) l.quickAmounts = p.settings.quick.slice();
 
     // 黄金：本地APP原生结构 -> 本系统顶层（供 UI 使用），金额以「分」存整数
@@ -191,6 +194,8 @@
       if (typeof pm.feeRate === 'number') l.feeRate = pm.feeRate;
       // v19.0 资产负债参数随 pm 往返
       if (pm.installParams && typeof pm.installParams === 'object') l.installParams = pm.installParams;
+      // v20.9 年度存钱计划随 pm 往返
+      if (pm.savingsPlan && typeof pm.savingsPlan === 'object') l.savingsPlan = pm.savingsPlan;
     }
 
     // 补齐本系统字段
@@ -233,7 +238,7 @@
         }
         // v14.0：项目流水归属字段随记录透传；unitFixed 必须保留，避免导入后被 v13 迁移重复除100。
         // 这些字段本地APP不识别会忽略，共享版间迁移可完整保留项目流水与账户自定义名。
-        ['sourceModule', 'sourceType', 'sourceId', 'projectId', 'flowKind', 'accountName', 'unitFixed', 'paymentMethod']
+        ['sourceModule', 'sourceType', 'sourceId', 'projectId', 'flowKind', 'accountName', 'unitFixed', 'paymentMethod', 'noCharge', 'chargeAmount']
           .forEach(k => { if (r[k] != null) rec[k] = r[k]; });
         return rec;
       }),
@@ -316,6 +321,8 @@
     pm.feeRate = typeof ledger.feeRate === 'number' ? ledger.feeRate : 1.6;
     // v19.0 资产负债参数随 pm 往返
     pm.installParams = ledger.installParams || null;
+    // v20.9 年度存钱计划随 pm 往返
+    pm.savingsPlan = ledger.savingsPlan || null;
     return pm;
   }
 
@@ -355,6 +362,8 @@
         expense: mk(ledger.categories && ledger.categories.expense),
         income: mk(ledger.categories && ledger.categories.income)
       },
+      categoryTombstones: (ledger.categoryTombstones || []).slice(),
+      categoryAddedAt: Object.assign({}, ledger.categoryAddedAt || {}),
       modeNames: s.modeNames || { direct: '直接金额', calc: '单价 × 数量', xianyu: '闲鱼订单', split: '分摊记账' }
     });
   }
