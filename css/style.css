@@ -110,8 +110,8 @@ button { cursor: pointer; }
 /* 统计 */
 .bar-row { display: flex; align-items: center; gap: 8px; margin: 9px 0; font-size: 12px; }
 .bar-row .name { width: 56px; color: var(--muted); flex: 0 0 auto; }
-.bar-row .track { flex: 1; height: 9px; background: #eef1f6; border-radius: 6px; overflow: hidden; }
-.bar-row .fill { height: 100%; background: var(--primary); border-radius: 6px; }
+.bar-row .track { flex: 1; display: block; height: 9px; background: #eef1f6; border-radius: 6px; overflow: hidden; }
+.bar-row .fill { display: block; height: 100%; background: linear-gradient(90deg, var(--primary), #7c6cf7); border-radius: 6px; }
 .bar-row .val { width: 78px; text-align: right; font-weight: 600; flex: 0 0 auto; }
 .metric { display: flex; gap: 10px; }
 .metric > div { flex: 1; background: #f8fafc; border-radius: 10px; padding: 11px; text-align: center; }
@@ -725,6 +725,7 @@ body.pm-large .hint, body.pm-large .field, body.pm-large .pm-row { font-size: 15
 .pm-entry:active { transform: translateY(1px); }
 .pm-entry .s { color: #7a759a; }
 #pmDetail .pm-hero .card-head { gap: 8px; }
+.pm-head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .pm-tpl-chip { border: 1px solid #d8d3fb; background: #faf9ff; }
 .pm-tpl-chip:active { background: #e9e4ff; }
 .pm-tpl-chip::before { content: '📋 '; }
@@ -1079,6 +1080,12 @@ body.pm-dark .pmf-tpl.pm-tpl-chip.active, body.pm-dark .pmf-feat.on { background
 body.pm-dark .pmf-more { background: #2b2b38; border-color: #414155; }
 body.pm-dark .pmf-foot { border-color: #3a3a48; }
 /* v17.8 消耗产品引用勾选卡片（项目编辑）/ 平台引用列表 */
+.pmf-inherit { display: flex; align-items: flex-start; gap: 8px; margin-top: 10px; padding: 9px 11px;
+  border: 1px solid #c9c2f5; border-radius: 12px; background: #f6f4ff; font-size: 12.5px;
+  color: #3b3568; cursor: pointer; line-height: 1.45; }
+.pmf-inherit input[type=checkbox] { flex: none; width: 16px; height: 16px; margin: 1px 0 0; padding: 0; accent-color: var(--primary); }
+.pmf-inherit small { display: block; margin-top: 3px; font-size: 11.5px; color: #6f6a99; font-weight: 400; }
+.pmf-inherit.hidden { display: none; }
 .pmf-refs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .pmf-ref { position: relative; display: flex; align-items: center; gap: 8px; min-width: 0;
   padding: 9px 10px; border: 1px solid #e7e4fa; border-radius: 12px; background: #fff;
@@ -1275,3 +1282,303 @@ body.pm-dark .orphan-ok { background: #1f3a2e; border-color: #2f6b4f; color: #8f
 /* 迷你表（利率历史 / 交易分录） */
 .ins-mini-table { min-width:0; font-size:11.5px; }
 .ins-mini-table th, .ins-mini-table td { padding:6px 5px; }
+
+/* ================= v20.1 分期联动增强 ================= */
+.ins-year-filter button.ins-year-all { font-weight:700; border-color:var(--primary); color:var(--primary); background:var(--primary-bg, #f0ecff); }
+.ins-year-filter button.ins-year-all.active { background:var(--primary); color:#fff; border-color:var(--primary); }
+
+/* ================= v20.9 年度存钱计划 · 薪资规划 ================= */
+#savingsCard { border-color: #d8d3ff; background: linear-gradient(180deg, #f8f7ff, #fff 120px); }
+#savingsCard .field.sp-active label { color: var(--primary); font-weight: 700; }
+#savingsCard .field.sp-active input { border-color: var(--primary); box-shadow: 0 0 0 2px rgba(91,79,233,.12); }
+.sp-quick { min-width: 0; padding: 8px 6px; }
+.sp-status { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 9px 11px; border-radius: 9px; font-size: 12.5px; margin-bottom: 10px; }
+.sp-status b { font-size: 13px; }
+.sp-status span { color: var(--muted); }
+.sp-s-good { background: #ecfdf5; color: #065f46; }
+.sp-s-close { background: #fffbeb; color: #92400e; }
+.sp-s-warn { background: #fef2f2; color: #991b1b; }
+.sp-s-none { background: #f1f5f9; color: #475569; }
+.sp-metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 12px; }
+.sp-metric { background: #f8fafc; border: 1px solid var(--border); border-radius: 9px; padding: 9px 6px; text-align: center; }
+.sp-metric .v { font-size: 15px; font-weight: 700; color: var(--text); }
+.sp-metric .l { font-size: 10.5px; color: var(--muted); margin-top: 3px; }
+.sp-metric.sp-v-good .v { color: #15803d; }
+.sp-metric.sp-v-warn .v { color: #b45309; }
+.sp-sub { font-size: 13px; font-weight: 700; margin: 12px 0 8px; }
+.sp-bar { display: flex; height: 14px; border-radius: 8px; overflow: hidden; background: #eef1f6; }
+.sp-bar > span { display: block; height: 100%; min-width: 2px; }
+.sp-alloc { margin-top: 10px; }
+.sp-alloc-row { padding: 8px 0; border-bottom: 1px dashed var(--border); }
+.sp-alloc-row:last-child { border-bottom: 0; }
+.sp-alloc-top { display: flex; align-items: center; gap: 7px; font-size: 13px; }
+.sp-dot { width: 10px; height: 10px; border-radius: 3px; flex: 0 0 auto; }
+.sp-alloc-top .nm { flex: 1; min-width: 0; font-weight: 600; }
+.sp-alloc-top .pct { color: var(--muted); font-size: 12px; }
+.sp-alloc-top .amt { font-weight: 700; white-space: nowrap; }
+.sp-alloc-top .amt small { font-weight: 400; color: var(--muted); font-size: 11px; }
+.sp-alloc-desc { font-size: 11.5px; color: var(--muted); margin-top: 3px; padding-left: 17px; }
+.sp-emergency { margin-top: 10px; padding: 9px 11px; border-radius: 9px; background: #f0f9ff; color: #075985; font-size: 12.5px; line-height: 1.6; }
+.sp-steps { margin-top: 10px; }
+.sp-steps ol { margin: 0; padding-left: 20px; font-size: 12.5px; line-height: 1.75; color: var(--text); }
+.sp-steps li { padding: 3px 0; }
+@media (max-width: 420px) {
+  .sp-metrics { grid-template-columns: repeat(2, 1fr); }
+  .sp-alloc-top .nm { font-size: 12px; }
+}
+
+/* ================= v21.0 存钱规划弹框入口 + 支出占比合理性分析 ================= */
+.sp-entry { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 12px 0 4px; padding: 10px 12px; border-radius: 10px; border: 1px solid #d8d3ff; background: linear-gradient(90deg, #f3f1ff, #faf9ff); }
+.sp-entry-txt { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.sp-entry-txt b { font-size: 13.5px; color: var(--primary); }
+.sp-entry-txt span { font-size: 11.5px; color: var(--muted); }
+.sp-entry .btn { flex: 0 0 auto; }
+.rs-overall { padding: 10px 12px; border-radius: 9px; margin-bottom: 12px; font-size: 12.5px; line-height: 1.65; }
+.rs-note + .rs-note { margin-top: 5px; }
+.rs-group { padding: 10px 0; border-bottom: 1px dashed var(--border); }
+.rs-group:last-of-type { border-bottom: 0; }
+.rs-g-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 13px; }
+.rs-ico { font-size: 14px; }
+.rs-g-top b { font-weight: 700; }
+.rs-amt { margin-left: auto; font-weight: 700; white-space: nowrap; }
+.rs-pct { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.rs-pct small { font-size: 10.5px; opacity: .85; }
+.rs-tag { font-size: 10.5px; padding: 2px 7px; border-radius: 20px; font-weight: 700; white-space: nowrap; }
+.rs-high { background: #fef2f2; color: #b91c1c; }
+.rs-low { background: #fffbeb; color: #b45309; }
+.rs-ok { background: #ecfdf5; color: #15803d; }
+.rs-none { background: #f1f5f9; color: #64748b; }
+.rs-bar { position: relative; height: 8px; border-radius: 6px; background: #eef1f6; margin: 7px 0 6px; overflow: visible; }
+.rs-bar > span { display: block; height: 100%; border-radius: 6px; }
+.rs-bar > i { position: absolute; top: -2px; width: 2px; height: 12px; background: #334155; border-radius: 1px; opacity: .6; }
+.rs-advice { font-size: 11.5px; color: var(--muted); line-height: 1.55; }
+.rs-cats { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+.rs-cats span { font-size: 10.5px; padding: 2px 7px; border-radius: 5px; background: #f1f5f9; color: #475569; }
+@media (max-width: 420px) {
+  .rs-amt { margin-left: 0; }
+  .rs-g-top { gap: 5px; }
+  .sp-entry-txt b { font-size: 12.5px; }
+}
+/* ===== v21.2 存钱计划工作台：固定支出 / 每月记录 / 超支·合理 ===== */
+.sp-entry-btns { display: flex; gap: 6px; flex: 0 0 auto; align-items: center; }
+.sp-entry-btns .btn { white-space: nowrap; }
+.modal.sp-workbench { max-width: 860px; }
+.sp-tabs { display: flex; gap: 6px; padding: 4px; border-radius: 11px; background: #f1f4f9; margin: 10px 0 14px; position: sticky; top: 0; z-index: 2; }
+.sp-tabs button { flex: 1; border: 0; background: transparent; padding: 10px 6px; border-radius: 8px; font-size: 13px; font-weight: 700; color: var(--muted); white-space: nowrap; }
+.sp-tabs button.active { background: #fff; color: var(--primary); box-shadow: 0 1px 5px rgba(0,0,0,.09); }
+.sp-fixed-card { margin-top: 14px; padding: 12px; border-radius: 11px; background: #f8f9ff; border: 1px solid #dcd9ff; }
+.sp-fx-total { font-size: 11.5px; font-weight: 600; color: var(--primary); margin-left: 6px; }
+.sp-fx-list { display: flex; flex-direction: column; gap: 6px; }
+.sp-fx-row { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 8px; background: #fff; border: 1px solid var(--border); font-size: 13px; }
+.sp-fx-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.sp-fx-main b { font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sp-fx-cat { font-size: 10.5px; color: var(--muted); }
+.sp-fx-amt { font-weight: 700; white-space: nowrap; }
+.sp-fx-amt small { font-weight: 400; font-size: 10.5px; color: var(--muted); }
+.sp-fx-empty { padding: 10px; border-radius: 8px; background: #fff; border: 1px dashed #c9c5f5; font-size: 12px; color: var(--muted); line-height: 1.6; }
+.sp-fx-form { display: grid; grid-template-columns: 1.2fr .9fr 1.3fr auto; gap: 6px; margin-top: 9px; }
+.sp-fx-form input, .sp-fx-form select { width: 100%; min-width: 0; border: 1px solid var(--border); border-radius: 8px; padding: 8px 9px; font-size: 12.5px; background: #fff; color: var(--text); }
+.sp-fx-form .btn { white-space: nowrap; }
+.sp-tag { font-size: 10.5px; padding: 2px 7px; border-radius: 20px; font-weight: 700; white-space: nowrap; }
+.sp-tag-good { background: #ecfdf5; color: #15803d; }
+.sp-tag-close { background: #fffbeb; color: #b45309; }
+.sp-tag-bad { background: #fef2f2; color: #b91c1c; }
+.sp-tag-none { background: #f1f5f9; color: #64748b; }
+.sp-txt-bad { color: #b91c1c; }
+.sp-txt-good { color: #15803d; }
+.sp-m-sum { display: grid; grid-template-columns: repeat(6, 1fr); gap: 7px; margin-bottom: 12px; }
+.sp-month-card { padding: 12px; border-radius: 11px; border: 1px solid var(--border); background: #fff; margin-bottom: 10px; }
+.sp-m-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 14px; }
+.sp-m-ach { margin-left: auto; font-size: 12px; color: var(--muted); font-weight: 600; }
+.sp-m-metrics { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin: 10px 0 8px; }
+.sp-m-metrics div { background: #f8fafc; border-radius: 8px; padding: 7px 5px; text-align: center; }
+.sp-m-metrics span { display: block; font-size: 10.5px; color: var(--muted); }
+.sp-m-metrics b { font-size: 13.5px; }
+.sp-m-bars { display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; }
+.sp-m-bar { height: 7px; border-radius: 5px; background: #eef1f6; overflow: hidden; }
+.sp-m-bar.sub { height: 4px; }
+.sp-m-bar i { display: block; height: 100%; border-radius: 5px; }
+.sp-m-toggle { font-size: 12px; }
+.sp-m-detail { margin-top: 10px; padding-top: 8px; border-top: 1px dashed var(--border); }
+.sp-sub { font-size: 13px; font-weight: 700; margin: 12px 0 8px; }
+.sp-chk-box { border: 1px solid var(--border); border-radius: 9px; overflow: hidden; }
+.sp-chk-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 10px; border-bottom: 1px dashed var(--border); font-size: 12.5px; }
+.sp-chk-row:last-child { border-bottom: 0; }
+.sp-chk-row .nm { flex: 1; min-width: 110px; font-weight: 600; }
+.sp-chk-row .nm small { font-weight: 400; color: var(--muted); }
+.sp-chk-row .bd, .sp-chk-row .ac { color: var(--muted); white-space: nowrap; }
+.sp-chk-row .df { font-weight: 700; white-space: nowrap; }
+.sp-cat-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.sp-cat-chip { font-size: 11px; padding: 3px 8px; border-radius: 6px; background: #f1f5f9; color: #475569; }
+.sp-cat-chip.bad { background: #fef2f2; color: #b91c1c; }
+.sp-cat-chip.good { background: #ecfdf5; color: #15803d; }
+@media (max-width: 720px) {
+  .sp-m-sum { grid-template-columns: repeat(3, 1fr); }
+  .sp-fx-form { grid-template-columns: 1fr 1fr; }
+  .sp-fx-form .btn { grid-column: span 2; }
+  .sp-tabs button { font-size: 11.5px; padding: 9px 3px; }
+  .sp-entry-btns { flex-direction: column; align-items: stretch; gap: 4px; }
+  .sp-entry-btns .btn { padding: 5px 7px; font-size: 11px; }
+  .sp-m-metrics { grid-template-columns: repeat(2, 1fr); }
+  .sp-chk-row .nm { min-width: 100%; }
+}
+body.pm-dark .sp-tabs, body.pm-dark .sp-fixed-card, body.pm-dark .sp-month-card,
+body.pm-dark .sp-fx-row, body.pm-dark .sp-fx-empty, body.pm-dark .sp-chk-row,
+body.pm-dark .sp-m-metrics div, body.pm-dark .sp-fx-form input, body.pm-dark .sp-fx-form select {
+  background: #2e2e3a; color: #e8e8ee; border-color: #3a3a48;
+}
+body.pm-dark .sp-tabs button.active { background: #3d3d4d; color: #93b4ff; }
+
+/* ================= v21.3 简洁模式：隐藏非必要说明提示，空间还给页面功能 ================= */
+.icon-btn.simple-toggle { font-size: 13px; font-weight: 800; letter-spacing: .5px; }
+.icon-btn.simple-toggle.active { background: #fff; color: var(--primary); box-shadow: 0 1px 6px rgba(0,0,0,.12); }
+.sp-quick.active { background: var(--primary); color: #fff; border-color: var(--primary); }
+body.qzb-simple .hint,
+body.qzb-simple .qzb-tip,
+body.qzb-simple .sp-alloc-desc,
+body.qzb-simple .sp-fx-empty,
+body.qzb-simple .sp-status > span { display: none !important; }
+body.qzb-simple .page { padding: 10px 10px 76px; }
+body.qzb-simple .card { padding: 12px; margin-bottom: 8px; }
+body.qzb-simple .card h2, body.qzb-simple .card h3 { margin-bottom: 8px; }
+body.qzb-simple .field { margin-bottom: 8px; }
+body.qzb-simple .row { gap: 8px; }
+body.qzb-simple .modal { padding: 14px; }
+body.qzb-simple .modal h3 { margin-bottom: 8px; }
+body.qzb-simple .sp-tabs { margin: 0 0 10px; }
+body.qzb-simple .sp-status { margin-bottom: 8px; padding: 7px 10px; }
+body.qzb-simple .sp-metrics { gap: 6px; margin-bottom: 8px; }
+body.qzb-simple .sp-metric { padding: 7px 5px; }
+body.qzb-simple .sp-sub { margin: 9px 0 6px; }
+body.qzb-simple .sp-alloc-row { padding: 6px 0; }
+body.qzb-simple .sp-fixed-card { margin-top: 10px; padding: 10px; }
+body.qzb-simple .sp-entry { margin: 8px 0 2px; padding: 8px 10px; }
+body.qzb-simple .sp-emergency { margin-top: 8px; padding: 7px 10px; }
+body.qzb-simple .sp-month-card { padding: 10px; margin-bottom: 8px; }
+body.qzb-simple .sp-steps { margin-top: 8px; }
+body.qzb-simple .quick-amounts { margin-top: 6px; }
+body.qzb-simple .seg.seg-mode { margin: 8px 0 10px; }
+body.qzb-simple .sal-form { padding: 10px; margin-top: 8px; }
+body.qzb-simple .sal-rec { padding: 8px 10px; }
+body.qzb-simple .sal-sum { padding: 6px 8px; }
+
+/* ================= v21.3 薪资独立记录（组成明细 + 补税/退税） ================= */
+.sp-src-row { display: flex; align-items: center; gap: 8px; margin: 8px 0 2px; font-size: 12px; color: var(--muted); }
+.sp-src-row select { flex: 1; min-width: 0; font-size: 13px; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--border); background: #fff; color: var(--text); }
+.sal-form { padding: 12px; border-radius: 11px; background: #f8f9ff; border: 1px solid #dcd9ff; margin-top: 10px; }
+.sal-items { display: flex; flex-direction: column; gap: 6px; }
+.sal-item { display: grid; grid-template-columns: 1fr 88px 66px 30px; gap: 6px; align-items: center; }
+.sal-item input, .sal-item select { width: 100%; min-width: 0; padding: 7px 6px; font-size: 13px; border: 1px solid var(--border); border-radius: 7px; background: #fff; color: var(--text); }
+.sal-item .sal-del { padding: 5px 0; font-size: 12px; }
+.sal-sum { display: flex; flex-wrap: wrap; gap: 6px 12px; padding: 8px 10px; border-radius: 8px; background: #fff; border: 1px solid var(--border); font-size: 12px; color: var(--muted); }
+.sal-sum b { color: var(--text); }
+.sal-sum-net { margin-left: auto; color: var(--primary); font-weight: 700; }
+.sal-sum-net b { color: var(--primary); font-size: 14px; }
+.sal-list { display: flex; flex-direction: column; gap: 8px; }
+.sal-rec { border: 1px solid var(--border); border-radius: 10px; background: #fff; padding: 10px 12px; }
+.sal-rec-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 13px; }
+.sal-rec-right { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.sal-net-v { color: var(--primary); font-size: 15px; margin-right: 4px; }
+.sal-pay { font-size: 11px; color: var(--muted); }
+.sal-tax-tag { font-size: 10.5px; padding: 2px 6px; border-radius: 6px; margin-left: 4px; }
+.sal-tax-tag.good { background: #ecfdf5; color: #15803d; }
+.sal-tax-tag.bad { background: #fef2f2; color: #b91c1c; }
+.sal-rec-detail { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--border); }
+.sal-detail-row { display: flex; justify-content: space-between; font-size: 12.5px; padding: 3px 0; color: var(--muted); }
+.sal-detail-row b { color: var(--text); }
+.sal-detail-row.sal-net { border-top: 1px dashed var(--border); margin-top: 4px; padding-top: 6px; color: var(--text); font-weight: 700; }
+.sal-detail-row.sal-net b { color: var(--primary); }
+.sal-detail-items, .sal-note { font-size: 11.5px; color: var(--muted); margin-top: 6px; line-height: 1.6; }
+body.pm-dark .sal-form, body.pm-dark .sal-rec, body.pm-dark .sal-sum, body.pm-dark .sal-item input, body.pm-dark .sal-item select, body.pm-dark .sp-src-row select {
+  background: #2e2e3a; color: #e8e8ee; border-color: #3a3a48;
+}
+@media (max-width: 420px) {
+  .sal-item { grid-template-columns: 1fr 72px 60px 26px; gap: 4px; }
+  .sal-item input, .sal-item select { font-size: 12px; padding: 6px 4px; }
+}
+
+/* ============ v21.4 统一数据分析中心：图表 / 检索标签 + 按需展示的分析建议 ============ */
+.seg.seg-stats { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; background: transparent; padding: 0; margin: 0 0 14px; }
+.seg.seg-stats button { padding: 11px 8px; border: 1px solid var(--border); background: #fff; border-radius: 11px; color: var(--muted); font-size: 14px; font-weight: 700; box-shadow: 0 1px 3px rgba(0,0,0,.03); }
+.seg.seg-stats button.active { background: linear-gradient(135deg, var(--primary), #7c6cf7); border-color: transparent; color: #fff; box-shadow: 0 4px 12px rgba(91,79,233,.22); }
+.bar-row .pct { width: 40px; text-align: right; color: var(--muted); font-size: 11px; flex: 0 0 auto; }
+.insight-trigger { display: flex; justify-content: center; margin: 4px 0 14px; }
+.insight-trigger .btn { width: 100%; padding: 12px 14px; border-radius: 11px; border: 0; color: #fff; font-weight: 700; font-size: 14px; }
+.insight-trigger .btn.active { background: #eef0fb !important; color: var(--primary-dark) !important; border: 1px solid var(--border); box-shadow: none; }
+.insight-badge { display: inline-block; min-width: 20px; padding: 1px 7px; border-radius: 999px; background: rgba(255,255,255,.28); color: #fff; font-size: 11px; font-weight: 700; margin-left: 4px; vertical-align: 1px; }
+.insight-trigger .btn.active .insight-badge { background: var(--primary); color: #fff; }
+#insightBox > .card:first-child { margin-top: 0; }
+body.pm-dark .seg.seg-stats button { background: #2e2e3a; color: #b8b3d6; border-color: #3a3a48; }
+body.pm-dark .seg.seg-stats button.active { background: linear-gradient(135deg, var(--primary), #7c6cf7); color: #fff; }
+body.pm-dark .insight-trigger .btn { color: #fff; }
+body.pm-dark .insight-trigger .btn.active { background: #2e2e3a !important; color: #a8a4bd !important; border-color: #3a3a48; }
+body.qzb-simple .seg.seg-stats { margin-bottom: 10px; }
+body.qzb-simple .seg.seg-stats button { padding: 9px 6px; }
+body.qzb-simple .insight-trigger { margin: 2px 0 8px; }
+body.qzb-simple .insight-trigger .btn { padding: 9px 12px; }
+body.qzb-simple .bar-row { margin: 5px 0; }
+
+/* ============ v21.4 薪资组成模板：快捷条 + 后台管理面板 ============ */
+/* ============ v21.7 薪资总金额自动找平（差额记入「其他部分」） ============ */
+.sal-total-box { margin: 8px 0 10px; padding: 10px; border-radius: 10px; background: linear-gradient(135deg, #eef4ff, #f5f1ff); border: 1px solid #c9d6ff; }
+.sal-total-grid { display: grid; grid-template-columns: 1.45fr 1fr; gap: 8px; align-items: end; }
+.sal-total-box .field { margin: 0; }
+.sal-total-box .field label { font-size: 12px; font-weight: 700; color: #3454a4; margin-bottom: 4px; }
+.sal-total-box input, .sal-total-box select { width: 100%; min-width: 0; padding: 8px; font-size: 14px; border: 1px solid #b9c9f5; border-radius: 8px; background: #fff; color: var(--text); box-sizing: border-box; }
+#salTotalAmount { font-weight: 700; font-size: 15px; }
+.sal-total-hint { margin-top: 7px; font-size: 11.5px; line-height: 1.55; color: var(--muted); }
+.sal-total-hint.is-ok { color: #2c4c9c; }
+.sal-total-hint .sal-diff-v { color: #1b6e3c; font-size: 12.5px; }
+.sal-item-auto { background: #f3f6ff; border-radius: 8px; padding: 2px; }
+.sal-item-auto input, .sal-item-auto select { background: #eef2ff; color: #3454a4; border-color: #d5defa; font-weight: 600; }
+.sal-item-auto .sal-nm { font-weight: 700; }
+.sal-auto-tag { display: inline-flex; align-items: center; justify-content: center; font-size: 10px; color: #3b62c4; background: #e2ebff; border-radius: 6px; height: 26px; line-height: 1; }
+body.pm-dark .sal-total-box { background: #252b3d; border-color: #36436b; }
+body.pm-dark .sal-total-box .field label, body.pm-dark .sal-total-hint.is-ok { color: #a9c1ff; }
+body.pm-dark .sal-total-box input, body.pm-dark .sal-total-box select { background: #2e2e3a; color: #e8e8ee; border-color: #4a5578; }
+body.pm-dark .sal-item-auto, body.pm-dark .sal-item-auto input, body.pm-dark .sal-item-auto select { background: #28324c; color: #b9ccff; border-color: #3a4a73; }
+body.qzb-simple .sal-total-box { padding: 8px; margin: 6px 0 8px; }
+@media (max-width: 380px) {
+  .sal-total-grid { grid-template-columns: 1fr; gap: 6px; }
+}
+.sal-tpl-bar { display: flex; align-items: center; gap: 6px; margin: 8px 0; flex-wrap: wrap; }
+.sal-tpl-bar select { flex: 1 1 150px; min-width: 0; padding: 8px 8px; font-size: 12.5px; border: 1px solid var(--border); border-radius: 8px; background: #fff; color: var(--text); }
+.sal-tpl-bar .btn { white-space: nowrap; }
+.sal-tpl-mgr { border: 1px solid var(--border); border-radius: 12px; background: #fafbff; padding: 12px; margin-bottom: 12px; }
+.sal-tpl-list { display: flex; flex-direction: column; gap: 6px; margin: 8px 0 10px; }
+.sal-tpl-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 9px; background: #fff; }
+.sal-tpl-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.sal-tpl-info b { font-size: 13px; color: var(--text); }
+.sal-tpl-info .muted { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sal-tpl-actions { display: flex; gap: 4px; flex: 0 0 auto; }
+.sal-tpl-save { padding: 10px; border-radius: 9px; background: #fff; border: 1px dashed var(--primary); }
+.sal-tpl-save .field label { color: var(--primary-dark); }
+body.pm-dark .sal-tpl-bar select, body.pm-dark .sal-tpl-mgr, body.pm-dark .sal-tpl-row, body.pm-dark .sal-tpl-save { background: #2e2e3a; color: #e8e8ee; border-color: #3a3a48; }
+body.qzb-simple .sal-tpl-mgr { padding: 9px; margin-bottom: 8px; }
+body.qzb-simple .sal-tpl-row { padding: 6px 8px; }
+@media (max-width: 420px) {
+  .bar-row .name { width: 48px; font-size: 11.5px; }
+  .bar-row .val { width: 66px; font-size: 11.5px; }
+  .bar-row .pct { width: 34px; font-size: 10.5px; }
+  .sal-tpl-bar select { flex-basis: 100%; }
+}
+
+/* v21.5 删除分期数据清理选择弹框 */
+.ins-del-box { border: 1px solid var(--border); border-radius: 12px; padding: 11px 12px; background: #fafbfe; }
+.ins-del-title { font-weight: 700; font-size: 13.5px; margin-bottom: 6px; color: var(--text); }
+.ins-del-list { margin: 0 0 10px 18px; padding: 0; font-size: 12.5px; color: var(--muted); line-height: 1.65; }
+.ins-del-list b { color: var(--text); }
+.ins-del-opt { display: flex; align-items: flex-start; gap: 8px; padding: 9px 10px; border: 1.5px solid var(--border); border-radius: 10px; margin-bottom: 6px; cursor: pointer; background: #fff; }
+.ins-del-opt:has(input:checked) { border-color: var(--primary); background: #f5f6ff; }
+.ins-del-opt input[type="radio"] { margin-top: 3px; flex-shrink: 0; }
+.ins-del-opt b { display: block; font-size: 13.5px; color: var(--text); }
+.ins-del-opt small { display: block; font-size: 11.5px; color: var(--muted); margin-top: 2px; line-height: 1.45; }
+.ins-del-subopts { margin: 0 0 10px 24px; display: flex; flex-direction: column; gap: 6px; }
+.ins-del-subopts label { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text); cursor: pointer; line-height: 1.4; }
+.ins-del-subopts.disabled { opacity: .42; pointer-events: none; }
+.ins-del-subopts input[type="checkbox"]:disabled { cursor: not-allowed; }
+.ins-del-warn { margin-top: 9px; font-size: 11.5px; color: var(--danger); background: #fff5f5; border-radius: 8px; padding: 7px 10px; }
+body.pm-dark .ins-del-box { background: #262633; border-color: #3a3a48; }
+body.pm-dark .ins-del-opt { background: #2b2b38; border-color: #3a3a48; }
+body.pm-dark .ins-del-opt:has(input:checked) { background: #2b2d4a; border-color: var(--primary); }
+body.pm-dark .ins-del-warn { background: #3a2228; }
