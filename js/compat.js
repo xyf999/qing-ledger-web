@@ -327,8 +327,8 @@
   }
 
   function buildGoldTrades(ledger, base) {
+    // v21.8 修复：不再回退 base.payload.goldTrades，否则删光黄金交易后导出 qzb 再导入会全部复活
     const arr = (ledger.goldTrades || []).filter(t => !t.deleted);
-    if (!arr.length) return (base && base.payload && base.payload.goldTrades) || [];
     return arr.map(t => {
       const out = Object.assign({}, t._src || {}, {
         id: t.id || uid(),

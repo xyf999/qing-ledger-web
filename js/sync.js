@@ -437,7 +437,12 @@
             result.pushed = true;
             break;
           } catch (e) {
-            if (e.code === 409) { const f = await fetchFile(path, ctx); sha = f ? f.sha : null; continue; }
+            if (e.code === 409) {
+              // v21.8 修复：注册表冲突时先把云端新增账本/墓碑合并到本地，再重推，避免覆盖并发新增的账本条目
+              const f = await fetchFile(path, ctx);
+              if (f && f.data) await Store.mergeRegistry(f.data.books, cfg, f.data.tombstones);
+              sha = f ? f.sha : null; continue;
+            }
             throw e;
           }
         }
@@ -625,7 +630,13 @@
             } catch (e) {
               if (e.code === 409) {
                 const fresh = await fetchFile(fp, ctx);
-                if (fresh) { const plain = await decryptPart(fresh.data, book); if (plain) await Store.mergeRemotePartsApply(plain, cfg, book.id); blockSha = fresh.sha; continue; }
+                if (fresh) {
+                  // v21.8 修复：并发写入/改密后旧块可能解不开，不能让异常中断整本同步
+                  let plain = null;
+                  try { plain = await decryptPart(fresh.data, book); } catch (_) { plain = null; }
+                  if (plain) await Store.mergeRemotePartsApply(plain, cfg, book.id);
+                  blockSha = fresh.sha; continue;
+                }
                 blockSha = null; continue;
               }
               throw e;
@@ -642,7 +653,11 @@
       const freshManifest = await fetchFile(bp + '/manifest.json', ctx);
       manifestSha = freshManifest ? freshManifest.sha : manifestSha;
       const mf = makeManifest(ctx, blocks, book);
-      mf.verifier = verifierToWrite || (freshManifest && freshManifest.data && freshManifest.data.verifier) || null;
+      // v21.8 修复：首次同步的加密账本若没有 manifest 且未走旧文件迁移，必须补写 verifier，
+      // 否则换设备离线解锁会报「没有密码校验器」
+      mf.verifier = verifierToWrite || (freshManifest && freshManifest.data && freshManifest.data.verifier) ||
+        (book.encrypted ? await Crypto2.makeVerifier(passwordFor(book)) : null);
+      verifierToWrite = mf.verifier;
       const mfRemote = freshManifest && freshManifest.data ? freshManifest.data : null;
       const verifierChanged = !!mfRemote && JSON.stringify(mfRemote.verifier) !== JSON.stringify(mf.verifier);
       if (!readOnly && (!mfRemote || mfRemote.schemaVersion !== mf.schemaVersion || JSON.stringify(mfRemote.blocks) !== JSON.stringify(blocks) || !!mfRemote.encrypted !== !!mf.encrypted || verifierChanged)) {
@@ -657,6 +672,19 @@
         }
       }
 
+      // v21.8 修复：块推送重试失败时不得报「已同步」、清 pending/lastError，否则用户误以为云端已存
+      const pushErrMsg = (result.errors || []).length ? result.errors.join('；') : null;
+      if (pushErrMsg) {
+        result.ok = false; result.error = pushErrMsg;
+        await Store.updateBook(book.id, { sync: { lastSyncAt: new Date().toISOString(), lastError: pushErrMsg, pending: true, schemaVersion: Store.SCHEMA, layout: 'parts-v4' } });
+        const curErr = await Store.getConfig();
+        if (curErr.activeBookId === book.id) {
+          curErr.sync.pending = true; curErr.sync.lastError = pushErrMsg; curErr.sync.lastSyncAt = new Date().toISOString();
+          await Store.saveConfig(curErr);
+        }
+        if (options.onStatus) options.onStatus('error', pushErrMsg);
+        return result;
+      }
       await Store.updateBook(book.id, {
         sync: { lastSyncAt: new Date().toISOString(), lastError: null, pending: false, schemaVersion: Store.SCHEMA, layout: 'parts-v4' },
         // v8.0：把探测到的角色/私有状态缓存到设备本地字段（不进注册表）
@@ -736,7 +764,7 @@
       const newBlocks = {};
       for (const k of Object.keys(parts)) {
         const fp = bp + '/' + k + '.json';
-        const payload = await Crypto2.encrypt(parts[k], newPwd); // 显式用新密码
+        let payload = await Crypto2.encrypt(parts[k], newPwd); // 显式用新密码
         let sha = null;
         const remote = await fetchFile(fp, ctx);
         if (remote) sha = remote.sha;
@@ -747,7 +775,26 @@
             sha = wr.data.content.sha; pushed = true;
             break;
           } catch (e) {
-            if (e.code === 409) { const fresh = await fetchFile(fp, ctx); sha = fresh ? fresh.sha : null; continue; }
+            if (e.code === 409) {
+              // v21.8 修复：改密遇并发提交必须用旧密码重拉合并并重建新密码密文，解不开则中止，绝不覆盖对方数据
+              const fresh = await fetchFile(fp, ctx);
+              sha = fresh ? fresh.sha : null;
+              let merged = false;
+              if (fresh && fresh.data) {
+                try {
+                  const plain = await decryptPart(fresh.data, book);
+                  if (plain && typeof plain === 'object') {
+                    await Store.mergeRemotePartsApply(plain, cfg, book.id);
+                    merged = true;
+                  }
+                } catch (_) { merged = false; }
+              }
+              if (fresh && fresh.data && fresh.data.__enc === 1 && !merged) {
+                throw new Error('并发设备已更新云端加密块且旧密码无法解密，已停止改密以免覆盖对方数据，请先同步后再试');
+              }
+              if (merged) payload = await Crypto2.encrypt(Store.exportParts(await Store.getLedgerOf(book.id))[k], newPwd);
+              continue;
+            }
             throw e;
           }
         }

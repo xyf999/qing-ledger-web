@@ -1,10 +1,11 @@
-/* 轻账本 · 界面与交互 (app.js) v20.6 */
+/* 轻账本 · 界面与交互 (app.js) v24.1 */
 (function () {
   'use strict';
   // v18.5：暴露版本与四板块能力标记，供 index.html 部署自检识别「app.js 是否为旧版」。
   // 苹果端若只传了新 index.html 而漏传 app.js，会停在旧交互（tab 显示但点击无反应），此处让自检能报出来。
-  window.__QZB_APP_VER = '21.7';
+  window.__QZB_APP_VER = '24.1';
   window.__QZB_APP_PMVIEWS = true;
+  window.__QZB_CASH_VIEW = true;
 
   const $ = id => document.getElementById(id);
   // v21.3 简洁模式：隐藏全局非必要说明提示词，把空间还给功能（仅本机界面偏好，不动账本数据）
@@ -50,6 +51,65 @@
   let mineFilter = 'mine'; // 明细页：mine=只看我的（本机创建），all=查看全部
   // v17.5 项目流水显示偏好：默认不显示项目管理产生的流水，可勾选一起查看筛选。本机偏好，非业务数据。
   let showProjectFlows = (() => { try { return localStorage.getItem('qing_show_project_flows') === '1'; } catch (e) { return false; } })();
+  // v22.0 资产流水显示偏好：默认不显示资产模块产生的流水（分期还款/黄金/借欠款等），可勾选查看。本机偏好。
+  let showAssetFlows = (() => { try { return localStorage.getItem('qing_show_asset_flows') === '1'; } catch (e) { return false; } })();
+  let astFlowOpen = (() => { try { return localStorage.getItem('qing_ast_flow_open') === '1'; } catch (e) { return false; } })();
+  // 资产模块产生的账本流水判定（分期还款 / 黄金 / 借欠款 / 资产科目变动）
+  function isAssetFlow(r) {
+    if (!r) return false;
+    if (r.sourceModule === 'asset' || r.flowKind === 'installment' || r.sourceType === 'installment') return true;
+    return /^(asset|gold|loan|liability)/.test(String(r.flowKind || r.sourceType || ''));
+  }
+  // 金额区间解析（元 → 分）；返回 null 表示未填，NaN 表示输入无效
+  function amountBoundFen(val) {
+    const s = String(val == null ? '' : val).trim();
+    if (!s) return null;
+    const n = parseFloat(s);
+    return isFinite(n) && n >= 0 ? Math.round(n * 100) : NaN;
+  }
+  function inAmountRange(fen, minFen, maxFen) {
+    if (Number.isFinite(minFen) && fen < minFen) return false; // NaN 视为未填，忽略
+    if (Number.isFinite(maxFen) && fen > maxFen) return false;
+    return true;
+  }
+  // v23.0 顶栏 fixed 常驻：动态同步实际高度到 body padding-top，避免任何机型遮挡内容
+  function syncTopbarHeight() {
+    const tb = document.querySelector('.topbar');
+    if (tb) document.documentElement.style.setProperty('--topbar-h', Math.ceil(tb.getBoundingClientRect().height) + 'px');
+  }
+  window.addEventListener('resize', syncTopbarHeight);
+  window.addEventListener('orientationchange', () => setTimeout(syncTopbarHeight, 200));
+  // v23.0 多选 chips：空集合 = 全部；点选可多选，再点取消
+  function paintMultiChips(box, sel) {
+    if (!box) return;
+    box.querySelectorAll('button[data-val]').forEach(b => b.classList.toggle('on', sel.has(b.dataset.val)));
+  }
+  function makeMultiChips(id, onChange) {
+    const box = $(id), sel = new Set();
+    if (box) box.addEventListener('click', e => {
+      const btn = e.target.closest('button[data-val]');
+      if (!btn || !box.contains(btn)) return;
+      const v = btn.dataset.val;
+      if (sel.has(v)) sel.delete(v); else sel.add(v);
+      paintMultiChips(box, sel);
+      if (onChange) onChange(sel);
+    });
+    return { box, set: sel, paint: () => paintMultiChips(box, sel) };
+  }
+  const listTypes = makeMultiChips('filterTypeChips', () => renderList());
+  const listCats = makeMultiChips('filterCategoryChips', () => renderList());
+  const pmSearchProjs = makeMultiChips('pmSearchProjectChips', () => renderPmSearch());
+  const pmSearchTypes = makeMultiChips('pmSearchTypeChips', () => renderPmSearch());
+  const pmFlowTypes = makeMultiChips('pmFlowChips', () => renderPmFlows());
+  const pmOpsTypes = makeMultiChips('pmOpsChips', () => renderPmOps());
+  const fcExpandBox = $('filterCategoryChips');
+  if (fcExpandBox) fcExpandBox.addEventListener('click', e => {
+    const btn = e.target.closest('[data-fc-expand]');
+    if (!btn) return;
+    fcExpandBox.dataset.expanded = btn.dataset.fcExpand;
+    fcExpandBox.dataset.sig = '';
+    renderList();
+  });
   let aiMultiItems = [];   // 智能录入弹窗：解析出的多笔记录（可编辑）
   let syncTimer = null, toastTimer = null;
   // 分摊金额口径：personal=按个人份额，total=按全额（含他人分摊）。本机偏好。
@@ -62,6 +122,12 @@
   // 取记录在某口径下的入账金额（分）
   // 分摊记录：个人口径=个人应承担份额(personalAmount/splitEach)，全额口径=整笔(splitTotal/amount)
   function effAmount(r) {
+    // v24.0 无余额流水账：现金流父账单不计入报表，每月成本子账单计入报表（即使 noCharge 只表示不扣账户）
+    if (r.isAmortCost) {
+      if (amountBasis === 'total') return r.amount;
+      return r.personalAmount != null ? r.personalAmount : r.amount;
+    }
+    if (r.isAmortized) return 0;
     // v20.6 自用等留痕流水不重复计费（成本已在采购时计入）
     if (r.noCharge) return 0;
     if (r.mode === 'split') {
@@ -71,6 +137,28 @@
       return r.amount;
     }
     return r.amount;
+  }
+  // v24.0 明细现金流口径：摊销父账单按支付日实际总金额展示（含他人，便于对账），其余沿用当前口径
+  function cashAmount(r) {
+    if (r.isAmortCost || r.noCharge) return 0;
+    if (r.isAmortized) return r.amount;
+    return effAmount(r);
+  }
+  // v24.1 现金流 / 真实成本查询口径（本机界面偏好，不动账本数据，手填数据始终优先）
+  // cash：支付日实际资金进出，父账单按总金额（含他人代付）计，用于资金对账
+  // cost：归属月个人真实成本，按每月 1 号子账单（我的应付÷期数）计，剔除他人与跨期错配
+  let listCashMode = (() => { try { return localStorage.getItem('qing_list_cash_mode') === 'cost' ? 'cost' : 'cash'; } catch (e) { return 'cash'; } })();
+  let statsCashMode = (() => { try { return localStorage.getItem('qing_stats_cash_mode') === 'cash' ? 'cash' : 'cost'; } catch (e) { return 'cost'; } })();
+  function viewAmount(r, mode) { return mode === 'cash' ? cashAmount(r) : effAmount(r); }
+  function setListCashMode(v) {
+    listCashMode = v === 'cost' ? 'cost' : 'cash';
+    try { localStorage.setItem('qing_list_cash_mode', listCashMode); } catch (e) {}
+    document.querySelectorAll('#cashModeSeg button').forEach(x => x.classList.toggle('active', x.dataset.cmode === listCashMode));
+  }
+  function setStatsCashMode(v) {
+    statsCashMode = v === 'cash' ? 'cash' : 'cost';
+    try { localStorage.setItem('qing_stats_cash_mode', statsCashMode); } catch (e) {}
+    document.querySelectorAll('#statsCashModeSeg button').forEach(x => x.classList.toggle('active', x.dataset.scmode === statsCashMode));
   }
 
   function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m])); }
@@ -121,13 +209,17 @@
     'btnSave', 'btnAddPerson', 'edSave', 'gtSave', 'gtDelete', 'fSave', 'fDelete',
     'lfSave', 'lfDelete', 'btnAddGoldTrade', 'btnGoldPriceSave', 'btnAddAccount',
     'btnAddLiability', 'btnAddLoan', 'btnReset', 'btnResetLocal', 'bkDelete', 'bkSave',
-    'btnImport', 'btnImportCsv', 'btnImportCfg', 'btnNewBook', 'btnAddExpenseCat', 'btnAddIncomeCat'
+    'btnImport', 'btnImportCsv', 'btnImportCfg', 'btnNewBook', 'btnAddExpenseCat', 'btnAddIncomeCat',
+    // v21.8 修复：补齐存钱计划工作台 / 薪资模板 / 分期删除等新增写入口，只读角色不得改动
+    'btnSpSave', 'btnFxAdd', 'btnSalSave', 'btnSalTplSaveCurrent', 'btnInstDelConfirm', 'btnInsDeleteLoan'
   ]);
   document.addEventListener('click', e => {
     const t = e.target.closest('button, [data-del], [data-act]');
     if (!t) return;
     const id = t.id || '';
-    const isWrite = WRITE_IDS.has(id) || t.hasAttribute('data-del') || (t.getAttribute('data-act') === 'edit');
+    const isWrite = WRITE_IDS.has(id) || t.hasAttribute('data-write') ||
+      Array.from(t.attributes).some(a => a.name === 'data-del' || a.name.endsWith('-del')) ||
+      (t.getAttribute('data-act') === 'edit');
     if (!isWrite) return;
     // v16.14：加密账本未解锁 → 拦截一切增删改，并重新弹出解锁框。
     // 这是覆盖所有录入入口的兜底：未解锁的账本绝不写入任何数据（那些数据也不会被同步）。
@@ -177,9 +269,56 @@
   }
   document.querySelectorAll('.tabbar button').forEach(b => b.addEventListener('click', () => go(b.dataset.page)));
 
+  // v23.1 左右滑动切换底部五个主标签（明细 / 项目 / 资产 / 分析 / 设置）
+  window.__QZB_SWIPE_NAV = true;
+  window.__QZB_MULTIMODE = true;
+  (function enableTabSwipe() {
+    const order = ['list', 'project', 'assets', 'stats', 'settings'];
+    let sx = 0, sy = 0, st = 0, active = false;
+    const ignore = t => {
+      if (!t || !t.closest) return false;
+      if (t.closest('#modalMask.show, #modeSheetMask.show, #aiSheetMask.show, .topbar, .tabbar, input, textarea, select, .ins-table-wrap, .ins-pv-scroll, .ins-year-filter, .chip-group, .pm-date-quick, [data-no-swipe]')) return true;
+      let el = t;
+      while (el && el !== document.body) {
+        if (el.scrollWidth > el.clientWidth + 4 && /auto|scroll/.test(getComputedStyle(el).overflowX)) return true;
+        el = el.parentElement;
+      }
+      return false;
+    };
+    document.addEventListener('touchstart', e => {
+      const mask = $('modalMask');
+      const page = document.querySelector('.page.active')?.id.replace('page-', '');
+      if (e.touches.length !== 1 || (mask && mask.classList.contains('show')) || !order.includes(page) || ignore(e.target)) {
+        active = false; return;
+      }
+      sx = e.touches[0].clientX; sy = e.touches[0].clientY; st = Date.now(); active = true;
+    }, { passive: true });
+    document.addEventListener('touchend', e => {
+      if (!active) return;
+      active = false;
+      const ch = e.changedTouches[0]; if (!ch) return;
+      const dx = ch.clientX - sx, dy = ch.clientY - sy;
+      if (Date.now() - st > 1200 || Math.abs(dx) < 64 || Math.abs(dx) < Math.abs(dy) * 1.4) return;
+      const page = document.querySelector('.page.active')?.id.replace('page-', '');
+      const i = order.indexOf(page), next = i + (dx < 0 ? 1 : -1);
+      if (next < 0 || next >= order.length) return;
+      go(order[next]);
+      const el = document.querySelector('.page.active');
+      if (el) {
+        el.classList.remove('swipe-in-l', 'swipe-in-r');
+        void el.offsetWidth;
+        el.classList.add(dx < 0 ? 'swipe-in-l' : 'swipe-in-r');
+        setTimeout(() => el.classList.remove('swipe-in-l', 'swipe-in-r'), 260);
+      }
+    }, { passive: true });
+    document.addEventListener('touchcancel', () => { active = false; }, { passive: true });
+  })();
+
   // v17.8 安卓返回键 / 侧滑手势：逐级回退而不是直接退出 APP。
   // 顺序：弹窗 → 项目详情 → 项目管理子板块 → 回到明细首页；最后才交给系统退出。
   window.__qzbBack = function () {
+    const ms = $('modeSheetMask');
+    if (ms && ms.classList.contains('show')) { closeModeSheet(); return true; }
     const mask = $('modalMask');
     if (mask && mask.classList.contains('show')) {
       // v17.9：优先执行当前弹窗的返回动作（与「取消」一致），没有动作才直接关闭
@@ -193,8 +332,34 @@
     if (active && active.id !== 'page-list') { go('list'); return true; }
     return false;
   };
-  // 悬浮 + 记账：记录来源页，保存后返回（视频式交互）
-  $('fabAdd').onclick = () => go('add');
+  // v24.0 统一入口：点「记一笔」先弹底部模式选择器（普通记账 / 多人分摊 / 贷款分期）
+  let modeSheetPref = (() => { try { return localStorage.getItem('qing_mode_sheet_skip') === '1'; } catch (e) { return false; } })();
+  function openModeSheet() {
+    if (modeSheetPref) { go('add'); setMode('direct'); return; }
+    $('chkModeSheetPref').checked = modeSheetPref;
+    $('modeSheetMask').classList.add('show');
+  }
+  function closeModeSheet() { $('modeSheetMask').classList.remove('show'); }
+  $('fabAdd').onclick = openModeSheet;
+  $('modeSheetClose').onclick = closeModeSheet;
+  $('modeSheetMask').addEventListener('click', e => { if (e.target === $('modeSheetMask')) closeModeSheet(); });
+  $('chkModeSheetPref').onchange = function () {
+    modeSheetPref = this.checked;
+    try { localStorage.setItem('qing_mode_sheet_skip', modeSheetPref ? '1' : '0'); } catch (e) {}
+  };
+  document.querySelectorAll('.mode-opt').forEach(btn => btn.onclick = () => {
+    const k = btn.dataset.ms;
+    closeModeSheet();
+    if (k === 'loan') {
+      go('assets');
+      atab = 'installment'; syncAssetTabs();
+      openInstallmentForm();
+    } else if (k === 'share') {
+      go('add'); setMode('split'); setShareEnabled(true);
+    } else {
+      go('add'); setMode('direct'); setShareEnabled(false);
+    }
+  });
   // 悬浮 ✨ 智能录入：打开图三风格弹窗
   $('fabAi').onclick = openAiSheet;
   $('btnManageBooks').onclick = () => go('books');
@@ -429,7 +594,7 @@
       const name = $('bkName').value.trim();
       if (!name) { toast('请填写账本名称'); return; }
       const encrypted = true; // v8.0 强制加密
-      const newPwd = $('bkNewPwd').value.trim();
+      const newPwd = $('bkNewPwd').value; // v21.8 修复：密码不 trim，避免首尾空格被静默改写导致换设备解锁失败
       // 新建、或把未加密账本升级为加密时，必须设置密码；已加密账本留空则保持原密码
       const needPwd = !exist || !b.encrypted || !!newPwd;
       if (needPwd && newPwd.length < 4) { toast('请设置至少 4 位的加密密码'); return; }
@@ -545,7 +710,7 @@
         const color = m.color || '';
         const emoStyle = color ? ` style="background:${esc(color)}22"` : '';
         return `<div class="cat-cell ${c === sel.value ? 'on' : ''}" data-cat="${esc(c)}">
-        <span class="emo"${emoStyle}>${emo}</span><span class="nm">${esc(c)}</span>
+        <span class="emo"${emoStyle}>${esc(emo)}</span><span class="nm">${esc(c)}</span>
       </div>`;
       }).join('');
       grid.querySelectorAll('.cat-cell').forEach(cell => cell.onclick = () => {
@@ -598,9 +763,24 @@
     }
   };
 
-  // ---------- 四种录入模式 ----------
+  // ---------- 四种录入模式 + v24.0 多人分摊 / 周期摊销 ----------
   let inputMode = 'direct';
   let selectedPeople = new Set();
+  let shareCustom = {}; // 自定义各人承担金额（元）
+  function setShareEnabled(on) {
+    const chk = $('chkShare'); if (!chk) return;
+    chk.checked = !!on;
+    $('shareBox').classList.toggle('hidden', !on);
+    if (on) $('addAdvFold').open = true;
+    renderPeoplePicker();
+  }
+  function setAmortEnabled(on) {
+    const chk = $('chkAmort'); if (!chk) return;
+    chk.checked = !!on;
+    $('amortBox').classList.toggle('hidden', !on);
+    if (on) $('addAdvFold').open = true;
+    updateCalc();
+  }
   function setMode(mode) {
     inputMode = mode;
     document.querySelectorAll('#modeSeg button').forEach(b => b.classList.toggle('active', b.dataset.mode === mode));
@@ -613,16 +793,32 @@
       const rate = (ledger && typeof ledger.feeRate === 'number') ? ledger.feeRate : 1.6;
       if (!$('xyFeeRate').value) $('xyFeeRate').value = rate;
     }
-    if (mode === 'split') renderPeoplePicker();
+    if (mode === 'split') setShareEnabled(true);
     updateCalc();
   }
   document.querySelectorAll('#modeSeg button').forEach(b => b.onclick = () => setMode(b.dataset.mode));
+  $('chkShare').onchange = function () { setShareEnabled(this.checked); };
+  $('chkAmort').onchange = function () { setAmortEnabled(this.checked); };
+  $('chkShareCustom').onchange = function () {
+    $('shareCustomBox').classList.toggle('hidden', !this.checked);
+    if (this.checked) renderShareCustom(); else updateCalc();
+  };
+  document.querySelectorAll('#amortQuick button').forEach(b => b.onclick = () => {
+    $('amortMonths').value = b.dataset.m;
+    paintAmortQuick(); updateCalc();
+  });
+  function paintAmortQuick() {
+    const v = String($('amortMonths').value || '');
+    document.querySelectorAll('#amortQuick button').forEach(b => b.classList.toggle('on', b.dataset.m === v));
+  }
+  $('amortMonths').oninput = () => { paintAmortQuick(); updateCalc(); };
 
   // 快捷金额：首次填入，再次点击累加
   document.querySelectorAll('#quickAmounts button').forEach(b => b.onclick = () => {
     const cur = parseFloat($('amount').value) || 0;
     if (b.dataset.q === 'clear') { $('amount').value = ''; return; }
     $('amount').value = String(Math.round((cur + Number(b.dataset.q)) * 100) / 100);
+    updateCalc();
   });
 
   // 分摊人选择器（记住常用分摊人）
@@ -644,7 +840,24 @@
       if (!selectedPeople.size) selectedPeople.add('我');
       renderPeoplePicker(); updateCalc();
     });
+    if ($('chkShareCustom')?.checked) renderShareCustom();
     updateCalc();
+  }
+  function renderShareCustom() {
+    const box = $('shareCustomBox'); if (!box) return;
+    const people = [...selectedPeople];
+    const total = Math.round(calcAmount() * 100);
+    const avg = Math.floor(total / Math.max(1, people.length));
+    box.innerHTML = people.map(p => {
+      const v = shareCustom[p] != null ? shareCustom[p] : (p === '我' ? '' : (avg / 100).toFixed(2));
+      return `<div class="share-custom-row"><span>${esc(p)}${p === '我' ? '（自动找平）' : ''}</span>
+        <input type="number" inputmode="decimal" step="0.01" min="0" data-sp-person="${esc(p)}" value="${v}" ${p === '我' ? 'readonly' : ''} placeholder="0.00"></div>`;
+    }).join('') + '<div class="hint" style="margin-top:4px">填写他人承担金额，「我的应付」＝总金额 − 他人合计</div>';
+    box.querySelectorAll('[data-sp-person]').forEach(el => {
+      if (el.readOnly) return;
+      el.oninput = () => { shareCustom[el.dataset.spPerson] = el.value; updateCalc(true); };
+    });
+    updateCalc(true);
   }
   $('btnAddPerson').onclick = async () => {
     const name = $('newPerson').value.trim();
@@ -658,6 +871,7 @@
       toast('已添加并记住分摊人：' + name);
     } else toast('该分摊人已存在');
     $('newPerson').value = '';
+    selectedPeople.add(name);
     renderPeoplePicker();
   };
 
@@ -676,7 +890,33 @@
     if (inputMode === 'split') return parseFloat($('spAmount').value) || 0;
     return 0;
   }
-  function updateCalc() {
+  // 第一步归属过滤：我的总成本 = 支付总额 − 他人承担金额（全部分，严格守恒）
+  function computeShareFen() {
+    const totalFen = Math.max(0, Math.round(calcAmount() * 100));
+    const enabled = !!($('chkShare') && $('chkShare').checked);
+    const people = [...selectedPeople];
+    if (!enabled || people.length <= 1) return { enabled, totalFen, people, myFen: totalFen, othersFen: 0, each: totalFen, custom: null };
+    const customOn = !!($('chkShareCustom') && $('chkShareCustom').checked);
+    let othersFen = 0, custom = null;
+    if (customOn) {
+      custom = {};
+      people.filter(p => p !== '我').forEach(p => {
+        const v = Math.max(0, Math.round((parseFloat(shareCustom[p]) || 0) * 100));
+        custom[p] = v; othersFen += v;
+      });
+      if (othersFen > totalFen) {
+        // 他人合计超过总金额时自动按平均处理，避免「我的应付」为负
+        othersFen = 0; custom = null;
+      }
+    }
+    if (!custom) {
+      const each = Math.floor(totalFen / people.length);
+      othersFen = each * (people.length - 1);
+    }
+    const myFen = Math.max(0, totalFen - othersFen);
+    return { enabled, totalFen, people, myFen, othersFen, each: Math.floor(totalFen / people.length), custom };
+  }
+  function updateCalc(keepCustomInputs) {
     if (inputMode === 'unit') {
       const p = parseFloat($('unitPrice').value) || 0, q = parseFloat($('unitQty').value) || 0;
       $('unitTotal').textContent = yuan(Math.round(p * q * 100));
@@ -687,13 +927,26 @@
       $('xyFeeShow').value = '¥' + fee.toFixed(2);
       $('xyNet').textContent = yuan(Math.round((gross - fee) * 100));
     } else if (inputMode === 'split') {
-      const total = parseFloat($('spAmount').value) || 0;
-      const n = Math.max(1, selectedPeople.size);
-      $('spEach').textContent = yuan(Math.round(total / n * 100));
+      const s = computeShareFen();
+      $('spEach').textContent = yuan(s.each);
+    }
+    const sh = computeShareFen();
+    if ($('spMyPay')) $('spMyPay').textContent = yuan(sh.enabled ? sh.myFen : sh.totalFen);
+    if ($('chkShareCustom')?.checked) {
+      if (!keepCustomInputs) renderShareCustom();
+      else {
+        const myInput = $('shareCustomBox').querySelector('[data-sp-person="我"]');
+        if (myInput) myInput.value = (sh.myFen / 100).toFixed(2);
+      }
+    }
+    if ($('chkAmort')?.checked) {
+      const m = Math.min(120, Math.max(2, parseInt($('amortMonths').value, 10) || 3));
+      // 第二步时间过滤：每月计入报表金额 = 我的总成本 ÷ 分摊期数（末期倒挤）
+      $('amortMonthly').textContent = yuan(Math.ceil(sh.myFen / m)) + ` · 共 ${m} 期`;
     }
   }
-  ['amount', 'unitPrice', 'unitQty', 'xyAmount', 'xyFeeRate', 'spAmount'].forEach(id => {
-    const el = $(id); if (el) el.oninput = updateCalc;
+  ['amount', 'unitPrice', 'unitQty', 'xyAmount', 'xyFeeRate', 'spAmount', 'amortMonths'].forEach(id => {
+    const el = $(id); if (el) el.oninput = () => updateCalc();
   });
 
   $('btnSave').onclick = async () => {
@@ -712,13 +965,27 @@
       const fee = Math.round(gross * rate) / 100;
       meta.gross = Math.round(gross * 100); meta.feeRate = rate; meta.fee = Math.round(fee * 100);
       note = (note ? note + ' · ' : '') + `闲鱼成交额¥${gross.toFixed(2)} 手续费¥${fee.toFixed(2)}`;
-    } else if (inputMode === 'split') {
-      const total = parseFloat($('spAmount').value) || 0;
-      const people = [...selectedPeople];
-      const each = Math.round(total / Math.max(1, people.length) * 100);
-      meta.splitPeople = people; meta.splitEach = each;
-      meta.splitTotal = Math.round(total * 100); meta.personalAmount = each;
-      note = (note ? note + ' · ' : '') + `全额¥${total.toFixed(2)}·${people.length}人分摊，每人¥${(each / 100).toFixed(2)}`;
+    }
+    const sh = computeShareFen();
+    if (sh.enabled) {
+      meta.mode = 'split';
+      meta.splitPeople = sh.people; meta.splitEach = sh.each;
+      meta.splitTotal = sh.totalFen; meta.personalAmount = sh.myFen;
+      meta.othersShareAmount = sh.othersFen;
+      meta.isShared = true; meta.myShareAmount = sh.myFen;
+      meta.is_shared = true; meta.my_share_amount = sh.myFen; meta.others_share_amount = sh.othersFen;
+      note = (note ? note + ' · ' : '') + `全额¥${(sh.totalFen / 100).toFixed(2)}·${sh.people.length}人分摊，我的应付¥${(sh.myFen / 100).toFixed(2)}` +
+        (sh.othersFen > 0 ? `，含他人¥${(sh.othersFen / 100).toFixed(2)}` : '');
+      if (sh.custom) meta.splitCustom = sh.custom;
+    }
+    const amortOn = !!($('chkAmort') && $('chkAmort').checked);
+    const amortMonths = amortOn ? Math.min(120, Math.max(2, parseInt($('amortMonths').value, 10) || 3)) : 0;
+    if (amortOn) {
+      const monthly = Math.ceil(sh.myFen / amortMonths);
+      meta.isAmortized = true; meta.amortizationMonths = amortMonths;
+      meta.monthlyCost = monthly; meta.amortMyCostFen = sh.myFen; meta.amortTotalFen = sh.totalFen;
+      meta.is_amortized = true; meta.amortization_months = amortMonths; meta.monthly_cost = monthly;
+      note = (note ? note + ' · ' : '') + `摊销${amortMonths}期·每月报表¥${(monthly / 100).toFixed(2)}`;
     }
     // v16.7 记账 0 延迟：一次本地落盘（含记住支付方式），立即渲染明细，同步走后台，不阻塞前端
     let pmName = ($('paymentMethod')?.value || '').trim();
@@ -726,17 +993,20 @@
     const saveBtn = $('btnSave'); const saveTxt = saveBtn ? saveBtn.textContent : '';
     if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = '录入中…'; }
     try {
-      await Store.addRecord({
+      const parent = await Store.addRecord({
         type: currentType, amount, category: $('category').value,
         date: $('date').value || today(), note, accountId: $('account').value || null,
         paymentMethod: pmName, ...meta
       }, cfg, { rememberPayment: pmName }); // 支付记忆并入本次落盘，省一次读写
+      if (amortOn) await Store.buildAmortChildren(parent.id, cfg);
       if (inputMode === 'xianyu') {
         const rate = parseFloat($('xyFeeRate').value) || 0;
         if (rate !== (ledger.feeRate || 1.6)) { await Store.setLedgerMeta({ feeRate: rate }, cfg); }
       }
-      ['amount', 'note', 'unitPrice', 'unitQty', 'xyAmount', 'spAmount'].forEach(id => { if ($(id)) $(id).value = ''; });
-      selectedPeople = new Set(['我']);
+      ['amount', 'note', 'unitPrice', 'unitQty', 'xyAmount', 'spAmount', 'amortMonths'].forEach(id => { if ($(id)) $(id).value = ''; });
+      selectedPeople = new Set(['我']); shareCustom = {};
+      $('chkShareCustom').checked = false; $('shareCustomBox').classList.add('hidden');
+      setShareEnabled(false); setAmortEnabled(false);
       updateCalc();
       // 立即切回明细并渲染（本地数据已落盘，renderList 从 IndexedDB 读，毫秒级）
       go('list');
@@ -754,7 +1024,7 @@
   };
 
   // ---------- 明细 / 分析 ----------
-  let listRange = 'all';
+  let listRange = 'month'; // v23.0 筛选条件默认本月
   function pad2(n) { return String(n).padStart(2, '0'); }
   function monthKeyOf(dateStr) { return (dateStr || '').slice(0, 7); }
   function monthEnd(y, m) { return new Date(y, m + 1, 0).getDate(); } // m 为 0 基月份，返回该月天数
@@ -792,78 +1062,160 @@
     }
     return [...set];
   }
+  let renderListSeq = 0;
   async function renderList() {
+    const seq = ++renderListSeq;
     ledger = await Store.getLedger();
+    if (seq !== renderListSeq) return; // v24.1 防止快速切换口径时旧渲染乱序覆盖新界面
     const acctName = id => { const a = (ledger.accounts || []).find(x => x.id === id); return a ? a.name : ''; };
     const recs = ledger.records.filter(r => !r.deleted);
-    // 分类下拉（保留已选）；并入历史记录用到的分类，支持删除分类后"保留查询"
+    // v23.0 分类多选 chips（保留已选）；并入历史记录用到的分类，支持删除分类后"保留查询"
     const allCats = [...new Set([...(ledger.categories?.expense || []), ...(ledger.categories?.income || []), ...recs.map(r => r.category).filter(Boolean)])];
-    const fc = $('filterCategory'), prevCat = fc.value || 'all';
-    fc.innerHTML = '<option value="all">全部分类</option>' + allCats.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('');
-    fc.value = prevCat;
+    const fcBox = $('filterCategoryChips');
+    if (fcBox) {
+      [...listCats.set].forEach(c => { if (!allCats.includes(c)) listCats.set.delete(c); });
+      // v23.0 已选分类优先显示；默认最多 8 个保持紧凑，点「+更多」展开全部
+      const ordered = [...listCats.set, ...allCats.filter(c => !listCats.set.has(c))];
+      const showAll = fcBox.dataset.expanded === '1';
+      const visible = showAll ? ordered : ordered.slice(0, 8);
+      const sig = visible.join('|') + (showAll || ordered.length <= 8 ? '' : '|more');
+      if (fcBox.dataset.sig !== sig) {
+        fcBox.dataset.sig = sig;
+        fcBox.innerHTML = visible.map(c => `<button type="button" data-val="${esc(c)}">${esc(c)}</button>`).join('') +
+          (ordered.length > 8 ? `<button type="button" class="fc-expand" data-fc-expand="${showAll ? '0' : '1'}">${showAll ? '收起' : '+更多'}</button>` : '');
+      }
+      listCats.paint();
+    }
+    listTypes.paint();
     // 范围按钮给出的日期边界，可被自定义日期覆盖
     const [rbFrom, rbTo] = rangeBounds(listRange);
     const from = $('filterFrom').value || rbFrom, to = $('filterTo').value || rbTo;
-    const ftype = $('filterType').value, fcat = fc.value, kw = ($('filterKeyword').value || '').trim().toLowerCase();
+    const kw = ($('filterKeyword').value || '').trim().toLowerCase();
+    const minFen = amountBoundFen($('filterAmountMin')?.value), maxFen = amountBoundFen($('filterAmountMax')?.value);
     const myId = (cfg && cfg.deviceId) || (ledger && ledger.deviceId);
     if ($('filterShowProjectFlows')) $('filterShowProjectFlows').checked = showProjectFlows;
-    const inRange = recs.filter(r => {
+    if ($('filterShowAssetFlows')) $('filterShowAssetFlows').checked = showAssetFlows;
+    const mode = listCashMode;
+    document.querySelectorAll('#cashModeSeg button').forEach(x => x.classList.toggle('active', x.dataset.cmode === mode));
+    const viewAmt = r => viewAmount(r, mode);
+    const baseFilter = r => {
       // v17.5 项目流水默认隐藏：项目管理模块产生的流水默认不进总账明细，勾选"显示项目流水"后一起筛选
       if (!showProjectFlows && r.sourceModule === 'project_mgmt') return false;
+      // v22.0 资产流水默认不显示：分期还款/黄金/借欠款等资产模块流水，勾选"显示资产流水"后一起筛选
+      if (!showAssetFlows && isAssetFlow(r)) return false;
       if (mineFilter === 'mine' && r.createdBy && r.createdBy !== myId) return false; // 只看我的：排除其他设备创建的
       if (from && r.date < from) return false;
       if (to && r.date > to) return false;
-      if (ftype !== 'all' && r.type !== ftype) return false;
-      if (fcat !== 'all' && r.category !== fcat) return false;
-      if (kw && !((r.note || '') + r.category).toLowerCase().includes(kw)) return false;
+      if (listTypes.set.size && !listTypes.set.has(r.type)) return false;
+      if (listCats.set.size && !listCats.set.has(r.category)) return false;
+      const amt = viewAmt(r);
+      if (!inAmountRange(amt, minFen, maxFen)) return false;
+      if (kw) {
+        const yuanVal = (amt / 100);
+        const hay = [
+          r.note || '', r.category || '', acctName(r.accountId) || '', r.paymentMethod || '',
+          r.projectId ? (pmProjName(r.projectId) || '项目') : '', r.loanName || '', r.flowKind || '',
+          r.sourceType || '', r.mode === 'split' ? '分摊' : '', r.noCharge ? '留痕' : '',
+          yuanVal.toFixed(2), String(yuanVal), (r.amount / 100).toFixed(2)
+        ].join(' ').toLowerCase();
+        if (!hay.includes(kw)) return false;
+      }
       return true;
-    });
-    const income = inRange.filter(r => r.type === 'income').reduce((s, r) => s + effAmount(r), 0);
-    const expense = inRange.filter(r => r.type === 'expense').reduce((s, r) => s + effAmount(r), 0);
+    };
+    // v24.1 现金流 / 真实成本两种查询口径统一联动（顶部统计 + 明细列表 + 金额/关键词筛选）：
+    // cash：支付日现金流父账单全额（含他人代付），用于资金对账；排除每月 1 号成本子账单
+    // cost：归属月真实成本子账单（我的应付÷期数，剔除外人），排除付款父账单
+    const reportRecs = recs.filter(baseFilter);
+    const inRange = reportRecs.filter(r => mode === 'cash' ? !r.isAmortCost : !r.isAmortized);
+    const income = inRange.filter(r => r.type === 'income').reduce((s, r) => s + viewAmt(r), 0);
+    const expense = inRange.filter(r => r.type === 'expense').reduce((s, r) => s + viewAmt(r), 0);
+    const hasAmort = reportRecs.some(r => r.isAmortized || r.isAmortCost);
     if ($('basisList')) $('basisList').value = amountBasis;
-    $('summaryMonth').textContent = (from || to) ? `${from || '最早'} ~ ${to || '至今'}` : '全部时间';
+    const rangeTxt = (from || to) ? `${from || '最早'} ~ ${to || '至今'}` : '全部时间';
+    $('summaryMonth').textContent = rangeTxt + (mode === 'cash' ? ' · 现金流口径（支付日实际进出）' : ' · 真实成本口径（归属月个人摊销）');
     $('summaryBalance').textContent = yuan(income - expense);
     $('summaryIncome').textContent = yuan(income);
     $('summaryExpense').textContent = yuan(expense);
     $('summaryCount').textContent = inRange.length;
+    // 存在摊销 / 分摊时给出两口径支出对照，一点即可互换
+    const cmp = $('cashCompare');
+    if (cmp) {
+      if (hasAmort) {
+        const cashExp = reportRecs.filter(r => !r.isAmortCost && r.type === 'expense').reduce((s, r) => s + cashAmount(r), 0);
+        const costExp = reportRecs.filter(r => r.type === 'expense').reduce((s, r) => s + effAmount(r), 0);
+        cmp.classList.remove('hidden');
+        const target = mode === 'cash' ? 'cost' : 'cash';
+        cmp.innerHTML = `<span>现金流支出 <b>${yuan(cashExp)}</b> ｜ 真实成本 <b>${yuan(costExp)}</b>` +
+          (cashExp !== costExp ? ` ｜ 差额 <b>${yuan(Math.abs(cashExp - costExp))}</b>（含他人代付或跨期待摊）` : '') +
+          `</span> <button type="button" class="cc-switch" data-cc-switch="${target}">切到${target === 'cash' ? '现金流' : '真实成本'} ›</button>`;
+        // 事件委托绑定一次，避免列表重绘时旧按钮闭包失效
+        if (!cmp.dataset.bound) {
+          cmp.dataset.bound = '1';
+          cmp.addEventListener('click', e => {
+            const btn = e.target.closest('[data-cc-switch]');
+            if (!btn) return;
+            setListCashMode(btn.dataset.ccSwitch);
+            renderList();
+          });
+        }
+      } else { cmp.classList.add('hidden'); cmp.innerHTML = ''; }
+    }
     const order = $('sortOrder').value;
     const list = inRange.slice().sort((a, b) => {
       if (order === 'date_asc') return a.date.localeCompare(b.date);
-      if (order === 'amount_desc') return b.amount - a.amount;
-      if (order === 'amount_asc') return a.amount - b.amount;
+      if (order === 'amount_desc') return viewAmt(b) - viewAmt(a);
+      if (order === 'amount_asc') return viewAmt(a) - viewAmt(b);
       return b.date.localeCompare(a.date) || Date.parse(b.createdAt) - Date.parse(a.createdAt);
     });
-    $('recordCount').textContent = `收支明细（${list.length} 笔）`;
+    $('recordCount').textContent = `收支明细（${list.length} 笔 · ${mode === 'cash' ? '现金流口径' : '真实成本口径'}）`;
     const groups = {};
     list.forEach(r => { (groups[r.date] = groups[r.date] || []).push(r); });
     let html = '';
     Object.keys(groups).sort((a, b) => order === 'date_asc' ? a.localeCompare(b) : b.localeCompare(a)).forEach(d => {
-      const dayTotal = groups[d].reduce((s, r) => s + (r.type === 'expense' ? -effAmount(r) : effAmount(r)), 0);
-      html += `<div class="day-group"><div class="day-title"><span>${d}</span><span>${dayTotal >= 0 ? '+' : ''}${yuan(dayTotal)}</span></div>`;
+      const dayTotal = groups[d].reduce((s, r) => s + (r.type === 'expense' ? -viewAmt(r) : viewAmt(r)), 0);
+      html += `<div class="day-group"><div class="day-title"><span>${d}</span><span>${dayTotal >= 0 ? '+' : '-'}${yuan(Math.abs(dayTotal))}</span></div>`;
       groups[d].forEach(r => {
         const an = r.accountId ? acctName(r.accountId) : '';
         const modeTag = r.mode && r.mode !== 'direct' ? `<span class="muted" style="font-size:10px"> [${({unit:'单价×数量',xianyu:'闲鱼',split:'分摊'})[r.mode] || r.mode}]</span>` : '';
-        // v13.0：项目相关流水在总账明细中带项目标签，方便反查归属
         const projTag = r.projectId ? `<span class="muted" style="font-size:10px"> [${esc(pmProjName(r.projectId) || '项目')}]</span>` : '';
-        // 分摊记录显示双口径：当前口径金额 + 个人/全额对照
-        // v20.6 自用留痕流水：显示 0 元并标注不重复计费
-        let amtLine = r.noCharge ? '¥0.00' : `${r.type === 'income' ? '+' : '-'}${yuan(effAmount(r))}`;
+        let amtLine = (r.noCharge && !(mode === 'cost' && r.isAmortCost)) ? '¥0.00' : `${r.type === 'income' ? '+' : '-'}${yuan(Math.abs(viewAmt(r)))}`;
         let subLine = r.noCharge && r.chargeAmount != null ? `<div class="amt-sub">成本 ${yuan(r.chargeAmount)} 已含采购</div>` : '';
-        if (r.mode === 'split' && r.splitTotal != null) {
+        if (mode === 'cash' && r.mode === 'split' && r.splitTotal != null) {
           const full = yuan(r.splitTotal), own = yuan(r.personalAmount != null ? r.personalAmount : r.splitEach);
-          subLine = `<div class="amt-sub">${amountBasis === 'total' ? '个人 ' + own : '全额 ' + full}</div>`;
+          const others = r.othersShareAmount != null ? r.othersShareAmount : Math.max(0, r.splitTotal - (r.personalAmount != null ? r.personalAmount : r.splitEach));
+          subLine = `<div class="amt-sub">${amountBasis === 'total' ? '我的 ' + own : '全额 ' + full}${others > 0 ? ' · 含他人' + yuan(others) : ''}</div>`;
         }
-        // v16.0 支付方式标签（明细里可见每笔用什么渠道支付）
+        // v24.0/v24.1 现金流模式：父账单标签与折叠的各期成本；真实成本模式：每月 1 号子账单标明期数与来源付款
+        let amortTag = '', amortKids = '';
+        if (mode === 'cash' && r.isAmortized) {
+          const kids = (ledger.records || []).filter(c => !c.deleted && c.isAmortCost && c.parentId === r.id).sort((a, b) => (a.amortIndex || 0) - (b.amortIndex || 0));
+          const monthly = r.monthlyCost != null ? r.monthlyCost : (kids.length ? kids[0].amount : 0);
+          amortTag = `<span class="amort-tag">摊销${r.amortizationMonths || kids.length}期 · 每月报表${yuan(monthly)}</span>`;
+          amortKids = `<div class="amort-kids hidden" data-amort-kids="${r.id}">` +
+            (kids.length ? kids.map(c => `<div>${esc(c.date)} · 第${c.amortIndex}期 · ${yuan(c.amount)}</div>`).join('') : '<div>暂无成本明细</div>') + '</div>';
+          if (kids.length) amortTag += ` <button type="button" class="amort-toggle" data-amort-toggle="${r.id}" style="border:0;background:none;color:var(--primary);font-size:10px;padding:0 4px">▸ 各期成本</button>`;
+        } else if (mode === 'cost' && r.isAmortCost) {
+          const p = r.parentId ? (ledger.records || []).find(x => x.id === r.parentId) : null;
+          amortTag = `<span class="amort-tag">第${r.amortIndex || 1}期${p && p.amortizationMonths ? '/' + p.amortizationMonths : ''} · 摊销成本</span>`;
+          if (p) subLine = `<div class="amt-sub">来自 ${esc(p.date)} 付款 · ${yuan(p.amount)}</div>`;
+        }
         const payTag = r.paymentMethod ? `<span class="pay-tag">${PAY_ICONS[r.paymentMethod] || '💳'} ${esc(r.paymentMethod)}</span>` : '';
         html += `<div class="rec" data-id="${r.id}">
           <div class="cat-ico">${icons[r.category] || '📌'}</div>
-          <div class="info"><div class="t">${esc(r.category)}${modeTag}${projTag}${payTag}</div><div class="s">${esc(r.note || (r.type === 'income' ? '收入' : '支出'))}${an ? ' · ' + esc(an) : ''}</div></div>
+          <div class="info"><div class="t">${esc(r.category)}${modeTag}${projTag}${payTag}${amortTag}</div><div class="s">${esc(r.note || (r.type === 'income' ? '收入' : '支出'))}${an ? ' · ' + esc(an) : ''}</div></div>
           <div class="amt ${r.type}">${amtLine}${subLine}</div>
-          <button class="del" data-del="${r.id}">×</button></div>`;
+          <button class="del" data-del="${r.id}">×</button></div>${amortKids}`;
       });
       html += '</div>';
     });
     $('recordList').innerHTML = html || '<div class="empty">没有符合条件的记录</div>';
+    $('recordList').querySelectorAll('[data-amort-toggle]').forEach(btn => btn.onclick = e => {
+      e.stopPropagation();
+      const box = $('recordList').querySelector(`[data-amort-kids="${btn.dataset.amortToggle}"]`);
+      if (!box) return;
+      const open = box.classList.toggle('hidden') === false;
+      btn.textContent = (open ? '▾' : '▸') + ' 各期成本';
+    });
     $('recordList').querySelectorAll('.rec').forEach(el => el.addEventListener('click', () => openEdit(el.dataset.id)));
     $('recordList').querySelectorAll('[data-del]').forEach(btn => btn.addEventListener('click', async e => {
       e.stopPropagation();
@@ -875,6 +1227,15 @@
   function onBasisChange() { setAmountBasis(this.value); renderList(); renderStats(); }
   if ($('basisList')) $('basisList').onchange = onBasisChange;
   if ($('basisStats')) $('basisStats').onchange = onBasisChange;
+  // v24.1 现金流 / 真实成本查询口径切换（明细与分析页各自独立记住偏好）
+  document.querySelectorAll('#cashModeSeg button').forEach(b => b.onclick = () => {
+    setListCashMode(b.dataset.cmode);
+    renderList();
+  });
+  document.querySelectorAll('#statsCashModeSeg button').forEach(b => b.onclick = () => {
+    setStatsCashMode(b.dataset.scmode);
+    renderStats();
+  });
   // "只看我的 / 查看全部" 切换（图一）
   document.querySelectorAll('#mineSeg button').forEach(b => b.onclick = () => {
     mineFilter = b.dataset.mine;
@@ -888,24 +1249,44 @@
     else { const [f, t] = rangeBounds(listRange); $('filterFrom').value = f; $('filterTo').value = t; }
     renderList();
   });
-  ['filterFrom', 'filterTo', 'filterType', 'filterCategory', 'filterKeyword', 'sortOrder'].forEach(id => { $(id).onchange = renderList; });
+  ['filterFrom', 'filterTo', 'filterKeyword', 'filterAmountMin', 'filterAmountMax', 'sortOrder'].forEach(id => {
+    const el = $(id); if (el) el.addEventListener(el.tagName === 'SELECT' || el.type === 'date' ? 'change' : 'input', renderList);
+  });
   if ($('filterShowProjectFlows')) $('filterShowProjectFlows').onchange = function () {
     showProjectFlows = this.checked;
     try { localStorage.setItem('qing_show_project_flows', showProjectFlows ? '1' : '0'); } catch (e) {}
     renderList();
   };
+  if ($('filterShowAssetFlows')) $('filterShowAssetFlows').onchange = function () {
+    showAssetFlows = this.checked;
+    try { localStorage.setItem('qing_show_asset_flows', showAssetFlows ? '1' : '0'); } catch (e) {}
+    renderList();
+  };
   $('btnResetFilter').onclick = () => {
-    listRange = 'all';
-    document.querySelectorAll('#rangeSeg button').forEach(x => x.classList.toggle('active', x.dataset.range === 'all'));
-    $('filterFrom').value = ''; $('filterTo').value = ''; $('filterType').value = 'all';
-    $('filterCategory').value = 'all'; $('filterKeyword').value = ''; $('sortOrder').value = 'date_desc';
+    listRange = 'month';
+    document.querySelectorAll('#rangeSeg button').forEach(x => x.classList.toggle('active', x.dataset.range === 'month'));
+    const [f, t] = rangeBounds('month');
+    $('filterFrom').value = f; $('filterTo').value = t;
+    listTypes.set.clear(); listTypes.paint();
+    listCats.set.clear(); listCats.paint();
+    $('filterKeyword').value = '';
+    if ($('filterAmountMin')) $('filterAmountMin').value = '';
+    if ($('filterAmountMax')) $('filterAmountMax').value = '';
+    $('sortOrder').value = 'date_desc';
     if ($('filterShowProjectFlows')) $('filterShowProjectFlows').checked = false;
     showProjectFlows = false; try { localStorage.setItem('qing_show_project_flows', '0'); } catch (e) {}
+    if ($('filterShowAssetFlows')) $('filterShowAssetFlows').checked = false;
+    showAssetFlows = false; try { localStorage.setItem('qing_show_asset_flows', '0'); } catch (e) {}
     renderList();
   };
 
   function openEdit(id) {
-    const r = ledger.records.find(x => x.id === id); if (!r) return;
+    let r = ledger.records.find(x => x.id === id); if (!r) return;
+    // v24.0 摊销成本子账单不可单独改，改为编辑现金流父账单（保存后自动重算各期成本）
+    if (r.isAmortCost && r.parentId) {
+      const parent = ledger.records.find(x => x.id === r.parentId && !x.deleted);
+      if (parent) { toast('每月成本由付款账单自动摊销，已为你打开付款账单'); r = parent; }
+    }
     const catPool = [...new Set([...(ledger.categories[r.type] || ['其他']), r.category].filter(Boolean))];
     const cats = catPool.map(c => `<option value="${esc(c)}" ${c === r.category ? 'selected' : ''}>${esc(c)}</option>`).join('');
     const accts = (ledger.accounts || []).filter(a => !a.deleted).map(a => `<option value="${a.id}" ${a.id === r.accountId ? 'selected' : ''}>${esc(a.name)}</option>`).join('');
@@ -918,6 +1299,7 @@
       <div class="field"><label>支付方式</label><input id="edPaymentMethod" list="edPaymentList" value="${esc(r.paymentMethod || '')}" placeholder="支付宝 / 微信 / 某行信用卡">
         <datalist id="edPaymentList">${(ledger.paymentMethods || []).map(m => `<option value="${esc(m)}"></option>`).join('')}</datalist></div>
       <div class="field"><label>备注</label><input id="edNote" value="${esc(r.note || '')}"></div>
+      ${r.isAmortized ? `<div class="hint" style="margin-top:4px">这是分期摊销的付款账单：修改金额/日期/分类后，每月 1 号计入报表的 ${r.amortizationMonths || ''} 期成本会自动重算（他人承担金额保持不变）。</div>` : ''}
       <div class="btn-row"><button class="btn ghost" id="edCancel">取消</button><button class="btn" id="edSave">保存</button></div>`);
     let t = r.type;
     const updSeg = () => {
@@ -936,7 +1318,10 @@
     $('edSave').onclick = async () => {
       const pmName = ($('edPaymentMethod')?.value || '').trim();
       if (pmName) await Store.rememberPaymentMethod(pmName, cfg);
-      await Store.updateRecord(id, { type: t, amount: parseFloat($('edAmount').value), category: $('edCat').value, date: $('edDate').value, note: $('edNote').value, accountId: $('edAccount').value || null, paymentMethod: pmName }, cfg);
+      // v21.8 修复：编辑记录金额校验，避免空/0/负数把账户余额反向增减
+      const amt = parseFloat($('edAmount').value);
+      if (!isFinite(amt) || amt <= 0) { toast('金额必须是大于 0 的数字'); return; }
+      await Store.updateRecord(id, { type: t, amount: amt, category: $('edCat').value, date: $('edDate').value, note: $('edNote').value, accountId: $('edAccount').value || null, paymentMethod: pmName }, cfg);
       ledger = await Store.getLedger();
       closeModal(); toast('已更新'); renderList(); triggerSync();
     };
@@ -1123,6 +1508,22 @@
     $('liabilityList').querySelectorAll('[data-id]').forEach(el => el.onclick = () => openAccountForm('liability', el.dataset.id));
     // v21.0 资产总览的存钱规划速览卡片（与独立弹框共用同一份计划）
     renderAstSavingsMini(Store.computeSavingsPlan(ledger));
+    // v22.0 资产流水卡片：默认折叠不显示，点「显示流水」才展开
+    renderAstFlowCard();
+  }
+  function renderAstFlowCard() {
+    const box = $('astFlowBox'), btn = $('btnAstToggleFlows');
+    if (!box || !btn) return;
+    btn.textContent = astFlowOpen ? '🙈 隐藏流水' : '👁 显示流水';
+    box.classList.toggle('hidden', !astFlowOpen);
+    if (!astFlowOpen) return;
+    const list = (ledger.records || []).filter(r => !r.deleted && isAssetFlow(r))
+      .sort((a, b) => String(b.date).localeCompare(String(a.date)) || Date.parse(b.createdAt) - Date.parse(a.createdAt));
+    box.innerHTML = list.length ? `<div class="ast-flow-list">${list.map(r => `<div class="pm-row ast-flow-row">
+      <span><b>${esc(r.category || '资产流水')}</b>${r.loanName ? '<span class="pm-proj-tag">' + esc(r.loanName) + '</span>' : ''}${r.period ? ' <span class="muted" style="font-size:11px">第' + r.period + '期</span>' : ''}
+      <br><span class="muted" style="font-size:11px">${esc(r.date)}${r.note ? ' · ' + esc(r.note) : ''}</span></span>
+      <span class="${r.type === 'income' ? 'up' : 'down'}" style="font-weight:700;white-space:nowrap">${r.type === 'income' ? '+' : '−'}${yuan(effAmount(r))}</span>
+    </div>`).join('')}</div>` : '<div class="empty-mini">暂无资产流水（分期还款到期自动入账、黄金/借欠款记账后显示）</div>';
   }
   // ================= v20.0 资产负债 / 分期摊还界面（按规格说明书重做布局分类）=================
   let insCurrentLoanId = '';       // 当前查看明细的贷款
@@ -1135,7 +1536,7 @@
     const loans = (ledger.installments || []).filter(x => !x.deleted);
     let total = 0;
     loans.forEach(loan => {
-      const loanY = Object.assign({}, loan, { principal: (loan.principal || 0) / 100 });
+      const loanY = Object.assign({}, loan, { principal: (loan.principal || 0) / 100, defaultMonthlyPayment: (Number(loan.defaultMonthlyPaymentFen) || 0) / 100 });
       try {
         const rows = window.Amort.buildSchedule(loanY, (ledger.rateHistories || []).filter(r => !r.deleted), (ledger.installmentOverrides || []).filter(o => !o.deleted), { rebase: loan.rebase });
         const plan = rows.filter(r => r.status !== 'paid');
@@ -1164,6 +1565,8 @@
     if (s.netWorth < 0) items.push(['bad', '💸', `当前净资产为 ${insMoney(s.netWorth)}（负债大于资产），建议优先偿还高息负债。`]);
     else items.push(['good', '🏦', `当前净资产 ${insMoney(s.netWorth)}，财务状况稳健。`]);
     box.innerHTML = items.map(([lv, ic, tx]) => `<div class="ins-health-item ${lv}"><span class="ih-ic">${ic}</span><span>${esc(tx)}</span></div>`).join('');
+    const bad = items.filter(x => x[0] === 'bad').length, warn = items.filter(x => x[0] === 'warn').length;
+    if ($('insHealthHint')) $('insHealthHint').textContent = bad ? `（${bad} 项告警）` : warn ? `（${warn} 项提醒）` : '（全部正常）';
   }
 
   // —— 科目余额速览（规格第8节：可下钻）——
@@ -1181,6 +1584,7 @@
       ['🙋', '借入未还', borrowOpen, 'debt', 'loan']
     ];
     box.innerHTML = rows.map(([ic, k, v, c, sub]) => `<div class="sq-item" data-sub="${sub}"><span class="sq-ic">${ic}</span><span class="sq-k">${k}</span><span class="sq-v ${c}">${insMoney(v)}</span><span class="sq-arrow">›</span></div>`).join('');
+    if ($('insSubjectHint')) $('insSubjectHint').textContent = `（${rows.length} 个科目）`;
     box.querySelectorAll('[data-sub]').forEach(el => el.onclick = () => {
       const sub = el.dataset.sub;
       if (sub === 'gold') { atab = 'gold'; syncAssetTabs(); }
@@ -1236,7 +1640,7 @@
     const today = new Date().toISOString().slice(0, 10);
     const soon = new Date(Date.now() + 30 * 86400 * 1000).toISOString().slice(0, 10);
     box.innerHTML = loans.map(loan => {
-      const loanY = Object.assign({}, loan, { principal: (loan.principal || 0) / 100 });
+      const loanY = Object.assign({}, loan, { principal: (loan.principal || 0) / 100, defaultMonthlyPayment: (Number(loan.defaultMonthlyPaymentFen) || 0) / 100 });
       let rows = [];
       try {
         rows = window.Amort.buildSchedule(loanY, (ledger.rateHistories || []).filter(r => !r.deleted), (ledger.installmentOverrides || []).filter(o => !o.deleted), { rebase: loan.rebase });
@@ -1253,36 +1657,145 @@
       const badge = overdue ? '<span class="ins-loan-badge ins-badge-late">有逾期</span>'
         : rateChangeSoon ? '<span class="ins-loan-badge ins-badge-rate">利率将变动</span>'
         : '<span class="ins-loan-badge ins-badge-ok">正常</span>';
+      const fixed = ((ledger.savingsPlan && ledger.savingsPlan.fixedExpenses) || []).find(x => x.loanId === loan.id);
+      const paidInterestBook = paidRows.reduce((a, r) => a + r.interestPart, 0);
+      const paidPShow = (loan.paidPrincipalFen ? loan.paidPrincipalFen / 100 : paidP);
+      const paidIShow = (loan.paidInterestFen ? loan.paidInterestFen / 100 : paidInterestBook);
+      const payTag = loan.paidPrincipalFen || loan.paidInterestFen ? '（手填）' : '（账本）';
+      const totalPrice = loan.totalPriceFen != null ? loan.totalPriceFen / 100 : ((loan.principal || 0) / 100 + (loan.downPaymentFen || 0) / 100);
+      const monthly = next ? next.payment : (rows.length ? rows[0].payment : 0);
       return `<div class="ins-loan" data-id="${loan.id}">
         <div class="ins-loan-top"><span class="ins-loan-name">🏦 ${esc(loan.name)}</span>${badge}</div>
-        <div class="ins-loan-row"><span>原始本金 <b>${insMoney((loan.principal||0)/100)}</b></span><span>剩余本金 <b>${insMoney(remain)}</b></span></div>
-        <div class="ins-loan-row"><span>剩余 <b>${rows.filter(r=>r.status!=='paid').length}</b> 期 · ${loan.method==='equal_principal'?'等额本金':'等额本息'}</span><span>下次还款 <b>${next ? next.dueDate : '已结清'}</b></span></div>
+        ${(loan.totalPriceFen || loan.downPaymentFen) ? `<div class="ins-loan-row"><span>总金额 <b>${insMoney(totalPrice)}</b></span><span>首付款 <b>${insMoney((loan.downPaymentFen || 0) / 100)}</b></span></div>` : ''}
+        <div class="ins-loan-row"><span>贷款本金 <b>${insMoney((loan.principal||0)/100)}</b></span><span>剩余本金 <b>${insMoney(remain)}</b></span></div>
+        <div class="ins-loan-row"><span>已还本金 <b>${insMoney(paidPShow)}</b></span><span>已还利息 <b>${insMoney(paidIShow)}</b>${payTag}</span></div>
+        <div class="ins-loan-row"><span>月供 <b>${insMoney(monthly)}</b>${fixed ? ' · 已入固定支出' : ''}</span><span>下次还款 <b>${next ? next.dueDate : '已结清'}</b></span></div>
+        <div class="ins-loan-row"><span>剩余 <b>${rows.filter(r=>r.status!=='paid').length}</b> 期 · ${loan.method==='equal_principal'?'等额本金':'等额本息'}</span><span>政策${loan.policy||'A'} · 详情 ›</span></div>
         <div class="ins-progress"><i style="width:${prog.toFixed(1)}%"></i></div>
-        <div class="ins-loan-row"><span>已还进度 ${prog.toFixed(1)}%</span><span>政策${loan.policy||'A'} · 详情 ›</span></div>
+        <div class="ins-loan-row"><span>已还进度 ${prog.toFixed(1)}%</span><span>${fixed ? (fixed.manualAmount ? '固定支出(手填) ' + insMoney(fixed.amount) : '固定支出随月供') : '详情 ›'}</span></div>
       </div>`;
     }).join('');
     box.querySelectorAll('[data-id]').forEach(el => el.onclick = () => openInsDetail(el.dataset.id));
   }
 
-  // 新建/编辑贷款表单
+  // 新建/编辑贷款表单（v22.0：金额/已还/账单、摊还预览、快捷反推利率、暂停还款；手填数据始终优先）
   function openInstallmentForm(id) {
     const exist = id ? (ledger.installments || []).find(x => x.id === id) : null;
+    const A = window.Amort || {};
+    const yuan2 = f => (Number(f || 0) / 100).toFixed(2);
     const accOpts = ['<option value="">（不指定）</option>']
       .concat((ledger.accounts || []).filter(a => !a.deleted).map(a => `<option value="${a.id}" ${exist&&exist.payAccountId===a.id?'selected':''}>${esc(a.name)}</option>`)).join('');
     const liabOpts = ['<option value="">L3001（默认房贷本金）</option>']
       .concat((ledger.liabilities || []).filter(a => !a.deleted).map(a => `<option value="${a.id}" ${exist&&exist.liabilityAccountId===a.id?'selected':''}>${esc(a.name)}</option>`)).join('');
+    const defPayInit = exist && Number(exist.defaultMonthlyPaymentFen) > 0 ? exist.defaultMonthlyPaymentFen / 100 : 0;
+    const totalPInit = exist ? (Number(exist.periods) || 360) : 360;
+    // 把历史利率段（含旧版向下填充口径）无损转换为「第 X～Y 期」区间列表，打开即所见、数值不变
+    function toRangeRates(raw, n, defPay, firstRatePct, loanStartDate) {
+      const src = (raw || []).slice();
+      if (!src.length) return [{ startPeriod: 1, endPeriod: n, annualRate: firstRatePct, monthlyPayment: '', note: '' }];
+      src.forEach(s => {
+        if (s.startPeriod == null && s.effectiveDate && A.addMonths && loanStartDate) {
+          const a = String(loanStartDate).slice(0, 7).split('-').map(Number), b = String(s.effectiveDate).slice(0, 7).split('-').map(Number);
+          s.startPeriod = Math.max(1, (b[0] - a[0]) * 12 + (b[1] - a[1]) + 1);
+        }
+      });
+      const sorted = src.map(s => Object.assign({}, s, { startPeriod: Math.max(1, Math.round(Number(s.startPeriod) || 1)) }))
+        .sort((a, b) => a.startPeriod - b.startPeriod);
+      // 已带结束期的显式区间直接保留
+      if (sorted.some(s => s.endPeriod != null && s.endPeriod !== '' && Number(s.endPeriod) >= 1)) {
+        return sorted.map(s => {
+          const sp = s.startPeriod, ep = Math.max(sp, Math.round(Number(s.endPeriod) || n));
+          return { startPeriod: sp, endPeriod: ep, annualRate: Number(s.annualRate) || 0,
+            monthlyPayment: Number(s.monthlyPayment) > 0 ? Number(s.monthlyPayment) : '', note: s.note || '' };
+        });
+      }
+      // 旧版无结束期（向下填充）：逐期求有效值再合并连续相同区间，结果与旧算法完全一致
+      const per = [];
+      let curRate = firstRatePct, curPay = defPay > 0 ? defPay : 0;
+      for (let k = 1; k <= n; k++) {
+        sorted.forEach(s => {
+          if (s.startPeriod <= k) {
+            if (isFinite(Number(s.annualRate))) curRate = Number(s.annualRate);
+            if (Number(s.monthlyPayment) > 0) curPay = Number(s.monthlyPayment);
+          }
+        });
+        per.push({ r: Math.round(curRate * 1000) / 1000, p: curPay > 0 ? curPay : '' });
+      }
+      const out = [];
+      for (let k = 1; k <= n; k++) {
+        const last = out[out.length - 1];
+        if (last && last.annualRate === per[k - 1].r && last.monthlyPayment === per[k - 1].p) last.endPeriod = k;
+        else out.push({ startPeriod: k, endPeriod: k, annualRate: per[k - 1].r, monthlyPayment: per[k - 1].p, note: '' });
+      }
+      return out;
+    }
+    const histRates = exist ? (ledger.rateHistories || []).filter(r => !r.deleted && r.loanId === id).map(r => ({ startPeriod: r.startPeriod, endPeriod: r.endPeriod, annualRate: Math.round(r.annualRate * 1000000) / 10000, monthlyPayment: Number(r.monthlyPayment) > 0 ? r.monthlyPayment : '', note: r.note || '' }))
+      : (exist && Array.isArray(exist.rateSegments) ? exist.rateSegments.map(s => ({ startPeriod: s.startPeriod, endPeriod: s.endPeriod, effectiveDate: s.effectiveDate, annualRate: Math.round(Number(s.annualRate || 0) * 1000000) / 10000, monthlyPayment: Number(s.monthlyPayment) > 0 ? s.monthlyPayment : '', note: s.note || '' })) : []);
+    const rates = toRangeRates(histRates, totalPInit, defPayInit, 3.6, exist ? exist.startDate : (new Date().toISOString().slice(0, 10)));
+    const suspends = exist && Array.isArray(exist.suspendEvents) ? exist.suspendEvents.map(e => Object.assign({}, e)) : [];
+    const defTotal = exist ? (exist.totalPriceFen ? yuan2(exist.totalPriceFen) : ((exist.principal || 0) / 100 + (exist.downPaymentFen || 0) / 100).toFixed(2)) : '';
     openModal(`<h3>${exist ? '编辑' : '新增'}分期贷款</h3>
-      <div class="field"><label>贷款名称</label><input id="ifName" value="${esc(exist?exist.name:'')}" placeholder="例如：示例房贷"></div>
+      <div class="hint">月供、利率与摊还预览仅为<b>辅助计算与快捷填充</b>，所有金额、期数与利率<b>以你手动填写的数据为准</b>；房贷等贷款保存后自动计入存钱计划每月固定支出（可手改金额）。</div>
+      <div class="ins-sec-t">📌 基础信息</div>
       <div class="ins-form-row">
-        <div class="field"><label>原始本金（元）</label><input id="ifPrincipal" type="number" step="0.01" value="${exist?(exist.principal/100).toFixed(2):''}"></div>
-        <div class="field"><label>放款日</label><input id="ifStart" type="date" value="${exist?exist.startDate:today()}"></div>
-      </div>
-      <div class="ins-form-row">
-        <div class="field"><label>总期数（月）</label><input id="ifPeriods" type="number" min="1" value="${exist?exist.periods:360}"></div>
-        <div class="field"><label>还款方式</label><select id="ifMethod"><option value="equal_payment" ${!exist||exist.method==='equal_payment'?'selected':''}>等额本息</option><option value="equal_principal" ${exist&&exist.method==='equal_principal'?'selected':''}>等额本金</option></select></div>
-      </div>
-      <div class="ins-form-row">
+        <div class="field"><label>贷款名称</label><input id="ifName" value="${esc(exist?exist.name:'')}" placeholder="例如：示例房贷"></div>
         <div class="field"><label>贷款类型</label><select id="ifType">${['房贷','车贷','消费贷','信用卡分期'].map(t=>`<option value="${t}" ${exist&&exist.type===t?'selected':''}>${t}</option>`).join('')}</select></div>
+      </div>
+      <div class="ins-form-row">
+        <div class="field"><label>放款日</label><input id="ifStart" type="date" value="${exist?exist.startDate:today()}"></div>
+        <div class="field"><label>总期数（月）</label><input id="ifPeriods" type="number" min="1" value="${exist?exist.periods:360}"></div>
+      </div>
+      <details class="ins-fold"><summary>🧩 分期场景与费用（消费分期 / 借款 · 手续费）</summary>
+        <div class="hint">消费分期：登记后<b>不立即记支出</b>，到每个还款日才生成当月账单；现金借款：放款时<b>资产与负债同时增加</b>，还款时逐期冲减负债与利息。所有自动估算仅为辅助，以你手填金额为准。</div>
+        <div class="ins-form-row">
+          <div class="field"><label>业务类型</label><select id="ifLoanKind">
+            <option value="consumption" ${!exist||exist.loanKind!=='borrow'?'selected':''}>消费分期（信用卡/花呗/商品）</option>
+            <option value="borrow" ${exist&&exist.loanKind==='borrow'?'selected':''}>现金借款（放款入账）</option>
+          </select></div>
+          <div class="field"><label>费用录入方式</label><select id="ifFeeMode">
+            <option value="rate" ${!exist||exist.feeMode==='rate'?'selected':''}>按年利率（默认）</option>
+            <option value="per_period_fee" ${exist&&exist.feeMode==='per_period_fee'?'selected':''}>每期手续费（元）</option>
+            <option value="total_interest" ${exist&&exist.feeMode==='total_interest'?'selected':''}>总利息 / 总手续费（元）</option>
+          </select></div>
+        </div>
+        <div id="ifFeeInputBox" class="hidden">
+          <div class="field"><label id="ifFeeLabel">费用金额（元）</label><input id="ifFeeValue" type="number" inputmode="decimal" step="0.01" value="${exist&&exist.feeValueFen?yuan2(exist.feeValueFen):''}" placeholder="填后自动估算月供，仍可手改"></div>
+          <div class="hint" id="ifFeeHint"></div>
+        </div>
+        <div class="field"><label>首期还款日（选填，用于还款提醒）</label><input id="ifFirstDueDate" type="date" value="${esc(exist&&exist.firstDueDate?exist.firstDueDate:'')}"></div>
+      </details>
+      <div class="ins-sec-t">💰 金额与已还信息（手填优先）</div>
+      <div class="ins-form-row">
+        <div class="field"><label>贷款总金额 / 资产总价（元）</label><input id="ifTotalPrice" type="number" inputmode="decimal" step="0.01" value="${defTotal}" placeholder="如房屋总价 1400000"></div>
+        <div class="field"><label>首付款金额（元）</label><input id="ifDownPayment" type="number" inputmode="decimal" step="0.01" value="${exist&&exist.downPaymentFen?yuan2(exist.downPaymentFen):''}" placeholder="如 400000"></div>
+      </div>
+      <div class="ins-form-row">
+        <div class="field"><label>贷款本金（元）<small id="ifPrincipalTag" class="muted"></small></label><input id="ifPrincipal" type="number" inputmode="decimal" step="0.01" value="${exist?(exist.principal/100).toFixed(2):''}" placeholder="总价−首付，也可直接手填"></div>
+        <div class="field"><label>已归还本金总额（元）</label><input id="ifPaidPrincipal" type="number" inputmode="decimal" step="0.01" value="${exist&&exist.paidPrincipalFen?yuan2(exist.paidPrincipalFen):''}" placeholder="手填实际已还本金"></div>
+      </div>
+      <div class="ins-form-row">
+        <div class="field"><label>已归还利息总额（元）</label><input id="ifPaidInterest" type="number" inputmode="decimal" step="0.01" value="${exist&&exist.paidInterestFen?yuan2(exist.paidInterestFen):''}" placeholder="手填实际已还利息"></div>
+        <div class="field"><label>已还期数（选填）</label><input id="ifPaidPeriods" type="number" min="0" value="${exist&&exist.paidPeriods?exist.paidPeriods:''}" placeholder="如已还 12 期"></div>
+      </div>
+      <div class="ins-form-row">
+        <div class="field"><label>每月账单 · 还款本金（元）</label><input id="ifBillPrincipal" type="number" inputmode="decimal" step="0.01" value="${exist&&exist.lastBillPrincipalFen?yuan2(exist.lastBillPrincipalFen):''}" placeholder="如 3200"></div>
+        <div class="field"><label>每月账单 · 还款利息（元）</label><input id="ifBillInterest" type="number" inputmode="decimal" step="0.01" value="${exist&&exist.lastBillInterestFen?yuan2(exist.lastBillInterestFen):''}" placeholder="如 3161.94"></div>
+      </div>
+      <div class="ins-form-row">
+        <div class="field"><label>默认月供成本（元，选填）</label><input id="ifDefaultPayment" type="number" inputmode="decimal" step="0.01" value="${exist&&exist.defaultMonthlyPaymentFen?yuan2(exist.defaultMonthlyPaymentFen):''}" placeholder="留空按还款方式自动算；填了则各期固定按此月供"></div>
+        <div class="field"><label>&nbsp;</label><div class="muted" style="font-size:11px;line-height:1.45;padding-top:4px">设置后默认全期按此固定月供递推，可在下方「利率与月供区间」给<b>指定第几期～第几期</b>单独改利率或月供，区间外自动恢复此默认月供</div></div>
+      </div>
+      <div id="ifBillHint" class="muted" style="font-size:11px;margin:-4px 0 6px"></div>
+      <label class="mi-pm-toggle" style="display:flex;padding:7px 10px;border:1px solid var(--line);border-radius:8px">
+        <input type="checkbox" id="ifIncludePlan" ${!exist||exist.includeInSavingsPlan!==false?'checked':''}> 自动计入存钱计划每月固定支出（月供金额，可手改覆盖）
+      </label>
+      <div class="ins-sec-t">⚙️ 还款参数</div>
+      <div class="ins-form-row">
+        <div class="field"><label>还款方式</label><select id="ifMethod"><option value="equal_payment" ${!exist||exist.method==='equal_payment'?'selected':''}>等额本息</option><option value="equal_principal" ${exist&&exist.method==='equal_principal'?'selected':''}>等额本金</option></select></div>
+        <div class="field"><label>首期年利率（%）</label><input id="ifRate" type="number" step="0.001" value="${rates[0].annualRate}" placeholder="如 3.6"></div>
+      </div>
+      <div class="ins-form-row">
+        <div class="field"><label>计息基准（按天分段用）</label><select id="ifBasis"><option value="360" ${!exist||exist.dayCountBasis!==365?'selected':''}>360 天（银行常用）</option><option value="365" ${exist&&exist.dayCountBasis===365?'selected':''}>365 天</option></select></div>
         <div class="field"><label>利率政策</label><select id="ifPolicy"><option value="A" ${!exist||exist.policy==='A'?'selected':''}>A 不追溯</option><option value="B" ${exist&&exist.policy==='B'?'selected':''}>B 追溯重算</option></select></div>
       </div>
       <div class="field"><label>重算基准</label><select id="ifRebase"><option value="keep_term" ${!exist||exist.rebase==='keep_term'?'selected':''}>保持期数不变（重算月供）</option><option value="keep_payment" ${exist&&exist.rebase==='keep_payment'?'selected':''}>保持月供不变（缩短期数）</option></select></div>
@@ -1290,37 +1803,418 @@
         <div class="field"><label>关联负债科目</label><select id="ifLiab">${liabOpts}</select></div>
         <div class="field"><label>还款账户（自动扣款）</label><select id="ifPayAccount">${accOpts}</select></div>
       </div>
-      <div class="field"><label>利率历史（生效期数 → 年利率%），每行一段</label>
-        <div id="ifRates"></div><button class="btn ghost small" id="ifAddRate" style="margin-top:6px">+ 加一段利率</button></div>
+      <div class="field"><label>📊 利率与月供区间（自定义「第几期～第几期」统一生效）</label>
+        <div class="hint" style="margin:2px 0 8px">每一行只管<b>从第几期到第几期</b>：区间内所有月份统一用这行的利率和月供成本，<b>区间外自动恢复</b>默认月供或还款方式公式，不用一期期单独填。<br>月供成本留空＝用上方「默认月供成本」，默认也空＝按还款方式自动算；若两行区间重叠，以列表中<b>靠后的一行</b>为准。</div>
+        <div class="ins-range-quick">
+          <div class="irq-title">⚡ 快捷设置某段期数（自动切分已有区间，不重叠）</div>
+          <div class="irq-grid">
+            <label>从第<input type="number" id="qrStart" min="1" value="1">期</label>
+            <label>到第<input type="number" id="qrEnd" min="1" value="12">期</label>
+            <label>年利率<input type="number" id="qrRate" step="0.001" value="3.6">%</label>
+            <label>月供<input type="number" id="qrPay" inputmode="decimal" step="0.01" placeholder="留空用默认"></label>
+          </div>
+          <button type="button" class="btn small irq-btn" id="qrApply">一键应用到这个区间</button>
+        </div>
+        <div id="ifRates" class="ins-range-list"></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
+          <button type="button" class="btn ghost small" id="ifAddRate">+ 加一行区间</button>
+          <button type="button" class="btn ghost small" id="ifRateByYear" title="把 1 到总期数按每 12 期一段切开，方便逐年改利率或月供">📅 按整年自动分段（每12期一段）</button>
+        </div>
+      </div>
+      <details class="ins-fold" open><summary>⚡ 按本期账单反推利率（辅助 · 一次算清）</summary>
+        <div class="hint">把你手上的<b>剩余本金 + 本月账单还款本金 / 还款利息 + 月供合计</b>填进来一起算：月利率 = 本月账单利息 ÷ 剩余本金，<b>年利率 = 月利率 × 12</b>（绝不用贷款总金额作分母）。「月供合计」自动＝还款本金＋还款利息，也可直接手填；三项数据任意两项可补出第三项并互相校验。算出后点「填入首期年利率」，之后仍可手改。</div>
+        <div class="ins-form-row">
+          <div class="field"><label>剩余本金（元）</label><input id="rcPrevBalance" type="number" inputmode="decimal" step="0.01" placeholder="本期计息基数，如 1000000"></div>
+          <div class="field"><label>月供合计（元）</label><input id="rcPayment" type="number" inputmode="decimal" step="0.01" placeholder="自动＝本金＋利息，也可手填"></div>
+        </div>
+        <div class="ins-form-row">
+          <div class="field"><label>本月账单还款本金（元）</label><input id="rcBillPrincipal" type="number" inputmode="decimal" step="0.01" placeholder="如 3200"></div>
+          <div class="field"><label>本月账单还款利息（元）</label><input id="rcBillInterest" type="number" inputmode="decimal" step="0.01" placeholder="如 3161.94"></div>
+        </div>
+        <div class="field"><label>剩余期数（选填，仅作等额本息交叉验证）</label><input id="rcPeriods" type="number" min="1" placeholder="留空则用上方总期数"></div>
+        <div class="ins-calc-result" id="rcResult">填入剩余本金 + 本月账单的本金/利息（或月供合计）后自动反推</div>
+        <button type="button" class="btn ghost small" id="rcApply" disabled>填入首期年利率</button>
+      </details>
+      <details class="ins-fold"><summary>⏸ 暂停还款（仅付 0.01 元）设置</summary>
+        <div class="hint">口径 A 停息挂账（不计息、本金不变）/ B 照计挂账（负摊还，利息滚入本金，恢复后月供上涨）/ C 照计欠息（本金不变、差额挂账，恢复后补欠息）。利率中途变化按「期限不变、月供重算」。</div>
+        <div id="ifSuspends"></div><button type="button" class="btn ghost small" id="ifAddSuspend" style="margin-top:6px">+ 加一段暂停期</button>
+      </details>
+      <div class="ins-preview">
+        <div class="ins-sec-t">📊 摊还预览（辅助，随输入实时刷新）</div>
+        <div id="ifPreviewSummary" class="ins-pv-sum"></div>
+        <div id="ifPreviewTable"></div>
+        <button type="button" class="link-btn" id="ifPreviewToggle" style="margin-top:6px">展开全部期数</button>
+      </div>
       <div class="btn-row">${exist?'<button class="btn danger" id="ifDelete">删除</button>':''}
         <button class="btn ghost" id="ifCancel">取消</button><button class="btn" id="ifSave">保存</button></div>`);
-    // 利率段编辑
-    const rates = exist ? (ledger.rateHistories || []).filter(r => !r.deleted && r.loanId === id).map(r => ({ startPeriod: r.startPeriod, annualRate: r.annualRate * 100, note: r.note || '' })) : [{ startPeriod: 1, annualRate: 3.6, note: '' }];
+    // —— 总价/首付联动本金，但用户手改本金后不再覆盖 ——
+    let principalManual = false;
+    const syncPrincipal = () => {
+      if (principalManual) return;
+      const tp = parseFloat($('ifTotalPrice').value), dp = parseFloat($('ifDownPayment').value) || 0;
+      if (isFinite(tp) && tp > 0) {
+        const p = Math.round((tp - dp) * 100) / 100;
+        if (p > 0) { $('ifPrincipal').value = p.toFixed(2); $('ifPrincipalTag').textContent = '（总价−首付自动）'; }
+      }
+    };
+    ['ifTotalPrice', 'ifDownPayment'].forEach(k => $(k).addEventListener('input', syncPrincipal));
+    $('ifPrincipal').addEventListener('input', () => { principalManual = true; $('ifPrincipalTag').textContent = '（手动填写）'; });
+    // —— v24.0 费用录入方式：每期手续费 / 总利息 → 辅助估算默认月供（手填优先不覆盖） ——
+    const syncFeeMode = () => {
+      const mode = $('ifFeeMode').value;
+      $('ifFeeInputBox').classList.toggle('hidden', mode === 'rate');
+      if (mode === 'rate') { $('ifFeeHint').textContent = ''; return; }
+      const val = parseFloat($('ifFeeValue').value) || 0;
+      const P = parseFloat($('ifPrincipal').value) || 0;
+      const n = Math.max(1, Math.round(Number($('ifPeriods').value) || 1));
+      const per = mode === 'per_period_fee' ? val : val / n;
+      const est = P > 0 ? P / n + per : 0;
+      $('ifFeeLabel').textContent = mode === 'per_period_fee' ? '每期手续费（元）' : '总利息 / 总手续费（元）';
+      $('ifFeeHint').textContent = P > 0
+        ? `估算月供 ≈ ${est.toFixed(2)} 元（本金 ${(P / n).toFixed(2)} + 每期费用 ${per.toFixed(2)}），仅作辅助填入`
+        : '填写贷款本金后自动估算月供';
+      if (est > 0 && !$('ifDefaultPayment').value) $('ifDefaultPayment').value = est.toFixed(2);
+    };
+    ['ifFeeMode', 'ifFeeValue', 'ifPrincipal', 'ifPeriods'].forEach(k => $(k).addEventListener('input', syncFeeMode));
+    // —— 期数区间编辑（第 X～Y 期整段生效，区间外恢复默认） ——
+    const curTotalPeriods = () => Math.max(1, Math.round(Number($('ifPeriods').value) || 1));
+    const curDefaultPay = () => parseFloat($('ifDefaultPayment').value) || 0;
+    const segSpanText = r => {
+      const s = Math.max(1, parseInt(r.startPeriod) || 1), e = Math.max(s, parseInt(r.endPeriod) || s);
+      const sd = $('ifStart').value || today();
+      const m1 = A.addMonths ? A.addMonths(sd, s).slice(0, 7) : '', m2 = A.addMonths ? A.addMonths(sd, e).slice(0, 7) : '';
+      return `共 ${e - s + 1} 期${m1 && m2 ? ' · 还款月 ' + m1 + '～' + m2 : ''}`;
+    };
+    function updateSpanLabels() {
+      $('ifRates').querySelectorAll('[data-span-label]').forEach(el => {
+        const r = rates[+el.dataset.spanLabel]; if (r) el.textContent = segSpanText(r);
+      });
+    }
+    function syncFirstRateFromSegments() {
+      const first = rates.find(r => (parseInt(r.startPeriod) || 1) <= 1 && (parseInt(r.endPeriod) || 0) >= 1);
+      if (first && document.activeElement !== $('ifRate')) $('ifRate').value = first.annualRate;
+    }
     function paintRates() {
-      $('ifRates').innerHTML = rates.map((r, i) => `<div class="ins-rate-seg">
-        <div><label>生效期数</label><input type="number" min="1" value="${r.startPeriod}" data-i="${i}" class="irPeriod"></div>
-        <div><label>年利率%</label><input type="number" step="0.001" value="${r.annualRate}" data-i="${i}" class="irRate"></div>
-        <div><label>备注</label><input value="${esc(r.note)}" data-i="${i}" class="irNote"></div></div>`).join('');
-      $('ifRates').querySelectorAll('.irPeriod').forEach(el => el.onchange = () => rates[+el.dataset.i].startPeriod = parseInt(el.value) || 1);
-      $('ifRates').querySelectorAll('.irRate').forEach(el => el.onchange = () => rates[+el.dataset.i].annualRate = parseFloat(el.value) || 0);
-      $('ifRates').querySelectorAll('.irNote').forEach(el => el.onchange = () => rates[+el.dataset.i].note = el.value);
+      const box = $('ifRates');
+      box.innerHTML = rates.length ? rates.map((r, i) => `<div class="ins-range-row">
+        <div class="irr-span">
+          <div class="irr-inputs"><span>第</span><input type="number" min="1" aria-label="起始期" value="${r.startPeriod}" data-i="${i}" class="irStart"><span>～</span><input type="number" min="1" aria-label="结束期" value="${r.endPeriod}" data-i="${i}" class="irEnd"><span>期</span></div>
+          <div class="irr-sub muted" data-span-label="${i}">${esc(segSpanText(r))}</div>
+        </div>
+        <div class="irr-cell"><label>年利率 %</label><input type="number" step="0.001" value="${r.annualRate}" data-i="${i}" class="irRate"></div>
+        <div class="irr-cell"><label>月供成本(元)</label><input type="number" inputmode="decimal" step="0.01" value="${r.monthlyPayment != null ? r.monthlyPayment : ''}" placeholder="留空用默认" data-i="${i}" class="irPay"></div>
+        <div class="irr-cell irr-note"><label>备注(选填)</label><input value="${esc(r.note || '')}" placeholder="如 优惠期" data-i="${i}" class="irNote"></div>
+        <div class="irr-ops">
+          <button type="button" class="btn ghost small" data-ir-split="${i}" title="把本段从中间平分成两段">拆分</button>
+          <button type="button" class="btn ghost small" data-ir-del="${i}" title="删除本段区间">删除</button>
+        </div>
+      </div>`).join('') : '<div class="muted" style="font-size:12px;padding:4px 0">当前没有区间行，保存时将自动按「首期年利率」生成 1～总期数 的默认区间。</div>';
+      box.querySelectorAll('.irStart').forEach(el => el.oninput = () => { const r = rates[+el.dataset.i]; r.startPeriod = Math.max(1, parseInt(el.value) || 1); updateSpanLabels(); syncFirstRateFromSegments(); refreshPreview(); });
+      box.querySelectorAll('.irEnd').forEach(el => el.oninput = () => { const r = rates[+el.dataset.i]; r.endPeriod = Math.max(1, parseInt(el.value) || 1); updateSpanLabels(); syncFirstRateFromSegments(); refreshPreview(); });
+      box.querySelectorAll('.irRate').forEach(el => el.oninput = () => {
+        rates[+el.dataset.i].annualRate = parseFloat(el.value) || 0;
+        syncFirstRateFromSegments();
+        refreshPreview();
+      });
+      box.querySelectorAll('.irPay').forEach(el => el.oninput = () => {
+        rates[+el.dataset.i].monthlyPayment = el.value === '' ? '' : (parseFloat(el.value) || 0);
+        refreshPreview();
+      });
+      box.querySelectorAll('.irNote').forEach(el => el.oninput = () => rates[+el.dataset.i].note = el.value);
+      box.querySelectorAll('[data-ir-split]').forEach(b => b.onclick = () => {
+        const i = +b.dataset.irSplit, r = rates[i];
+        const s = parseInt(r.startPeriod) || 1, e = parseInt(r.endPeriod) || s;
+        if (e <= s) { toast('只有 1 期的区间无法再拆分，请直接改起止期'); return; }
+        const mid = s + Math.floor((e - s) / 2);
+        const right = Object.assign({}, r, { startPeriod: mid + 1, endPeriod: e });
+        r.endPeriod = mid;
+        rates.splice(i + 1, 0, right);
+        paintRates(); refreshPreview();
+      });
+      box.querySelectorAll('[data-ir-del]').forEach(b => b.onclick = () => {
+        rates.splice(+b.dataset.irDel, 1);
+        paintRates(); refreshPreview();
+      });
+    }
+    // 解析当前区间设置下第 k 期的有效 (年利率%, 月供成本元或空)，用于「按整年分段」保持金额不变
+    function effectiveAtPeriod(k, defPay) {
+      const sList = rates.slice().sort((a, b) => (parseInt(a.startPeriod) || 1) - (parseInt(b.startPeriod) || 1));
+      let rate = sList.length ? (Number(sList[0].annualRate) || 0) : (parseFloat($('ifRate').value) || 0);
+      const cover = sList.filter(r => (parseInt(r.startPeriod) || 1) <= k && k <= (parseInt(r.endPeriod) || 0));
+      const m = cover.length ? cover[cover.length - 1] : null;
+      if (m) { if (m.annualRate !== '' && m.annualRate != null) rate = Number(m.annualRate) || 0; }
+      else { for (let i = 0; i < sList.length; i++) if ((parseInt(sList[i].startPeriod) || 1) <= k) rate = Number(sList[i].annualRate) || 0; }
+      const pay = m && Number(m.monthlyPayment) > 0 ? Number(m.monthlyPayment) : (defPay > 0 ? defPay : '');
+      return { r: rate, p: pay };
     }
     paintRates();
-    $('ifAddRate').onclick = () => { rates.push({ startPeriod: '', annualRate: 3.6, note: '' }); paintRates(); };
+    $('ifRate').addEventListener('input', () => {
+      const v = parseFloat($('ifRate').value) || 0;
+      const first = rates.find(r => (parseInt(r.startPeriod) || 1) <= 1 && (parseInt(r.endPeriod) || 0) >= 1);
+      if (first) first.annualRate = v; else rates.unshift({ startPeriod: 1, endPeriod: curTotalPeriods(), annualRate: v, monthlyPayment: '', note: '' });
+      paintRates(); refreshPreview();
+    });
+    $('ifAddRate').onclick = () => {
+      const n = curTotalPeriods(), lastRate = rates.length ? rates[rates.length - 1].annualRate : (parseFloat($('ifRate').value) || 3.6);
+      const maxEnd = rates.reduce((m, r) => Math.max(m, parseInt(r.endPeriod) || 0), 0);
+      const seg = maxEnd < n ? { startPeriod: maxEnd + 1, endPeriod: n, annualRate: lastRate, monthlyPayment: '', note: '' }
+        : { startPeriod: Math.max(1, n - 11), endPeriod: n, annualRate: lastRate, monthlyPayment: '', note: '' };
+      rates.push(seg); paintRates(); refreshPreview();
+      toast(`已加一行「第 ${seg.startPeriod}～${seg.endPeriod} 期」，可直接改起止期、利率或月供`);
+    };
+    // 快捷框利率默认跟随首段当前利率；改起始期时自动带出该期所在区间的利率，避免误覆盖
+    if ($('qrRate')) $('qrRate').value = rates.length ? rates[0].annualRate : 3.6;
+    $('qrStart').addEventListener('change', () => {
+      const qs = parseInt($('qrStart').value) || 1;
+      const hit = rates.find(r => (parseInt(r.startPeriod) || 1) <= qs && qs <= (parseInt(r.endPeriod) || 0));
+      if (hit) $('qrRate').value = hit.annualRate;
+    });
+    // 快捷一键应用：自动切开重叠区间，把 [qs, qe] 精确替换为新设置
+    $('qrApply').onclick = () => {
+      const n = curTotalPeriods();
+      const qs = parseInt($('qrStart').value), qeRaw = parseInt($('qrEnd').value);
+      if (!(qs >= 1) || !(qeRaw >= qs)) { toast('请填写有效的起止期数（开始期 ≥ 1，结束期 ≥ 开始期）'); return; }
+      const qe = Math.min(qeRaw, n);
+      const rateVal = $('qrRate').value === '' ? (parseFloat($('ifRate').value) || 0) : (parseFloat($('qrRate').value) || 0);
+      const payVal = $('qrPay').value === '' ? '' : (parseFloat($('qrPay').value) || 0);
+      const next = [];
+      rates.forEach(r => {
+        const s = Math.max(1, parseInt(r.startPeriod) || 1), e = Math.max(s, parseInt(r.endPeriod) || s);
+        if (e < qs || s > qe) { next.push(Object.assign({}, r, { startPeriod: s, endPeriod: e })); return; }
+        if (s < qs) next.push(Object.assign({}, r, { startPeriod: s, endPeriod: qs - 1 }));
+        if (e > qe) next.push(Object.assign({}, r, { startPeriod: qe + 1, endPeriod: e }));
+      });
+      next.push({ startPeriod: qs, endPeriod: qe, annualRate: rateVal, monthlyPayment: payVal, note: '' });
+      next.sort((a, b) => a.startPeriod - b.startPeriod || a.endPeriod - b.endPeriod);
+      // 相邻且利率/月供/备注完全一致的可合并，保持列表清爽
+      const merged = [];
+      next.forEach(r => {
+        const last = merged[merged.length - 1];
+        if (last && last.endPeriod + 1 >= r.startPeriod && last.annualRate === r.annualRate && last.monthlyPayment === r.monthlyPayment && (last.note || '') === (r.note || '')) {
+          last.endPeriod = Math.max(last.endPeriod, r.endPeriod);
+        } else merged.push(r);
+      });
+      rates.splice(0, rates.length, ...merged);
+      $('qrRate').value = rateVal;
+      paintRates(); syncFirstRateFromSegments(); refreshPreview();
+      toast(`已应用到第 ${qs}～${qe} 期（共 ${qe - qs + 1} 期），后面各期已按新余额自动重算${qeRaw > n ? `（已按总期数 ${n} 封顶）` : ''}`);
+    };
+    // 按整年分段（每 12 期一段），保留各段原有的有效利率与月供成本
+    $('ifRateByYear').onclick = () => {
+      const n = curTotalPeriods(), defPay = curDefaultPay(), out = [];
+      for (let ys = 1; ys <= n; ys += 12) {
+        const ye = Math.min(n, ys + 11), block = [];
+        for (let k = ys; k <= ye; k++) {
+          const eff = effectiveAtPeriod(k, defPay);
+          const row = { startPeriod: k, endPeriod: k, annualRate: eff.r, monthlyPayment: eff.p, note: '' };
+          const last = block[block.length - 1];
+          if (last && last.endPeriod === k - 1 && last.annualRate === row.annualRate && last.monthlyPayment === row.monthlyPayment) last.endPeriod = k;
+          else block.push(row);
+        }
+        out.push(...block);
+      }
+      rates.splice(0, rates.length, ...out);
+      paintRates(); refreshPreview();
+      toast(`已按整年分成 ${out.length} 个区间，可直接改每一段的年利率或月供成本`);
+    };
+    $('ifPeriods').addEventListener('change', () => {
+      const n = curTotalPeriods();
+      for (let i = rates.length - 1; i >= 0; i--) {
+        let s = parseInt(rates[i].startPeriod) || 1, e = parseInt(rates[i].endPeriod) || s;
+        if (s > n) { rates.splice(i, 1); continue; }
+        e = Math.min(e, n);
+        rates[i].startPeriod = s; rates[i].endPeriod = e;
+      }
+      paintRates(); refreshPreview();
+    });
+    $('ifStart').addEventListener('change', () => { updateSpanLabels(); refreshPreview(); });
+    // —— 暂停还款事件编辑 ——
+    function paintSuspends() {
+      const box = $('ifSuspends');
+      box.innerHTML = suspends.length ? suspends.map((e, i) => `<div class="ins-rate-seg">
+        <div><label>起始期</label><input type="number" min="1" value="${e.startPeriod}" data-i="${i}" class="isStart"></div>
+        <div><label>结束期</label><input type="number" min="1" value="${e.endPeriod}" data-i="${i}" class="isEnd"></div>
+        <div><label>每期仅付(元)</label><input type="number" step="0.01" min="0" value="${e.fixedAmount}" data-i="${i}" class="isFix"></div>
+        <div><label>利息口径</label><select data-i="${i}" class="isPolicy">
+          <option value="FREEZE" ${e.ratePolicy==='FREEZE'?'selected':''}>A 停息挂账</option>
+          <option value="ACCRUE" ${e.ratePolicy==='ACCRUE'?'selected':''}>B 照计挂账(负摊还)</option>
+          <option value="ARREARS" ${e.ratePolicy==='ARREARS'?'selected':''}>C 照计欠息</option>
+        </select></div>
+        <button type="button" class="btn ghost small" data-is-del="${i}">移除</button>
+      </div>`).join('') : '<div class="muted" style="font-size:12px">未设置暂停还款期</div>';
+      box.querySelectorAll('.isStart').forEach(el => el.oninput = () => { suspends[+el.dataset.i].startPeriod = Math.max(1, parseInt(el.value) || 1); refreshPreview(); });
+      box.querySelectorAll('.isEnd').forEach(el => el.oninput = () => { suspends[+el.dataset.i].endPeriod = Math.max(1, parseInt(el.value) || 1); refreshPreview(); });
+      box.querySelectorAll('.isFix').forEach(el => el.oninput = () => { suspends[+el.dataset.i].fixedAmount = Math.max(0, parseFloat(el.value) || 0); refreshPreview(); });
+      box.querySelectorAll('.isPolicy').forEach(el => el.onchange = () => { suspends[+el.dataset.i].ratePolicy = el.value; refreshPreview(); });
+      box.querySelectorAll('[data-is-del]').forEach(el => el.onclick = () => { suspends.splice(+el.dataset.isDel, 1); paintSuspends(); refreshPreview(); });
+    }
+    paintSuspends();
+    $('ifAddSuspend').onclick = () => { suspends.push({ type: 'SUSPEND', startPeriod: 1, endPeriod: 1, fixedAmount: 0.01, ratePolicy: 'FREEZE' }); paintSuspends(); refreshPreview(); };
+    // —— 汇总表单数据（单位为元） ——
+    function collectForm() {
+      const startDate = $('ifStart').value || today();
+      const totalP = Math.max(1, Math.round(Number($('ifPeriods').value) || 1));
+      const rateSegments = rates.filter(r => Number(r.startPeriod) >= 1).map(r => {
+        const sp = Math.max(1, Math.round(Number(r.startPeriod)));
+        const ep = Math.max(sp, Math.round(Number(r.endPeriod) || sp));
+        return {
+          startPeriod: sp, endPeriod: ep,
+          effectiveDate: A.addMonths ? A.addMonths(startDate, sp - 1) : startDate,
+          annualRate: (Number(r.annualRate) || 0) / 100,
+          monthlyPayment: Number(r.monthlyPayment) > 0 ? Number(r.monthlyPayment) : 0,
+          note: r.note || ''
+        };
+      }).sort((a, b) => a.startPeriod - b.startPeriod);
+      if (!rateSegments.length) rateSegments.push({ startPeriod: 1, endPeriod: totalP, effectiveDate: startDate, annualRate: (parseFloat($('ifRate').value) || 0) / 100, monthlyPayment: 0, note: '' });
+      return {
+        name: $('ifName').value.trim(), type: $('ifType').value,
+        defaultMonthlyPayment: parseFloat($('ifDefaultPayment').value) || 0,
+        totalPrice: parseFloat($('ifTotalPrice').value) || 0, downPayment: parseFloat($('ifDownPayment').value) || 0,
+        principal: parseFloat($('ifPrincipal').value) || 0,
+        paidPrincipal: parseFloat($('ifPaidPrincipal').value) || 0, paidInterest: parseFloat($('ifPaidInterest').value) || 0,
+        paidPeriods: Math.max(0, Math.round(Number($('ifPaidPeriods').value) || 0)),
+        lastBillPrincipal: parseFloat($('ifBillPrincipal').value) || 0, lastBillInterest: parseFloat($('ifBillInterest').value) || 0,
+        startDate, periods: Math.max(1, Math.round(Number($('ifPeriods').value) || 1)),
+        method: $('ifMethod').value, dayCountBasis: Number($('ifBasis').value) === 365 ? 365 : 360,
+        policy: $('ifPolicy').value, rebase: $('ifRebase').value,
+        liabilityAccountId: $('ifLiab').value, payAccountId: $('ifPayAccount').value,
+        loanKind: $('ifLoanKind').value, feeMode: $('ifFeeMode').value,
+        feeValue: parseFloat($('ifFeeValue').value) || 0,
+        firstDueDate: $('ifFirstDueDate').value || '',
+        includeInSavingsPlan: $('ifIncludePlan') ? $('ifIncludePlan').checked : true,
+        rateSegments, suspendEvents: suspends.map(e => Object.assign({}, e)), note: ''
+      };
+    }
+    // —— 实时摊还预览 ——
+    let previewAll = false;
+    const insM = x => '¥' + Number(x || 0).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    function refreshPreview() {
+      if (!A || !A.previewLoan) return;
+      const d = collectForm();
+      if (!(d.principal > 0) || d.periods < 1) {
+        $('ifPreviewSummary').innerHTML = '<div class="muted" style="font-size:12px">填写贷款本金后显示摊还预览</div>';
+        $('ifPreviewTable').innerHTML = ''; return;
+      }
+      const pv = A.previewLoan(Object.assign({}, d, { totalPeriods: d.periods }), d.rateSegments, d.suspendEvents, {});
+      $('ifPreviewSummary').innerHTML = `<div class="ins-pv-grid">
+        <div><div class="k">首期月供</div><div class="v">${insM(pv.firstPayment)}</div></div>
+        <div><div class="k">末期月供</div><div class="v">${insM(pv.lastPayment)}</div></div>
+        <div><div class="k">总利息</div><div class="v">${insM(pv.totalInterest)}</div></div>
+        <div><div class="k">总还款</div><div class="v">${insM(pv.totalPayment)}</div></div>
+      </div>`;
+      // 默认只显示接下来 3 期（已有贷款从已还期数之后起，新建从第 1 期起），如需更多点「展开全部」
+      const startIdx = Math.min(Math.max(0, d.paidPeriods || 0), Math.max(0, pv.rows.length - 1));
+      const show = previewAll ? pv.rows : pv.rows.slice(startIdx, startIdx + 3);
+      $('ifPreviewTable').innerHTML = `<div class="ins-pv-scroll"><table class="ins-pv-tbl">
+        <thead><tr><th>期</th><th>应还日</th><th>月供</th><th>本金</th><th>利息</th><th>剩余本金</th></tr></thead>
+        <tbody>${show.map(r => `<tr${r.suspend ? ' class="pv-suspend"' : ''}><td>${r.period}${r.suspend ? ' ⏸' : ''}</td><td>${esc(r.dueDate)}</td><td>${insM(r.payment)}</td><td>${insM(r.principal)}</td><td>${insM(r.interest)}</td><td>${insM(r.balance)}</td></tr>`).join('')}</tbody>
+      </table></div>`;
+      $('ifPreviewToggle').textContent = previewAll ? '仅看接下来 3 期' : `展开全部 ${pv.rows.length} 期`;
+    }
+    $('ifPreviewToggle').onclick = () => { previewAll = !previewAll; refreshPreview(); };
+    // —— 按本期账单反推利率（文档第八节；剩余本金/还款本金/还款利息/月供合计四项联动，仅辅助填入，不覆盖手填值） ——
+    const bpEl = $('ifBillPrincipal'), biEl = $('ifBillInterest');
+    const rbp = $('rcBillPrincipal'), rbi = $('rcBillInterest');
+    // 与上方「每月账单·还款本金/利息」双向同步，填一处即可；编辑已有贷款时先带入已填值
+    const syncPair = (a, b) => {
+      if (!a || !b) return;
+      a.addEventListener('input', () => { if (b.value !== a.value) b.value = a.value; });
+      b.addEventListener('input', () => { if (a.value !== b.value) a.value = b.value; });
+    };
+    syncPair(bpEl, rbp); syncPair(biEl, rbi);
+    if (bpEl && rbp && bpEl.value) rbp.value = bpEl.value;
+    if (biEl && rbi && biEl.value) rbi.value = biEl.value;
+    let rateBill = null;
+    function refreshRateCalc() {
+      if (!A || !A.impliedRate) return;
+      const Pm = parseFloat($('rcBillPrincipal').value), I = parseFloat($('rcBillInterest').value);
+      const B = parseFloat($('rcPrevBalance').value);
+      let M = parseFloat($('rcPayment').value);
+      // 三项联动：本金 + 利息 = 月供合计，任意两项可补出第三项
+      const hasPm = isFinite(Pm), hasI = isFinite(I), hasM = isFinite(M);
+      if (hasPm && hasI && !hasM) { M = Pm + I; $('rcPayment').value = M.toFixed(2); }
+      else if (hasM && hasPm && !hasI) { $('rcBillInterest').value = (M - Pm).toFixed(2); if (biEl) biEl.value = $('rcBillInterest').value; }
+      else if (hasM && hasI && !hasPm) { $('rcBillPrincipal').value = (M - I).toFixed(2); if (bpEl) bpEl.value = $('rcBillPrincipal').value; }
+      const I2 = parseFloat($('rcBillInterest').value), M2 = parseFloat($('rcPayment').value);
+      // 主口径：月利率 = 本月账单利息 ÷ 剩余本金；年利率 = 月利率 × 12
+      rateBill = (isFinite(I2) && isFinite(B) && B > 0) ? A.impliedRate(I2, B) * 100 : null;
+      const parts = [];
+      if (rateBill != null) {
+        parts.push(`反推年利率 <b>${rateBill.toFixed(4)}%</b>（月利率 ${(rateBill / 12).toFixed(4)}%，＝本月利息 ÷ 剩余本金 × 12）`);
+      } else {
+        const miss = [];
+        if (!isFinite(B) || B <= 0) miss.push('剩余本金');
+        if (!isFinite(I2)) miss.push('本月账单还款利息（或月供合计＋还款本金）');
+        parts.push('请填 ' + miss.join(' 与 ') + ' 后自动反推');
+      }
+      // 一致性校验：还款本金 + 还款利息 = 月供合计
+      const rPm = parseFloat($('rcBillPrincipal').value);
+      if (isFinite(rPm) && isFinite(I2) && isFinite(M2)) {
+        const sum = rPm + I2;
+        parts.push(Math.abs(M2 - sum) < 0.02
+          ? `✓ 月供合计 ${insM(M2)} ＝ 本金 ${insM(rPm)} ＋ 利息 ${insM(I2)}`
+          : `⚠ 月供合计 ${insM(M2)} 与「本金＋利息」${insM(sum)} 不符（差 ${insM(M2 - sum)}），请核对`);
+      }
+      // 交叉验证：按剩余本金 + 月供合计 + 剩余期数，等额本息法反推
+      const n = parseInt($('rcPeriods').value) || parseInt($('ifPeriods').value);
+      const rCheck = (isFinite(M2) && M2 > 0 && isFinite(B) && B > 0 && n > 0 && A.solveRateByPayment)
+        ? A.solveRateByPayment(B, n, M2, $('ifMethod').value) : null;
+      if (rCheck != null && rCheck >= 0) {
+        let line = `交叉验证（月供 ${insM(M2)} ÷ 剩余本金 ${insM(B)} ÷ ${n} 期）：等额本息年利率 <b>${(rCheck * 100).toFixed(4)}%</b>`;
+        if (rateBill != null && Math.abs(rateBill - rCheck * 100) > 0.2) {
+          line += ' · 两者差异较大，以<b>账单利息口径</b>为准，请核对剩余本金/期数/月供是否同一期';
+        }
+        parts.push(line);
+      }
+      $('rcResult').innerHTML = parts.join('<br>');
+      $('rcApply').disabled = rateBill == null;
+      const bp = parseFloat($('ifBillPrincipal').value), bi = parseFloat($('ifBillInterest').value);
+      if (isFinite(bp) || isFinite(bi)) {
+        $('ifBillHint').textContent = `本期账单月供合计 ${insM((isFinite(bp) ? bp : 0) + (isFinite(bi) ? bi : 0))}` +
+          ((isFinite(bi) && isFinite(B) && B > 0) ? ` · 反推年利率 ${(A.impliedRate(bi, B) * 100).toFixed(4)}%` : '');
+      } else $('ifBillHint').textContent = '';
+    }
+    const applyRate = pct => {
+      if (!isFinite(pct) || pct < 0) { toast('反推利率无效'); return; }
+      const v = Math.round(pct * 1000) / 1000;
+      const first = rates.find(r => (parseInt(r.startPeriod) || 1) <= 1 && (parseInt(r.endPeriod) || 0) >= 1);
+      if (first) first.annualRate = v; else rates.unshift({ startPeriod: 1, endPeriod: curTotalPeriods(), annualRate: v, monthlyPayment: '', note: '反推填入' });
+      $('ifRate').value = v; paintRates(); refreshPreview();
+      toast(`已填入第 1 期所在区间的年利率 ${v}%，仍可手动修改`);
+    };
+    $('rcApply').onclick = () => applyRate(rateBill);
+    ['rcPrevBalance', 'rcPayment', 'rcBillPrincipal', 'rcBillInterest', 'rcPeriods', 'ifBillPrincipal', 'ifBillInterest'].forEach(k => {
+      const el = $(k); if (el) el.addEventListener('input', refreshRateCalc);
+    });
+    // —— 其余输入实时刷新预览 ——
+    ['ifTotalPrice', 'ifDownPayment', 'ifPrincipal', 'ifPaidPrincipal', 'ifPaidInterest', 'ifPaidPeriods',
+      'ifStart', 'ifPeriods', 'ifMethod', 'ifBasis', 'ifType', 'ifIncludePlan', 'ifDefaultPayment'].forEach(k => {
+      const el = $(k); if (el) el.addEventListener(el.tagName === 'SELECT' || el.type === 'checkbox' || el.type === 'date' ? 'change' : 'input', () => { refreshRateCalc(); refreshPreview(); });
+    });
+    refreshRateCalc(); refreshPreview();
     $('ifCancel').onclick = closeModal;
     if (exist) $('ifDelete').onclick = () => openDeleteInstallmentModal(id);
     $('ifSave').onclick = async () => {
-      const name = $('ifName').value.trim(), principal = parseFloat($('ifPrincipal').value), periods = parseInt($('ifPeriods').value);
-      if (!name || !isFinite(principal) || principal <= 0 || !periods || periods < 1) { toast('请填写名称、本金、期数'); return; }
-      const cleanRates = rates.filter(r => r.startPeriod >= 1).map(r => ({ startPeriod: r.startPeriod, annualRate: r.annualRate / 100, note: r.note }));
-      if (!cleanRates.some(r => r.startPeriod === 1)) { toast('利率历史必须有第 1 期起始利率'); return; }
-      const data = { name, type: $('ifType').value, principal, startDate: $('ifStart').value || today(), periods, method: $('ifMethod').value,
-        policy: $('ifPolicy').value, rebase: $('ifRebase').value, liabilityAccountId: $('ifLiab').value, payAccountId: $('ifPayAccount').value, note: '' };
+      const data = collectForm();
+      if (!data.name || !(data.principal > 0) || data.periods < 1) { toast('请填写名称、本金、期数'); return; }
+      const cleanRates = data.rateSegments.map(s => ({ startPeriod: s.startPeriod, endPeriod: s.endPeriod, annualRate: s.annualRate, monthlyPayment: s.monthlyPayment, note: s.note }));
       let lid;
       if (exist) { await Store.updateInstallment(id, data, cfg); lid = id; }
       else { const n = await Store.addInstallment(data, cfg); lid = n.id; }
       await Store.setRateHistory(lid, cleanRates, cfg);
-      closeModal(); toast('已保存'); renderAssets(); triggerSync();
+      // v24.0 现金借款：放款时资产（指定账户）与负债同时增加，净资产不变
+      if (!exist && data.loanKind === 'borrow' && data.principal > 0 && data.payAccountId) {
+        const hasBorrow = (ledger.records || []).some(r => !r.deleted && r.sourceType === 'installment_borrow' && r.sourceId === lid);
+        if (!hasBorrow) {
+          await Store.addRecord({
+            type: 'income', amount: data.principal, category: '借款收入', date: data.startDate,
+            accountId: data.payAccountId, note: `借款放款·${data.name}`,
+            sourceModule: 'asset', sourceType: 'installment_borrow', sourceId: lid
+          }, cfg);
+        }
+      }
+      closeModal(); toast('已保存' + (data.includeInSavingsPlan ? '，月供已自动计入存钱计划固定支出（可手改）' : ''));
+      renderAssets(); triggerSync();
     };
   }
 
@@ -1375,11 +2269,13 @@
     $('modal').querySelectorAll('input[name="instDelMode"]').forEach(r => r.onchange = syncSub);
     if ($('idDelRecords')) $('idDelRecords').onchange = syncSub;
     syncSub();
-    $('btnInstDelCancel').onclick = () => openInstallmentForm(id);
+    // v21.8 修复：取消删除应返回分期详情，不是跳进编辑表单
+    $('btnInstDelCancel').onclick = () => openInsDetail(id);
     $('btnInstDelConfirm').onclick = async () => {
       const purge = ($('modal').querySelector('input[name="instDelMode"]:checked') || {}).value !== 'keep';
+      // v21.8 修复：尊重「删除已生成的还贷款账本明细」复选框，未勾选时保留明细
       const opts = purge ? {
-        removeGenerated: true,
+        removeGenerated: $('idDelRecords') ? $('idDelRecords').checked : true,
         removeAutoLiability: $('idDelAutoLiab') ? $('idDelAutoLiab').checked : true,
         restoreAccounts: $('idRestoreAcc') ? $('idRestoreAcc').checked : false,
         restoreLiability: $('idRestoreLiab') ? $('idRestoreLiab').checked : true
@@ -1399,14 +2295,15 @@
   }
 
   // 逐期明细视图
+  let insJournalLimit = 3; // v23.1 交易分录默认只显示近 3 期，避免长表刷屏
   async function openInsDetail(loanId) {
+    insJournalLimit = 3;
     insCurrentLoanId = loanId;
     const r = await Store.getSchedule(loanId);
     if (!r) { toast('贷款不存在'); return; }
     const loan = r.loan;
-    // 默认展开当前年度（规格4.2），若无当年数据则全部
-    const thisY = new Date().toISOString().slice(0, 4);
-    insYear = r.rows.some(x => (x.dueDate || '').slice(0, 4) === thisY) ? thisY : '';
+    // 默认显示接下来 3 期（v22.2）：从首个未还期起 3 期，可切换全部/年份/近3期
+    insYear = 'NEXT3';
     atab = 'detail'; syncAssetTabs();
     $('insDetailTitle').textContent = '🏦 ' + loan.name;
     $('insDetailSub').textContent = `本金 ${insMoney(loan.principal)} · ${loan.periods}期 · ${loan.method==='equal_principal'?'等额本金':'等额本息'} · 政策${loan.policy||'A'}`;
@@ -1414,50 +2311,92 @@
   }
 
   function paintInsDetail(r) {
-    const s = r.summary;
+    const s = r.summary, loan = r.loan;
+    const fixed = ((ledger.savingsPlan && ledger.savingsPlan.fixedExpenses) || []).find(x => x.loanId === loan.id);
+    // getSchedule 返回的 loan.principal 已是「元」，而 *Fen 字段仍为「分」
+    const totalPrice = loan.totalPriceFen != null ? loan.totalPriceFen / 100 : ((loan.principal || 0) + (loan.downPaymentFen || 0) / 100);
+    const firstPay = r.rows.length ? r.rows[0].payment : 0;
+    // v23.1 摘要分层：重点 4 格常驻，其余 5 格折叠，避免一进详情就被大块摘要占满
+    const cell = (k, v) => `<div><div class="k">${k}</div><div class="v">${v}</div></div>`;
     $('insDetailSummary').innerHTML = `<div class="ins-summary-grid">
-      <div><div class="k">已还本金合计</div><div class="v">${insMoney(s.paidPrincipal)}</div></div>
-      <div><div class="k">已还利息合计</div><div class="v">${insMoney(s.paidInterest)}</div></div>
-      <div><div class="k">剩余本金</div><div class="v">${insMoney(s.remainPrincipal)}</div></div>
-      <div><div class="k">剩余利息合计</div><div class="v">${insMoney(s.planInterest)}</div></div>
-      <div><div class="k">总利息</div><div class="v">${insMoney(s.totalInterest)}</div></div>
-      <div><div class="k">已还期数</div><div class="v">${s.paidPeriods} / ${s.periods}</div></div>
+      ${cell('贷款本金', insMoney(loan.principal || 0))}
+      ${cell('剩余本金', insMoney(s.remainPrincipal))}
+      ${cell('首期月供' + (loan.defaultMonthlyPaymentFen ? ' · 固定' : ''), insMoney(firstPay))}
+      ${cell('已还期数', `${s.paidPeriods} / ${s.periods}`)}
     </div>`;
-    // 年份筛选
+    const moreBox = $('insDetailSummaryMore');
+    if (moreBox) moreBox.innerHTML = `<div class="ins-summary-grid">
+      ${cell('贷款总金额 / 总价', insMoney(totalPrice))}
+      ${cell('首付款金额', insMoney((loan.downPaymentFen || 0) / 100))}
+      ${cell('已还本金合计', insMoney(s.paidPrincipal))}
+      ${cell('已还利息合计', insMoney(s.paidInterest))}
+      ${cell('总利息', insMoney(s.totalInterest))}
+      ${cell('存钱计划固定支出', fixed ? insMoney(fixed.amount) + (fixed.manualAmount ? '(手填)' : '') : '未关联')}
+    </div>`;
+    // v22.3 手填影响显著提示条：精简为一行摘要 + 折叠完整规则
+    const manualPeriods = (ledger.installmentOverrides || [])
+      .filter(o => !o.deleted && o.loanId === loan.id && ['principalPart','interestPart','payment'].some(k => o[k] != null && isFinite(Number(o[k]))))
+      .map(o => Number(o.period)).sort((a, b) => a - b);
+    const notice = $('insManualNotice');
+    if (notice) {
+      if (manualPeriods.length) {
+        notice.style.display = '';
+        notice.className = 'ins-impact ins-manual-notice warn';
+        notice.innerHTML = `<details class="ins-fold"><summary>⚠ 已手填 ${manualPeriods.length} 期（点击查看联动规则）</summary><div class="ins-manual-rule">改动靠前期的<b>本金</b>会连带重算其后各期月供与剩余本金；手填期金额不被覆盖，但其期初余额会随之变化。手填期：第 ${manualPeriods.join('、')} 期。建议<b>按时间从早到晚修改</b>，或在任意一期「✎ 改本月」里勾选「清除其后手填」统一重算。</div></details>`;
+      } else notice.style.display = 'none';
+    }
+    // 年份筛选 + 「近 3 期」快捷（v22.2 默认）
     const years = [...new Set(r.rows.map(x => (x.dueDate || '').slice(0, 4)).filter(Boolean))];
-    $('insYearFilter').innerHTML = '<button data-y="" class="ins-year-all '+(insYear===''?'active':'')+'" title="查看全部 '+r.rows.length+' 期">📅 全部 '+r.rows.length+' 期</button>' + years.map(y => `<button data-y="${y}" class="${insYear===y?'active':''}">${y}年</button>`).join('');
+    $('insYearFilter').innerHTML = '<button data-y="NEXT3" class="'+(insYear==='NEXT3'?'active':'')+'" title="只显示接下来 3 期">📆 近 3 期</button>' +
+      '<button data-y="" class="ins-year-all '+(insYear===''?'active':'')+'" title="查看全部 '+r.rows.length+' 期">📅 全部 '+r.rows.length+' 期</button>' +
+      years.map(y => `<button data-y="${y}" class="${insYear===y?'active':''}">${y}年</button>`).join('');
     $('insYearFilter').querySelectorAll('button').forEach(b => b.onclick = () => { insYear = b.dataset.y; paintInsDetail(r); });
-    // 表格（规格4.2：期数/应还日期/年利率/月供/本金/利息/剩余本金/状态）
-    const rows = insYear ? r.rows.filter(x => (x.dueDate || '').slice(0, 4) === insYear) : r.rows;
+    // 表格（期数/应还日期/年利率/月供/本金/利息/剩余本金/状态/操作）
+    const firstUnpaid = r.rows.findIndex(x => x.status !== 'paid');
+    const next3Start = firstUnpaid < 0 ? Math.max(0, r.rows.length - 3) : firstUnpaid;
+    const rows = insYear === 'NEXT3' ? r.rows.slice(next3Start, next3Start + 3)
+      : insYear ? r.rows.filter(x => (x.dueDate || '').slice(0, 4) === insYear) : r.rows;
+    if ($('insScheduleHint')) $('insScheduleHint').textContent = `（显示 ${rows.length} / 共 ${r.rows.length} 期）`;
     const today = new Date().toISOString().slice(0, 10);
-    let html = '<thead><tr><th>期数</th><th>应还日期</th><th>年利率</th><th>月供</th><th>本金</th><th>利息</th><th>剩余本金</th><th>状态</th></tr></thead><tbody>';
+    let html = '<thead><tr><th>期数</th><th>应还日期</th><th>年利率</th><th>月供</th><th>本金</th><th>利息</th><th>剩余本金</th><th>状态</th><th>操作</th></tr></thead><tbody>';
     rows.forEach(x => {
       const gi = r.rows.indexOf(x);
       const prev = gi > 0 ? r.rows[gi - 1] : null;
       const rateChange = x.rateStartPeriod === x.period && prev && prev.annualRate !== x.annualRate;
       const overdueDays = x.status === 'late' ? Math.max(0, Math.round((Date.parse(today) - Date.parse(x.dueDate)) / 86400 / 1000)) : 0;
-      const cls = x.status === 'late' ? 'late' : rateChange ? 'rate-change' : x.status === 'paid' ? 'paid-row' : '';
+      const cls = x.status === 'late' ? 'late' : x.suspend ? 'suspend-row' : rateChange ? 'rate-change' : x.status === 'paid' ? 'paid-row' : '';
       let st;
       if (x.status === 'paid') st = `已还 · ${x.actualDate || ''}<br><span class="ins-st-amt">实还 ${insMoney(x.actualAmount)}</span>`;
       else if (x.status === 'late') st = `<span class="ins-late-txt">逾期 ${overdueDays} 天</span><br><span class="ins-st-amt">应还 ${insMoney(x.payment)}</span>`;
+      else if (x.suspend) st = `<span class="ins-st-amt">暂停仅付 ${insMoney(x.payment)}</span><br><span class="muted" style="font-size:10px">${({FREEZE:'A 停息挂账',ACCRUE:'B 照计挂账',ARREARS:'C 照计欠息'})[x.ratePolicy] || ''}</span>`;
       else st = '计划';
       const flag = rateChange ? `<span class="ins-rate-flag" title="旧利率 ${(prev.annualRate*100).toFixed(3)}% → 新利率 ${(x.annualRate*100).toFixed(3)}%，自第 ${x.period} 期生效，政策${r.loan.policy||'A'}">利率调整</span>` : '';
-      html += `<tr class="${cls}" data-period="${x.period}"><td>${x.period}${flag}</td><td>${x.dueDate}</td><td>${(x.annualRate*100).toFixed(3)}%</td><td>${x.payment.toFixed(2)}</td><td>${x.principalPart.toFixed(2)}</td><td>${x.interestPart.toFixed(2)}</td><td>${x.remainBalance.toFixed(2)}</td><td>${st}</td></tr>`;
-      html += `<tr class="ins-split-row" data-split="${x.period}" style="display:none"><td colspan="8">📒 第 ${x.period} 期分录（复式记账，借贷必相等）：
+      const mflag = x.manual ? '<span class="ins-manual-flag" title="本期数据为手动填写，自动计算不再覆盖">手填</span>' : '';
+      html += `<tr class="${cls}" data-period="${x.period}"><td>${x.period}${flag}${mflag}</td><td>${x.dueDate}</td><td>${(x.annualRate*100).toFixed(3)}%</td><td>${x.payment.toFixed(2)}</td><td>${x.principalPart.toFixed(2)}</td><td>${x.interestPart.toFixed(2)}</td><td>${x.remainBalance.toFixed(2)}</td><td>${st}</td><td><button type="button" class="btn ghost small ins-edit-btn" data-edit-period="${x.period}">✎ 改本月</button></td></tr>`;
+      html += `<tr class="ins-split-row" data-split="${x.period}" style="display:none"><td colspan="9">📒 第 ${x.period} 期分录（复式记账，借贷必相等）：
         <span class="ins-entry">借【负债·本金】${x.principalPart.toFixed(2)}　贷【还款账户】${x.principalPart.toFixed(2)}</span>
         <span class="ins-entry">借【利息费用】${x.interestPart.toFixed(2)}　贷【还款账户】${x.interestPart.toFixed(2)}</span></td></tr>`;
     });
-    html += `<tr class="ins-total-row"><td colspan="4">汇总（当前筛选 ${rows.length} 期）</td><td>${rows.reduce((a,x)=>a+x.principalPart,0).toFixed(2)}</td><td>${rows.reduce((a,x)=>a+x.interestPart,0).toFixed(2)}</td><td>${rows.length?rows[rows.length-1].remainBalance.toFixed(2):'0.00'}</td><td></td></tr>`;
+    html += `<tr class="ins-total-row"><td colspan="4">汇总（当前筛选 ${rows.length} 期）</td><td>${rows.reduce((a,x)=>a+x.principalPart,0).toFixed(2)}</td><td>${rows.reduce((a,x)=>a+x.interestPart,0).toFixed(2)}</td><td>${rows.length?rows[rows.length-1].remainBalance.toFixed(2):'0.00'}</td><td colspan="2"></td></tr>`;
     html += '</tbody>';
     $('insScheduleTable').innerHTML = html;
-    $('insScheduleTable').querySelectorAll('tr[data-period]').forEach(tr => tr.onclick = () => {
+    $('insScheduleTable').querySelectorAll('tr[data-period]').forEach(tr => tr.onclick = e => {
+      if (e.target.closest('[data-edit-period]')) return;
       const sp = $('insScheduleTable').querySelector(`tr[data-split="${tr.dataset.period}"]`);
       if (sp) sp.style.display = sp.style.display === 'none' ? '' : 'none';
+    });
+    $('insScheduleTable').querySelectorAll('[data-edit-period]').forEach(btn => btn.onclick = e => {
+      e.stopPropagation();
+      openPeriodEditModal(insCurrentLoanId, Number(btn.dataset.editPeriod));
     });
     renderInsRateHistory(r);
     renderInsJournal(r);
     Store.validateInstallments(insCurrentLoanId).then(checks => {
       $('insChecks').innerHTML = checks.map(c => `<div class="ins-check"><span>${c.id ? '校验'+c.id+' '+c.name : c.name}</span><span class="${c.ok?'ok':'bad'}">${c.ok?'✓ 通过':'✗ '+c.detail}</span></div>`).join('') || '<div class="empty-mini">暂无校验项</div>';
+      const bad = checks.filter(c => !c.ok).length;
+      if ($('insChecksHint')) $('insChecksHint').innerHTML = bad ? `<span class="ins-bad-hint">✗ ${bad} 项异常</span>` : `<span class="ins-ok-hint">✓ ${checks.length} 项通过</span>`;
+      const cf = $('insChecksFold');
+      if (cf) cf.open = bad > 0;
     });
   }
 
@@ -1465,24 +2404,42 @@
   function renderInsRateHistory(r) {
     const box = $('insRateHistory'); if (!box) return;
     const hist = (ledger.rateHistories || []).filter(h => !h.deleted && h.loanId === r.loan.id).sort((a,b)=>a.startPeriod-b.startPeriod);
+    if ($('insRateFoldHint')) $('insRateFoldHint').textContent = `（${hist.length} 段）`;
     if (!hist.length) { box.innerHTML = '<div class="empty-mini">尚未登记利率段</div>'; return; }
     const policy = r.loan.policy || 'A', rebase = r.loan.rebase === 'keep_payment' ? '保持月供不变' : '保持期数不变';
-    box.innerHTML = `<table class="ins-table ins-mini-table"><thead><tr><th>利率ID</th><th>生效期数</th><th>年利率</th><th>政策</th><th>重算基准</th><th>备注</th></tr></thead><tbody>` +
-      hist.map((h, i) => `<tr><td>${esc(h.id || ('R'+(i+1)))}</td><td>第 ${h.startPeriod} 期</td><td>${(h.annualRate*100).toFixed(3)}%</td><td>${esc(h.policy || policy)}</td><td>${esc(h.rebase || rebase)}</td><td>${esc(h.note || '')}</td></tr>`).join('') + '</tbody></table>';
+    box.innerHTML = `<table class="ins-table ins-mini-table"><thead><tr><th>序号</th><th>期数区间</th><th>年利率</th><th>月供成本</th><th>政策</th><th>重算基准</th><th>备注</th></tr></thead><tbody>` +
+      hist.map((h, i) => `<tr><td>R${i+1}</td><td>${h.endPeriod != null && h.endPeriod !== '' ? `第 ${h.startPeriod}～${h.endPeriod} 期` : `第 ${h.startPeriod} 期起`}</td><td>${(h.annualRate*100).toFixed(3)}%</td><td>${Number(h.monthlyPayment) > 0 ? insMoney(h.monthlyPayment) : '<span class="muted">默认/自动</span>'}</td><td>${esc(h.policy || policy)}</td><td>${esc(h.rebase || rebase)}</td><td>${esc(h.note || '')}</td></tr>`).join('') + '</tbody></table>';
   }
 
-  // 交易分录表（规格5.2 / 第7节：每期还款两行分录）
+  // v23.1 交易分录表：默认折叠 + 近 3 期卡片式展示，摘要直接可见、不依赖横向滚动
   function renderInsJournal(r) {
     const box = $('insJournal'); if (!box) return;
     const paid = r.rows.filter(x => x.status === 'paid');
+    const pSum = paid.reduce((s, x) => s + (x.principalPart || 0) + (x.interestPart || 0), 0);
+    if ($('insJournalHint')) $('insJournalHint').innerHTML = paid.length
+      ? `<span class="ins-jrn-stat">${paid.length} 期 · ${paid.length * 2} 条 · 借贷 ${insMoney(pSum)}</span>`
+      : '<span class="ins-jrn-stat">暂无已还分录</span>';
     if (!paid.length) { box.innerHTML = '<div class="empty-mini">还没有已还期分录。点「⟳ 补录明细」后用顶栏记账或点击某期展开查看计划分录。</div>'; return; }
-    let html = '<table class="ins-table ins-mini-table"><thead><tr><th>日期</th><th>期数</th><th>借方科目</th><th>借方金额</th><th>贷方科目</th><th>贷方金额</th><th>摘要</th></tr></thead><tbody>';
-    paid.forEach(x => {
-      html += `<tr><td>${x.actualDate || x.dueDate}</td><td>${x.period}</td><td>负债·本金</td><td>${x.principalPart.toFixed(2)}</td><td>还款账户</td><td>${x.principalPart.toFixed(2)}</td><td>第${x.period}期·本金冲减负债</td></tr>`;
-      html += `<tr><td>${x.actualDate || x.dueDate}</td><td>${x.period}</td><td>利息费用</td><td>${x.interestPart.toFixed(2)}</td><td>还款账户</td><td>${x.interestPart.toFixed(2)}</td><td>第${x.period}期·利息费用</td></tr>`;
-    });
-    html += '</tbody></table>';
+    const shown = paid.slice().reverse().slice(0, insJournalLimit);
+    let html = `<div class="ins-jrn-tip">每期还款两笔分录：本金冲减负债 + 利息计入费用，借贷必相等；默认显示最近 3 期。</div>`;
+    html += shown.map(x => `<div class="ins-jrn-item">
+      <div class="ins-jrn-top"><b>第 ${x.period} 期</b><span>${x.actualDate || x.dueDate}</span><span class="muted">月供 ${insMoney(x.payment)}</span></div>
+      <div class="ins-jrn-line"><span class="jrn-dir dr">借</span> 负债·本金 <b>${insMoney(x.principalPart)}</b><span class="jrn-arrow">→</span><span class="jrn-dir cr">贷</span> 还款账户 <b>${insMoney(x.principalPart)}</b></div>
+      <div class="ins-jrn-memo">摘要：第 ${x.period} 期 · 本金冲减负债</div>
+      <div class="ins-jrn-line"><span class="jrn-dir dr">借</span> 利息费用 <b>${insMoney(x.interestPart)}</b><span class="jrn-arrow">→</span><span class="jrn-dir cr">贷</span> 还款账户 <b>${insMoney(x.interestPart)}</b></div>
+      <div class="ins-jrn-memo">摘要：第 ${x.period} 期 · 利息费用</div>
+    </div>`).join('');
+    if (paid.length > shown.length || insJournalLimit > 3) {
+      html += '<div class="ins-jrn-btns">';
+      if (paid.length > shown.length) html += `<button class="mini-btn primary" type="button" data-jrn-more="1">${insJournalLimit === 3 ? '显示更多（近 12 期）' : '展开全部 ' + paid.length + ' 期'}</button>`;
+      if (insJournalLimit > 3) html += '<button class="mini-btn" type="button" data-jrn-less="1">收起为近 3 期</button>';
+      html += '</div>';
+    }
     box.innerHTML = html;
+    const more = box.querySelector('[data-jrn-more]');
+    if (more) more.onclick = () => { insJournalLimit = insJournalLimit === 3 ? 12 : Infinity; renderInsJournal(r); };
+    const less = box.querySelector('[data-jrn-less]');
+    if (less) less.onclick = () => { insJournalLimit = 3; renderInsJournal(r); };
   }
 
   // 账本参数弹窗（规格5.2 参数表）
@@ -1530,12 +2487,160 @@
     $('pcClose').onclick = closeModal;
   }
 
+  // 逐期修改本月数据（v22.3：手填优先，改本金后后续余额自动递推 + 实时影响预估/冲突提示/一键重算）
+  async function openPeriodEditModal(loanId, period) {
+    const r = await Store.getSchedule(loanId);
+    if (!r) { toast('贷款不存在'); return; }
+    const x = r.rows.find(y => y.period === period);
+    if (!x) { toast('期数不存在'); return; }
+    const fmt = v => Number(v || 0).toFixed(2);
+    const diff = (a, b) => {
+      const d = (Number(a) || 0) - (Number(b) || 0);
+      return Math.abs(d) < 0.005 ? '不变' : (d > 0 ? '+' : '−') + Math.abs(d).toFixed(2);
+    };
+    // 后续已手填「金额」的期（这些期金额不会被自动重算覆盖，但期初余额会随本期改动变化）
+    const laterManual = (ledger.installmentOverrides || []).filter(o => !o.deleted && o.loanId === loanId &&
+      Number(o.period) > period && ['principalPart','interestPart','payment'].some(k => o[k] != null && isFinite(Number(o[k]))))
+      .map(o => Number(o.period)).sort((a, b) => a - b);
+    openModal(`<h3>✎ 第 ${period} 期 · 修改本月数据</h3>
+      <div class="hint">默认按摊还计划自动计算；这里填的<b>本月数据以你手动填写为准</b>。改动<b>本金</b>后，<b>后续各期会按新剩余本金自动重新摊还（月供/利息/余额都会变）</b>，不会回改其它期已录入的账本流水。下方会实时显示对后续各期的影响，保存前请核对。</div>
+      <div class="ins-form-row">
+        <div class="field"><label>应还日期</label><input id="epDueDate" type="date" value="${esc(x.dueDate)}"></div>
+        <div class="field"><label>状态</label><select id="epStatus">
+          <option value="planned" ${x.status==='planned'?'selected':''}>计划</option>
+          <option value="paid" ${x.status==='paid'?'selected':''}>已还</option>
+          <option value="late" ${x.status==='late'?'selected':''}>逾期</option>
+        </select></div>
+      </div>
+      <div class="ins-form-row">
+        <div class="field"><label>本月还款本金（元）</label><input id="epPrincipal" type="number" inputmode="decimal" step="0.01" value="${fmt(x.principalPart)}"></div>
+        <div class="field"><label>本月还款利息（元）</label><input id="epInterest" type="number" inputmode="decimal" step="0.01" value="${fmt(x.interestPart)}"></div>
+      </div>
+      <div class="ins-form-row">
+        <div class="field"><label>本月月供合计（元）</label><input id="epPayment" type="number" inputmode="decimal" step="0.01" value="${fmt(x.payment)}"></div>
+        <div class="field"><label>实还日期（选填）</label><input id="epActualDate" type="date" value="${esc(x.actualDate || '')}"></div>
+      </div>
+      <div class="ins-form-row">
+        <div class="field"><label>实还金额（选填，元）</label><input id="epActualAmount" type="number" inputmode="decimal" step="0.01" value="${x.actualAmount != null ? fmt(x.actualAmount) : ''}" placeholder="留空默认＝月供"></div>
+        <div class="field"><label>本期自动参考</label><div class="muted" style="font-size:12px;padding-top:6px">期初 ${insMoney(x.beginBalance)} · 利率 ${(x.annualRate*100).toFixed(3)}%</div></div>
+      </div>
+      <div class="ins-impact" id="epImpact"></div>
+      ${laterManual.length ? `<label class="ep-clear-after"><input type="checkbox" id="epClearAfter"> 同时清除第 ${period} 期之后的所有手填（第 ${laterManual.join('、')} 期），让后续全部按新余额自动重算</label>` : ''}
+      <div class="btn-row">
+        <button type="button" class="btn ghost" id="epReset">恢复自动</button>
+        <button type="button" class="btn ghost" id="epCancel">取消</button>
+        <button type="button" class="btn" id="epSave">保存本期</button>
+      </div>`);
+    const g = id => $(id);
+    const readPatch = () => {
+      const patch = {
+        status: g('epStatus').value,
+        principalPart: parseFloat(g('epPrincipal').value),
+        interestPart: parseFloat(g('epInterest').value),
+        payment: parseFloat(g('epPayment').value),
+        dueDate: g('epDueDate').value || x.dueDate
+      };
+      ['principalPart','interestPart','payment'].forEach(k => { if (!isFinite(patch[k])) delete patch[k]; });
+      return patch;
+    };
+    // 实时试算：把本期手填套进摊还引擎，与当前计划对比，量化对后续各期的影响
+    const refreshImpact = () => {
+      const box = g('epImpact'); if (!box || !window.Amort) return;
+      const patch = readPatch();
+      const clearAfter = !!(g('epClearAfter') && g('epClearAfter').checked);
+      const all = (ledger.installmentOverrides || []).filter(o => !o.deleted && o.loanId === loanId);
+      const curOv = all.find(o => Number(o.period) === period);
+      let sim = all.filter(o => Number(o.period) !== period && !(clearAfter && Number(o.period) > period));
+      sim.push(Object.assign({}, curOv || { id: '__sim', loanId, period }, patch));
+      let rows;
+      try {
+        rows = window.Amort.buildSchedule(Object.assign({}, r.loan),
+          (ledger.rateHistories || []).filter(h => !h.deleted), sim, { rebase: r.loan.rebase });
+      } catch (e) { box.innerHTML = ''; return; }
+      const changed = [];
+      for (let k = period; k < r.rows.length; k++) {
+        const a = r.rows[k], b = rows[k];
+        if (!b) break;
+        if (Math.abs(b.payment - a.payment) > 0.005 || Math.abs(b.principalPart - a.principalPart) > 0.005 ||
+            Math.abs(b.remainBalance - a.remainBalance) > 0.005) changed.push(k + 1);
+      }
+      if (!changed.length) {
+        box.className = 'ins-impact';
+        box.innerHTML = '✓ 当前填写对后续各期金额无影响（仅状态/日期变化）。';
+        return;
+      }
+      const next = rows[period] || null, next0 = r.rows[period] || null;
+      const last = rows[rows.length - 1], last0 = r.rows[r.rows.length - 1];
+      const neg = rows.find(b => b.remainBalance < -0.01);
+      const blowup = rows.slice(period + 1).find(b => b.payment > Math.max(x.payment, 1) * 2 && b.payment > 1000);
+      const parts = [];
+      parts.push(`<b>⚠ 影响预估：保存后第 ${changed[0]} ～ ${changed[changed.length - 1]} 期（共 ${changed.length} 期）的月供 / 剩余本金会连带变化</b>`);
+      if (next && next0) parts.push(`紧接的第 ${next.period} 期月供 ${insMoney(next0.payment)} → <b>${insMoney(next.payment)}</b>（${diff(next.payment, next0.payment)}）`);
+      if (last && last0) parts.push(`末期月供 ${insMoney(last0.payment)} → ${insMoney(last.payment)}，期末余额 ${insMoney(last0.remainBalance)} → ${insMoney(last.remainBalance)}`);
+      if (laterManual.length && !clearAfter) {
+        parts.push(`<span class="ep-warn-txt">⚠ 第 ${laterManual.join('、')} 期已有手填金额：它们的月供/本金不会被覆盖，但期初余额会变，可能与你的实际账单对不上。建议<b>按时间从早到晚修改</b>，或勾选下方「清除其后手填」统一重算。</span>`);
+      }
+      if (neg) parts.push(`<span class="ep-warn-txt">❌ 风险：第 ${neg.period} 期剩余本金变为 ${insMoney(neg.remainBalance)}（提前还清 / 余额为负），请核对本期本金是否填大了。</span>`);
+      if (blowup) parts.push(`<span class="ep-warn-txt">⚠ 第 ${blowup.period} 期月供被倒挤到 ${insMoney(blowup.payment)}，请核对前期手填金额。</span>`);
+      box.className = 'ins-impact has-impact' + (neg || blowup || (laterManual.length && !clearAfter) ? ' warn' : '');
+      box.innerHTML = parts.join('<br>');
+    };
+    const syncPay = () => {
+      const p = parseFloat(g('epPrincipal').value), i = parseFloat(g('epInterest').value);
+      if (isFinite(p) && isFinite(i)) g('epPayment').value = (p + i).toFixed(2);
+      refreshImpact();
+    };
+    g('epPrincipal').addEventListener('input', syncPay);
+    g('epInterest').addEventListener('input', syncPay);
+    g('epPayment').addEventListener('input', () => {
+      const pay = parseFloat(g('epPayment').value), i = parseFloat(g('epInterest').value);
+      if (isFinite(pay) && isFinite(i)) g('epPrincipal').value = (pay - i).toFixed(2);
+      refreshImpact();
+    });
+    ['epStatus', 'epClearAfter'].forEach(k => { const el = g(k); if (el) el.addEventListener('change', refreshImpact); });
+    refreshImpact();
+    g('epCancel').onclick = closeModal;
+    g('epReset').onclick = async () => {
+      await Store.clearInstallmentOverride(loanId, period, cfg);
+      ledger = await Store.getLedger();
+      closeModal();
+      const r2 = await Store.getSchedule(loanId);
+      if (r2) paintInsDetail(r2);
+      triggerSync();
+      toast(`第 ${period} 期已恢复自动计算，后续已按新余额重算`);
+    };
+    g('epSave').onclick = async () => {
+      const patch = {
+        status: g('epStatus').value,
+        principalPart: parseFloat(g('epPrincipal').value),
+        interestPart: parseFloat(g('epInterest').value),
+        payment: parseFloat(g('epPayment').value),
+        dueDate: g('epDueDate').value || x.dueDate,
+        actualDate: g('epActualDate').value || '',
+        actualAmount: g('epActualAmount').value === '' ? (g('epStatus').value === 'paid' ? parseFloat(g('epPayment').value) : null) : parseFloat(g('epActualAmount').value)
+      };
+      ['principalPart','interestPart','payment','actualAmount'].forEach(k => { if (!isFinite(patch[k])) delete patch[k]; });
+      const clearAfter = !!(g('epClearAfter') && g('epClearAfter').checked);
+      await Store.setInstallmentOverride(loanId, period, patch, cfg);
+      let cleared = 0;
+      if (clearAfter) cleared = await Store.clearInstallmentOverridesAfter(loanId, period, cfg);
+      ledger = await Store.getLedger();
+      closeModal();
+      const r2 = await Store.getSchedule(loanId);
+      if (r2) paintInsDetail(r2);
+      triggerSync();
+      toast(`第 ${period} 期已更新，后续余额已重算` + (cleared ? `，并清除其后 ${cleared} 期手填` : ''));
+    };
+  }
+
   // CSV导出（与屏幕列一致）
   function exportInsScheduleCsv() {
     Store.getSchedule(insCurrentLoanId).then(r => {
       if (!r) return;
       const cols = ['期数','应还日期','年利率','月供','本金部分','利息部分','剩余本金','状态'];
-      const rows = (insYear ? r.rows.filter(x => (x.dueDate||'').slice(0,4) === insYear) : r.rows).map(x => [
+      const firstUnpaid = r.rows.findIndex(x => x.status !== 'paid');
+      const s = firstUnpaid < 0 ? Math.max(0, r.rows.length - 3) : firstUnpaid;
+      const rows = (insYear === 'NEXT3' ? r.rows.slice(s, s + 3) : (insYear ? r.rows.filter(x => (x.dueDate||'').slice(0,4) === insYear) : r.rows)).map(x => [
         x.period, x.dueDate, (x.annualRate*100).toFixed(3)+'%', x.payment.toFixed(2), x.principalPart.toFixed(2), x.interestPart.toFixed(2), x.remainBalance.toFixed(2), x.status
       ]);
       const csv = '\ufeff' + [cols.join(',')].concat(rows.map(r => r.map(c => /[",]/.test(String(c)) ? '"'+String(c).replace(/"/g,'""')+'"' : c).join(','))).join('\r\n');
@@ -1557,6 +2662,11 @@
     if ($('btnPolicyCompare')) $('btnPolicyCompare').onclick = openPolicyCompare;
     if ($('btnAstParams')) $('btnAstParams').onclick = openAstParams;
     if ($('btnAstGoSubjects')) $('btnAstGoSubjects').onclick = () => { atab = 'subjects'; asub = 'asset'; syncAssetTabs(); };
+    if ($('btnAstToggleFlows')) $('btnAstToggleFlows').onclick = () => {
+      astFlowOpen = !astFlowOpen;
+      try { localStorage.setItem('qing_ast_flow_open', astFlowOpen ? '1' : '0'); } catch (e) {}
+      renderAstFlowCard();
+    };
     if ($('btnInsEditRates')) $('btnInsEditRates').onclick = () => { if (insCurrentLoanId) openInstallmentForm(insCurrentLoanId); };
     if ($('btnInsDeleteLoan')) $('btnInsDeleteLoan').onclick = () => { if (insCurrentLoanId) openDeleteInstallmentModal(insCurrentLoanId); };
     document.querySelectorAll('.ins-dash-card').forEach(el => el.onclick = () => {
@@ -1621,7 +2731,10 @@
     $('fSave').onclick = async () => {
       const name = $('fName').value.trim();
       if (!name) { toast('请填写名称'); return; }
-      const data = { name, type: $('fType').value, balance: parseFloat($('fBalance').value) || 0, note: $('fNote').value };
+      const balRaw = $('fBalance').value;
+      const bal = parseFloat(balRaw);
+      if (balRaw === '' || !isFinite(bal) || bal < 0) { toast(isLiab ? '欠款金额必须是不小于 0 的数字' : '当前余额必须是不小于 0 的数字'); return; }
+      const data = { name, type: $('fType').value, balance: bal, note: $('fNote').value };
       if (exist) await Store.updateAccount(id, data, cfg, isLiab ? 'liability' : 'asset');
       else await Store.addAccount(data, cfg, isLiab ? 'liability' : 'asset');
       closeModal(); toast('已保存'); renderAssets(); triggerSync();
@@ -1687,20 +2800,20 @@
       return `${CHART_COLORS[i % CHART_COLORS.length]} ${start}deg ${end}deg`;
     }).join(', ');
     donutEl.style.background = `conic-gradient(${stops})`;
-    legendEl.innerHTML = arr.slice(0, 8).map(([c, v], i) => `<div class="lg-row"><span class="dotc" style="background:${CHART_COLORS[i % CHART_COLORS.length]}"></span><span class="lg-name">${esc(c)}</span><span class="lg-val">${yuan(v)}</span><span class="muted">${Math.round(v / total * 100)}%</span></div>`).join('');
+    // v23.0 环形百分比结构：金额 + 百分比并列，百分比加粗突出
+    legendEl.innerHTML = arr.slice(0, 8).map(([c, v], i) => `<div class="lg-row"><span class="dotc" style="background:${CHART_COLORS[i % CHART_COLORS.length]}"></span><span class="lg-name">${esc(c)}</span><span class="lg-val">${yuan(v)}</span><span class="lg-pct">${(v / total * 100).toFixed(1)}%</span></div>`).join('');
   }
 
-  function renderTrend(allRecs, from, to, label) {
+  // v23.0 不再渲染趋势柱状图，仅计算逐月序列供「分析与建议」判断趋势（v24.1 支持按查询口径）
+  function calcTrend(allRecs, from, to, amtFn) {
+    amtFn = amtFn || effAmount;
     let months;
     if (from && to) {
-      // 按自选区间逐月；超过 12 个月则只显示最后 12 个月，避免柱子过密
       let mks = monthsBetween(from, to);
       if (mks.length > 12) mks = mks.slice(-12);
       months = mks.map(mk => { const [y, m] = mk.split('-').map(Number); return { key: mk, label: (m) + '月' }; });
       if (!months.length) months = [{ key: from.slice(0, 7), label: from.slice(5, 7) + '月' }];
-      $('trendTitle').textContent = label + '逐月收支趋势' + (monthsBetween(from, to).length > 12 ? '（近 12 月）' : '');
     } else {
-      // 全部时间：取有数据的最近 6 个月（无数据则按当前月往前 6 个月）
       const keys = [...new Set(allRecs.map(r => monthKeyOf(r.date)).filter(Boolean))].sort();
       const now = new Date();
       const last6 = [];
@@ -1710,89 +2823,92 @@
       }
       const pool = keys.length ? keys.slice(-6) : last6;
       months = pool.map(mk => { const [y, m] = mk.split('-').map(Number); return { key: mk, label: m + '月' }; });
-      $('trendTitle').textContent = '近 6 个月收支趋势';
     }
-    const data = months.map(m => {
-      const rs = allRecs.filter(r => r.date.startsWith(m.key));
+    return months.map(m => {
+      const rs = allRecs.filter(r => (r.date || '').startsWith(m.key));
       return { ...m,
-        inc: rs.filter(r => r.type === 'income').reduce((s, r) => s + effAmount(r), 0),
-        exp: rs.filter(r => r.type === 'expense').reduce((s, r) => s + effAmount(r), 0) };
+        inc: rs.filter(r => r.type === 'income').reduce((s, r) => s + amtFn(r), 0),
+        exp: rs.filter(r => r.type === 'expense').reduce((s, r) => s + amtFn(r), 0) };
     });
-    const max = Math.max(1, ...data.flatMap(d => [d.inc, d.exp]));
-    $('trendChart').innerHTML = data.map(d => `<div class="tr-col">
-      <div class="tr-bars">
-        <div class="tr-bar inc" style="height:${Math.round(d.inc / max * 100)}%" title="${d.key} 收入 ${yuan(d.inc)}"></div>
-        <div class="tr-bar exp" style="height:${Math.round(d.exp / max * 100)}%" title="${d.key} 支出 ${yuan(d.exp)}"></div>
-      </div>
-      <div class="tr-label">${d.label}</div>
-    </div>`).join('');
-    return data;
   }
 
-  function buildAdvice(recs, income, expense, budget, trendData, netWorth, label, plan, reason) {
+  // v23.0 统一「合理 / 不合理 / 建议」三分类输出：诊断与行动建议分开，避免同一数据重复出现
+  function buildAdvice(recs, income, expense, budget, trendData, netWorth, label, plan, reason, amtFn) {
+    amtFn = amtFn || effAmount;
     label = label || '本月';
     const tips = [];
-    const add = (kind, ico, text) => tips.push({ kind, ico, text });
-    // v20.9 存钱目标驱动的调整建议优先展示（结合目标 / 薪资 / 实际收支 / 应急金）
-    if (plan && plan.advice && plan.advice.length) plan.advice.forEach(t => add(t.kind, t.ico, t.text));
-    // v21.4：支出占比合理性分组已在上方「⚖️ 支出占比合理性分析」可视化呈现，此处不再重复堆文字建议
+    const add = (bucket, ico, text) => tips.push({ bucket, ico, text });
+    // 存钱目标驱动建议（结合目标 / 薪资 / 实际收支 / 应急金）
+    if (plan && plan.advice && plan.advice.length) plan.advice.forEach(t => add(t.kind === 'good' ? 'good' : 'tip', t.ico, t.text));
     if (!recs.length) {
-      add('warn', '📝', `${label}还没有记录。点底部「记账」记下第一笔，数据分析会逐步丰富。`);
+      add('tip', '📝', `${label}还没有记录。点底部「记账」记下第一笔，分析与建议会逐步丰富。`);
       return tips;
     }
-    // 结余率（结合目标存钱率给出明确调整方向）
+    // 结余率（结合目标存钱率）
     if (income > 0) {
       const rate = Math.round((income - expense) / income * 100);
       const targetPct = plan && plan.targetSet ? Math.round(plan.targetSavePct) : 30;
       if (rate >= targetPct) add('good', '✅', `${label}结余率 ${rate}%，已达到${plan && plan.targetSet ? '目标 ' + targetPct + '%' : '建议 30%'}，储蓄节奏良好。`);
-      else if (rate >= 0) add('warn', '⚠️', `${label}结余率 ${rate}%${plan && plan.targetSet ? '，低于目标 ' + targetPct + '%' : ''}，需再压降支出 ${yuan(Math.round((income * targetPct / 100 - (income - expense)) * 100) / 100)} 才能达标。`);
-      else add('warn', '🚨', `${label}支出已超过收入 ${yuan(expense - income)}，先压缩弹性消费、把结余拉回正数。`);
+      else if (rate >= 0) {
+        add('bad', '⚠️', `${label}结余率 ${rate}%${plan && plan.targetSet ? '，低于目标 ' + targetPct + '%' : '（建议至少 30%）'}。`);
+        add('tip', '📌', `压降支出 ${yuan(Math.round((income * targetPct / 100 - (income - expense)) * 100) / 100)} 即可达到${plan && plan.targetSet ? '目标' : '建议'}存钱率。`);
+      } else {
+        add('bad', '🚨', `${label}支出已超过收入 ${yuan(expense - income)}，收不抵支。`);
+        add('tip', '📌', '先压缩弹性消费，把结余拉回正数，再补存钱额度。');
+      }
     }
-    // 支出集中度 + 餐饮占比：给可量化的削减金额
+    // 支出集中度 + 餐饮占比
     const byCat = {};
-    recs.filter(r => r.type === 'expense').forEach(r => { byCat[r.category] = (r.category in byCat ? byCat[r.category] : 0) + effAmount(r); });
+    recs.filter(r => r.type === 'expense').forEach(r => { byCat[r.category] = (r.category in byCat ? byCat[r.category] : 0) + amtFn(r); });
     const arr = Object.entries(byCat).sort((a, b) => b[1] - a[1]);
     if (arr.length && expense > 0) {
       const [topCat, topVal] = arr[0];
       const pct = Math.round(topVal / expense * 100);
       if (pct >= 40) {
         const cut20 = Math.round(topVal * 0.2 * 100) / 100;
-        add('warn', '📊', `「${topCat}」占${label}支出 ${pct}%（${yuan(topVal)}），是最大开支项；若压降 20% 可多存 ${yuan(cut20)}。`);
+        add('bad', '📊', `「${topCat}」占${label}支出 ${pct}%（${yuan(topVal)}），是最大开支项，集中度偏高。`);
+        add('tip', '📌', `「${topCat}」若压降 20%，可多存 ${yuan(cut20)}。`);
       }
       const food = byCat['餐饮'] || 0;
       if (food / expense >= 0.3) {
         const save = Math.round((food - expense * 0.25) * 100) / 100;
-        add('warn', '🍚', `餐饮占 ${Math.round(food / expense * 100)}%（${yuan(food)}），降到 25% 可省 ${yuan(save)}/月。`);
+        add('bad', '🍚', `餐饮占 ${Math.round(food / expense * 100)}%（${yuan(food)}），高于常见 25% 水平。`);
+        add('tip', '📌', `餐饮降到 25% 可省 ${yuan(save)}/月。`);
       }
     }
     // 预算
     if (budget > 0) {
       const used = Math.round(expense / budget * 100);
-      if (used >= 100) add('warn', '🎯', `${label}预算已超支 ${yuan(expense - budget)}，下月建议把预算或支出同步下调，避免挤占存钱额度。`);
-      else if (used >= 80) add('warn', '🎯', `预算已用 ${used}%，剩余 ${yuan(budget - expense)}，注意控制后续开支。`);
-      else add('good', '🎯', `预算使用 ${used}%，剩余 ${yuan(budget - expense)}，可考虑把未用额度转入存钱。`);
-    } else {
-      add('warn', '🎯', `还没设置${label}预算，可在上方设一个预算，或直接用「年度存钱计划」按目标反推支出上限。`);
-    }
+      if (used >= 100) {
+        add('bad', '🎯', `${label}预算已超支 ${yuan(expense - budget)}（已用 ${used}%）。`);
+        add('tip', '📌', '下月把预算或支出同步下调，避免挤占存钱额度。');
+      } else if (used >= 80) {
+        add('bad', '🎯', `预算已用 ${used}%，剩余 ${yuan(budget - expense)}，后续空间偏紧。`);
+        add('tip', '📌', '控制后续开支节奏，优先保障固定支出与存钱。');
+      } else add('good', '🎯', `预算使用 ${used}%，剩余 ${yuan(budget - expense)}，可考虑把未用额度转入存钱。`);
+    } else add('tip', '🎯', `还没设置${label}预算，可在上方设一个预算，或按存钱目标反推支出上限。`);
     // 收入来源单一
     const incomeCats = {};
-    recs.filter(r => r.type === 'income').forEach(r => { incomeCats[r.category] = (incomeCats[r.category] || 0) + effAmount(r); });
+    recs.filter(r => r.type === 'income').forEach(r => { incomeCats[r.category] = (incomeCats[r.category] || 0) + amtFn(r); });
     const incArr = Object.entries(incomeCats).sort((a, b) => b[1] - a[1]);
-    if (incArr.length >= 1 && income > 0 && incArr[0][1] / income >= 0.85 && incArr.length === 1) {
-      add('warn', '💰', `${label}收入全部来自「${incArr[0][0]}」，来源较单一；若目标存钱有缺口，增加一项副业收入是最有效的补充。`);
+    if (incArr.length === 1 && income > 0 && incArr[0][1] / income >= 0.85) {
+      add('bad', '💰', `${label}收入全部来自「${incArr[0][0]}」，来源较单一。`);
+      add('tip', '📌', '若存钱有缺口，增加一项副业收入是最有效的补充。');
     }
-    // 趋势（仅在按月序列且至少两个月时比较末两月）
+    // 趋势（不再画图，仅以数据辅助判断）
     if (trendData && trendData.length >= 2) {
       const last = trendData[trendData.length - 1], prev = trendData[trendData.length - 2];
       if (prev && prev.exp > 0 && last.exp > 0) {
         const chg = Math.round((last.exp - prev.exp) / prev.exp * 100);
-        if (chg > 20) add('warn', '📈', `${label}末期支出比上月增加 ${chg}%（${yuan(last.exp - prev.exp)}），留意是否集中消费。`);
+        if (chg > 20) add('bad', '📈', `${label}末期支出比上月增加 ${chg}%（${yuan(last.exp - prev.exp)}），存在集中消费。`);
         else if (chg < -20) add('good', '📉', `${label}末期支出比上月减少 ${Math.abs(chg)}%（${yuan(prev.exp - last.exp)}），节流有成效。`);
       }
     }
     // 净资产
-    if (netWorth < 0) add('warn', '💸', `当前净资产为 ${yuan(Math.abs(netWorth))}（负债大于资产），建议优先偿还高息负债再加速储蓄。`);
-    else if (netWorth > 0) add('good', '🏦', `当前净资产 ${yuan(netWorth)}，财务状况稳健。`);
+    if (netWorth < 0) {
+      add('bad', '💸', `当前净资产为 ${yuan(Math.abs(netWorth))}（负债大于资产）。`);
+      add('tip', '📌', '优先偿还高息负债，再加速储蓄。');
+    } else if (netWorth > 0) add('good', '🏦', `当前净资产 ${yuan(netWorth)}，财务状况稳健。`);
     return tips;
   }
 
@@ -1905,6 +3021,19 @@
       await Store.setSavingsPlan({ fixedExpenses: list }, cfg);
       toast('已移除固定支出'); await renderStats(); triggerSync(); refreshSpWorkbench();
     });
+    $('modal').querySelectorAll('[data-fx-edit]').forEach(b => b.onclick = async () => {
+      const cur = normFixedForUI((ledger && ledger.savingsPlan && ledger.savingsPlan.fixedExpenses) || []);
+      const item = cur.find(x => x.id === b.dataset.fxEdit);
+      if (!item) return;
+      const v = prompt(`「${item.name}」每月固定支出金额（元）`, String(item.amount));
+      if (v == null) return;
+      const amount = Math.round(Math.max(0, parseFloat(v) || 0) * 100) / 100;
+      if (!(amount > 0)) { toast('金额须大于 0'); return; }
+      item.amount = amount;
+      await Store.setSavingsPlan({ fixedExpenses: cur }, cfg);
+      toast('已按手填金额更新，后续分期调整不会覆盖');
+      await renderStats(); triggerSync(); refreshSpWorkbench();
+    });
     $('modal').querySelectorAll('[data-sp-month-toggle]').forEach(b => b.onclick = () => {
       const d = $('modal').querySelector('[data-sp-month-detail="' + b.dataset.spMonthToggle + '"]');
       if (d) { d.classList.toggle('hidden'); b.textContent = d.classList.contains('hidden') ? '展开明细 ›' : '收起明细 ‹'; }
@@ -1913,7 +3042,12 @@
   }
   function normFixedForUI(list) {
     if (!Array.isArray(list)) return [];
-    return list.map((x, i) => ({ id: String(x.id || ('fx' + i)), name: String(x.name || ''), amount: Number(x.amount) || 0, category: String(x.category || '') }));
+    return list.map((x, i) => {
+      const o = { id: String(x.id || ('fx' + i)), name: String(x.name || ''), amount: Number(x.amount) || 0, category: String(x.category || '') };
+      if (x.loanId) o.loanId = String(x.loanId);
+      if (x.manualAmount) o.manualAmount = true;
+      return o;
+    });
   }
   function statusTag(status) {
     const map = {
@@ -1961,10 +3095,11 @@
     const expCats = (ledger && ledger.categories && ledger.categories.expense) || [];
     const catOpts = ['<option value="">不关联（按名称自动匹配分类）</option>'].concat(expCats.map(c => `<option value="${esc(c)}">${esc(c)}</option>`)).join('');
     const fxRows = (plan.fixedItems || []).length ? plan.fixedItems.map(fx => `<div class="sp-fx-row">
-      <div class="sp-fx-main"><b>${esc(fx.name)}</b><span class="sp-fx-cat">${fx.category ? '关联：' + esc(fx.category) : '自动匹配'}</span></div>
+      <div class="sp-fx-main"><b>${esc(fx.name)}</b>${fx.loanId ? '<span class="sp-fx-loan">🏦 分期自动</span>' : ''}${fx.manualAmount ? '<span class="sp-fx-manual">手填金额</span>' : ''}<span class="sp-fx-cat">${fx.category ? '关联：' + esc(fx.category) : '自动匹配'}</span></div>
       <span class="sp-fx-amt">${spYuan(fx.amount)}<small>/月</small></span>
+      <button class="btn ghost small" data-fx-edit="${esc(fx.id)}" title="手动改金额">✏️</button>
       <button class="btn ghost small" data-fx-del="${esc(fx.id)}" title="移除">✕</button>
-    </div>`).join('') : '<div class="sp-fx-empty">还没有固定支出。把房租、房贷、物业、保险等每月必付项加进来，计划会自动优先预留，并在「超支 / 合理」页逐项核对实际花费。</div>';
+    </div>`).join('') : '<div class="sp-fx-empty">还没有固定支出。把房租、房贷、物业、保险等每月必付项加进来，或在「资产 → 分期」新增房贷等贷款（自动计入月供），计划会自动优先预留，并在「超支 / 合理」页逐项核对实际花费。</div>';
     $('spPlanBox').innerHTML = `
       <div class="sp-src-row">
         <label>月薪来源</label>
@@ -2043,7 +3178,7 @@
   function salCalcDraft() {
     return Store.salarySummary({ items: salDraftItems.map(i => ({ name: i.name, amount: parseFloat(i.amount) || 0, dir: i.dir })) });
   }
-  // v21.7 总金额找平：差额只放在唯一的「其他部分」自动行；先剔除旧自动行算基数，重复触发也幂等
+  // v21.8 总金额找平：差额只放在唯一的「其他部分」自动行；先剔除旧自动行算基数，重复触发也幂等
   function salOtherCalc() {
     const keep = salDraftItems.filter(i => !i._autoOther && String(i.name || '').trim() !== Store.SALARY_OTHER_NAME)
       .map(i => ({ name: i.name, amount: parseFloat(i.amount) || 0, dir: i.dir }));
@@ -2251,7 +3386,7 @@
         ${metric(spYuan(info.latest), '最近月实发')}
         ${metric((taxNet > 0 ? '+' : '') + spYuan(taxNet), '累计补退税净额', taxNet < 0 ? 'sp-v-warn' : 'sp-v-good')}
       </div>
-      <div class="hint" style="margin-bottom:8px">存钱计划默认直接调用此处近 6 个月实发月均（可在「🎯 目标」页切换手动填写）。薪资记录独立保存，不生成账本流水，已录入数据零改动。</div>
+      <div class="hint" style="margin-bottom:8px">存钱计划默认直接调用此处近 6 个月实发月均（可在「🎯 目标」页切换手动填写），并按月自动计入「📅 月度」对应月份收入（与账本工资类收入自动去重）。薪资记录独立保存，不生成账本流水，已录入数据零改动。</div>
       ${tplMgrHtml}
       <div class="sp-sub">📋 已保存的薪资记录</div>
       <div class="sal-list">${recsHtml}</div>`;
@@ -2281,8 +3416,9 @@
       if (id) applySalTpl(id);
       $('salTplSel').value = '';
     };
-    if ($('btnSalSaveTpl')) $('btnSalSaveTpl').onclick = () => { salTplMgr = true; salEditTplId = ''; refreshSpWorkbench(); };
-    if ($('btnSalManageTpl')) $('btnSalManageTpl').onclick = () => { salTplMgr = true; salEditTplId = ''; refreshSpWorkbench(); };
+    // v21.8 修复：进入模板管理时清空总金额状态，避免模板编辑区出现无法删除的只读「其他部分·自动」行
+    if ($('btnSalSaveTpl')) $('btnSalSaveTpl').onclick = () => { salTplMgr = true; salEditTplId = ''; salDraftTotal = ''; salDraftTotalMode = 'net'; refreshSpWorkbench(); };
+    if ($('btnSalManageTpl')) $('btnSalManageTpl').onclick = () => { salTplMgr = true; salEditTplId = ''; salDraftTotal = ''; salDraftTotalMode = 'net'; refreshSpWorkbench(); };
     if ($('btnSalTplBack')) $('btnSalTplBack').onclick = () => { salTplMgr = false; salEditTplId = ''; refreshSpWorkbench(); };
     if ($('btnSalTplCancelEdit')) $('btnSalTplCancelEdit').onclick = () => { salEditTplId = ''; refreshSpWorkbench(); };
     if ($('btnSalTplSaveCurrent')) $('btnSalTplSaveCurrent').onclick = async () => {
@@ -2315,21 +3451,27 @@
     });
     if ($('btnSalCancel')) $('btnSalCancel').onclick = () => { salEditId = ''; salDraftItems = salNewDraft(); salDraftTotal = ''; salDraftTotalMode = 'net'; refreshSpWorkbench(); };
     if ($('btnSalSave')) $('btnSalSave').onclick = async () => {
-      const items = salDraftItems.filter(i => !i._autoOther && (String(i.name || '').trim() || (parseFloat(i.amount) || 0) > 0));
+      const allItems = salDraftItems.filter(i => !i._autoOther && (String(i.name || '').trim() || (parseFloat(i.amount) || 0) > 0));
+      const items = allItems.filter(i => (parseFloat(i.amount) || 0) > 0);
       const hasTotal = Store.salaryTotalHasVal(salDraftTotal);
-      if (!items.length && !hasTotal) { toast('请至少填写一项薪资组成，或直接填写总金额'); return; }
-      const rec = await Store.saveSalaryRecord({
-        id: salEditId || undefined,
-        month: $('salMonth').value || curMonth(),
-        payDate: $('salPayDate').value || '',
-        note: $('salNote').value || '',
-        items,
-        totalAmount: hasTotal ? salDraftTotal : '',
-        totalMode: salDraftTotalMode
-      }, cfg);
-      salEditId = ''; salDraftItems = salNewDraft(); salDraftTotal = ''; salDraftTotalMode = 'net';
-      toast(`已保存 ${rec.month} 薪资，实发 ${spYuan(rec.net)}`);
-      await renderStats(); triggerSync(); refreshSpWorkbench();
+      // v21.8 修复：默认草稿带项目名但金额为空不算有效明细；总金额 0/负数、明细负数均拒绝，保存异常明确提示
+      if (hasTotal && Number(salDraftTotal) < 0) { toast('总金额不能为负数'); return; }
+      if (allItems.some(i => (parseFloat(i.amount) || 0) < 0)) { toast('组成明细金额不能为负数'); return; }
+      if (!items.length && !(hasTotal && Number(salDraftTotal) > 0)) { toast('请至少填写一项大于 0 的薪资组成，或填写大于 0 的总金额'); return; }
+      try {
+        const rec = await Store.saveSalaryRecord({
+          id: salEditId || undefined,
+          month: $('salMonth').value || curMonth(),
+          payDate: $('salPayDate').value || '',
+          note: $('salNote').value || '',
+          items,
+          totalAmount: hasTotal ? salDraftTotal : '',
+          totalMode: salDraftTotalMode
+        }, cfg);
+        salEditId = ''; salDraftItems = salNewDraft(); salDraftTotal = ''; salDraftTotalMode = 'net';
+        toast(`已保存 ${rec.month} 薪资，实发 ${spYuan(rec.net)}`);
+        await renderStats(); triggerSync(); refreshSpWorkbench();
+      } catch (err) { toast(err && err.message ? err.message : '保存薪资失败'); }
     };
     $('modal').querySelectorAll('[data-sal-edit]').forEach(b => b.onclick = () => {
       const r = (ledger.salaryRecords || []).find(x => x.id === b.dataset.salEdit);
@@ -2378,7 +3520,7 @@
       ${metric(sumGap > 0 ? spYuan(sumGap) : '已超额', '累计差额', sumGap > 0 ? 'sp-v-warn' : 'sp-v-good')}
       ${metric(spYuan(plan.fixedTotal), '每月固定支出')}
     </div>
-    <div class="hint" style="margin:0 0 10px">计划创建于 ${esc(plan.createdAt || '未记录')}，按自然月自动汇总账本各月收入/支出（不改动历史数据），可展开任一月份查看固定支出核对与超支/合理明细。</div>`;
+    <div class="hint" style="margin:0 0 10px">计划创建于 ${esc(plan.createdAt || '未记录')}，按自然月自动汇总账本收支并计入「💼 薪资」记录实发（账本不新增流水、不改动历史数据），可展开任一月份查看固定支出核对与超支/合理明细。</div>`;
     if (!recs.length) {
       $('spPlanBox').innerHTML = head + `<div class="empty">还没有月度记录。记一笔收入或支出后，系统会自动按月生成记录并核对目标与固定支出。</div>`;
       return;
@@ -2407,7 +3549,7 @@
         <div class="sp-m-head"><b>📅 ${m.month}</b>${statusTag(m.status)}
           <span class="sp-m-ach">目标达成 ${m.targetSave > 0 ? Math.round(m.achievePct) + '%' : '—'}</span></div>
         <div class="sp-m-metrics">
-          <div><span>收入</span><b>${spYuan(m.income)}</b></div>
+          <div><span>收入${m.salaryIncome > 0 ? ' · 含薪资' : ''}</span><b>${spYuan(m.income)}</b></div>
           <div><span>支出</span><b>${spYuan(m.expense)}</b></div>
           <div><span>结余</span><b class="${m.net < 0 ? 'sp-txt-bad' : 'sp-txt-good'}">${spYuan(m.net)}</b></div>
           <div><span>需存</span><b>${spYuan(m.targetSave)}</b></div>
@@ -2476,59 +3618,99 @@
     const m = (ck && ck.month) || plan.checkMonth || curMonth();
     const over = ck ? ck.overTotal : 0;
     if (!plan.targetSet) {
-      el.textContent = `本月 ${m} 收入 ${spYuan(ck ? ck.income : 0)} · 支出 ${spYuan(ck ? ck.expense : 0)} · 尚未设定目标，点此规划固定支出与每月储蓄`;
+      el.textContent = `${m} 收入 ${spYuan(ck ? ck.income : 0)} · 支出 ${spYuan(ck ? ck.expense : 0)} · 未设目标，点此规划`;
       return;
     }
-    el.textContent = `本月 ${m} 自动纳入：收入 ${spYuan(ck ? ck.income : 0)} · 支出 ${spYuan(ck ? ck.expense : 0)} · 结余 ${spYuan(ck ? ck.net : 0)}` +
-      ` · 每月需存 ${spYuan(plan.monthlySave)}` +
-      (over > 0 ? ` · 超支/缺口 ${spYuan(over)}` : ' · 各项合理') +
-      ` · 固定支出 ${plan.fixedItems.length} 项 ${spYuan(plan.fixedTotal)}`;
+    el.textContent = `收入 ${spYuan(ck ? ck.income : 0)} · 支出 ${spYuan(ck ? ck.expense : 0)} · 结余 ${spYuan(ck ? ck.net : 0)}` +
+      ` · 每月需存 ${spYuan(plan.monthlySave)}` + (over > 0 ? ` · ⚠ 超支/缺口 ${spYuan(over)}` : ' · ✅ 各项合理');
   }
   function renderAstSavingsMini(plan) {
     const el = $('astSavingsMini'); if (!el) return;
     const statusInfo = {
-      none: ['待设定', 'sp-s-none', '设定一年存钱金额或存钱百分比后，自动按薪资生成百分比划分与后续方案'],
-      ontrack: ['已达标', 'sp-s-good', '按当前收支节奏可以完成存钱目标'],
-      close: ['接近达标', 'sp-s-close', '再收紧一点支出即可达标'],
-      behind: ['有缺口', 'sp-s-warn', '需要压缩支出或增加收入来补齐缺口'],
-      infeasible: ['目标过高', 'sp-s-warn', '存钱率超过 70%，已按 80% 可持续上限给出替代方案']
+      none: ['待设定', 'sp-s-none', '设定目标后自动按薪资划分'],
+      ontrack: ['已达标', 'sp-s-good', '当前节奏可完成目标'],
+      close: ['接近达标', 'sp-s-close', '再收紧一点即可达标'],
+      behind: ['有缺口', 'sp-s-warn', '需压缩支出或增加收入'],
+      infeasible: ['目标过高', 'sp-s-warn', '存钱率超 70%，已给替代方案']
     }[plan.status] || ['待设定', 'sp-s-none', ''];
     const metric = (v, l, cls) => `<div class="sp-metric${cls ? ' ' + cls : ''}"><div class="v">${v}</div><div class="l">${l}</div></div>`;
     const ck = plan.monthCheck || {};
     const over = ck.overTotal || 0;
     el.innerHTML = `<div class="sp-status ${statusInfo[1]}"><b>${statusInfo[0]}</b><span>${esc(statusInfo[2])}</span></div>` +
       (plan.targetSet ? `<div class="sp-metrics">
-        ${metric(spYuan(plan.monthlySave), '每月需存')}
+        ${metric(spYuan(plan.monthlySave), '每月需存', over > 0 ? 'sp-v-warn' : 'sp-v-good')}
         ${metric(spYuan(plan.fixedTotal), '固定支出(' + plan.fixedItems.length + '项)')}
-        ${metric(spYuan((plan.monthlyRecords || []).filter(m => m.achieved).length) + ' / ' + (plan.monthlyRecords || []).length, '达标 / 记录月数')}
+        ${metric((plan.monthlyRecords || []).filter(m => m.achieved).length + ' / ' + (plan.monthlyRecords || []).length, '达标月数')}
       </div>` : '') +
-      `<div class="hint">本月 ${esc(ck.month || curMonth())} 收入 ${spYuan(ck.income)}、支出 ${spYuan(ck.expense)}、结余 ${spYuan(ck.net)}，` +
-      (over > 0 ? `超支/缺口 ${spYuan(over)}。` : '各项在计划额度内。') +
-      `点「打开工作台」可设固定支出、查看每月记录与超支/合理核对。</div>`;
+      `<div class="ast-mini-line">本月收支 ${spYuan(ck.income)} / ${spYuan(ck.expense)} · 结余 ${spYuan(ck.net)}` +
+      (over > 0 ? ` · <b class="ast-mini-warn">缺口 ${spYuan(over)}</b>` : ' · 计划内') + '</div>';
   }
-  // —— v21.0 支出占比合理性分析卡片 ——
-  function renderReasonCard(byCat, income, expense, label) {
-    const box = $('reasonBox'); if (!box) return;
-    if (!(expense > 0)) { box.innerHTML = `<div class="empty">${esc(label)}暂无支出，记录后自动给出各项占比合理性分析</div>`; return null; }
-    const r = Store.expenseReasonableness(byCat, { income, expense });
-    const overallCls = { good: 'sp-s-good', warn: 'sp-s-close', bad: 'sp-s-warn', none: 'sp-s-none' }[r.status] || 'sp-s-none';
-    const notes = r.notes.map(n => `<div class="rs-note">${esc(n)}</div>`).join('');
-    const rows = r.groups.map(g => {
-      const catTags = g.categories.length ? `<div class="rs-cats">${g.categories.map(c => `<span>${esc(c.name)} ${yuan(c.amount)}</span>`).join('')}</div>` : '';
+  // v23.0 轻量符号兼容：部分设备缺 emoji 字体时避免显示成方框
+  const ICON_SAFE = {
+    '✅': '✓', '⚠️': '!', '⚠': '!', '🚨': '!', '💡': '✦', '📝': '✎', '📌': '▸',
+    '📊': '▤', '📈': '↗', '📉': '↘', '🎯': '◎', '💰': '¥', '💸': '!', '🏦': '▣',
+    '💼': '▣', '🍚': '◈', '🎮': '◈', '📦': '▣', '🏠': '⌂', '✂️': '✂', '🙈': '×'
+  };
+  const safeIco = s => {
+    if (!s) return '▸';
+    if (ICON_SAFE[s]) return ICON_SAFE[s];
+    return /^[\x20-\x7E\u4e00-\u9fa5·]+$/.test(s) ? s : '▸';
+  };
+  // —— v23.0 统一「合理 / 不合理 / 建议」分析卡：整合原支出占比合理性 + 数据分析与建议，
+  //     只输出一份完整结果，分组占比、收入红线、分类明细、预算与目标建议全部保留、不重复堆砌 ——
+  function renderInsightCard(byCat, income, expense, tips, label, reason) {
+    const goodBox = $('insightGood'), badBox = $('insightBad'), tipBox = $('insightTips');
+    if (!goodBox || !badBox || !tipBox) return 0;
+    const r = reason || Store.expenseReasonableness(byCat, { income, expense });
+    const goodRows = [], badRows = [], tipRows = [];
+    const groupRow = g => {
       const st = { high: ['偏高', 'rs-high'], low: ['偏低', 'rs-low'], ok: ['合理', 'rs-ok'], none: ['无', 'rs-none'] }[g.status];
-      return `<div class="rs-group">
-        <div class="rs-g-top"><span class="rs-ico">${g.icon}</span><b>${esc(g.name)}</b>
-          <span class="rs-amt">${yuan(g.amount)}</span>
-          <span class="rs-pct">${g.expPct}%${g.incPct != null ? '<small> · 占收入 ' + g.incPct + '%</small>' : ''}</span>
+      const catTags = g.categories.length ? `<div class="ir-tags">${g.categories.map(c => `<span class="ir-tag">${esc(c.name)} ${yuan(c.amount)}</span>`).join('')}</div>` : '';
+      return `<div class="insight-row">
+        <div class="ir-top"><span>${safeIco(g.icon)}</span><span class="ir-title">${esc(g.name)}</span>
+          <span class="ir-amt">${yuan(g.amount)}</span>
+          <span class="ir-pct">占支出 ${g.expPct}%${g.incPct != null ? ' · 占收入 ' + g.incPct + '%' : ''}</span>
           <span class="rs-tag ${st[1]}">${st[0]}</span></div>
-        <div class="rs-bar" title="建议上限 ${g.high}%"><span style="width:${Math.min(100, g.expPct)}%;background:${g.color}"></span><i style="left:${g.high}%"></i></div>
-        <div class="rs-advice">${esc(g.advice)}</div>
-        ${catTags}
+        <div class="ir-bar" title="建议上限 ${g.high}%"><span style="width:${Math.min(100, g.expPct)}%;background:${g.color}"></span><i style="left:${g.high}%"></i></div>
+        <div class="ir-txt">${esc(g.advice)}</div>${catTags}
       </div>`;
-    }).join('');
-    box.innerHTML = `<div class="rs-overall ${overallCls}">${notes}</div>${rows}
-      <div class="hint" style="margin-top:10px">基准说明：占比以「${esc(label)}总支出 ${yuan(r.expense)}」为分母，进度条竖线为建议上限；住房＋债务另按收入校验 50% 红线。分组按分类名关键词自动识别，自定义分类如「房租」「房贷」「生活费」「娱乐」同样适用。</div>`;
-    return r;
+    };
+    r.groups.forEach(g => {
+      if (g.status === 'ok') goodRows.push(groupRow(g));
+      else if (g.status === 'high' || g.status === 'low') badRows.push(groupRow(g));
+    });
+    // 总体诊断结论（收入红线、娱乐超支、健康结论等）；跳过与分组明细重复的「合计超出」摘要行
+    if (r.notes && r.notes.length) r.notes.forEach(n => {
+      if (n.indexOf('合计超出建议区间') >= 0) return;
+      const row = `<div class="insight-row"><div class="ir-txt">${esc(n)}</div></div>`;
+      if (/超过|红线|偏高|建议控制/.test(n)) badRows.push(row);
+      else goodRows.push(row);
+    });
+    // 可执行压缩汇总（与分组明细互补，不重复描述占比）
+    if (r.highGroups && r.highGroups.length) {
+      const saveSum = r.highGroups.reduce((s, g) => s + g.overAmount, 0);
+      tipRows.push(`<div class="insight-row"><div class="ir-top"><span>✂️</span><span class="ir-txt">优先压缩 <b>${r.highGroups.map(g => esc(g.name)).join('、')}</b> 至建议上限，合计可释放约 <b>${yuan(saveSum)}</b> 转入存钱计划。</span></div></div>`);
+    }
+    // 收支、预算、存钱目标、趋势、净资产等诊断与建议（诊断→合理/不合理，行动→建议）
+    (tips || []).forEach(t => {
+      const row = `<div class="insight-row"><div class="ir-top"><span>${safeIco(t.ico)}</span><span class="ir-txt">${esc(t.text)}</span></div></div>`;
+      if (t.bucket === 'good') goodRows.push(row);
+      else if (t.bucket === 'bad') badRows.push(row);
+      else tipRows.push(row);
+    });
+    const rate = income > 0 ? Math.round((income - expense) / income * 100) + '%' : '—';
+    const okCnt = r.groups.filter(g => g.status === 'ok').length;
+    const badCnt = r.groups.filter(g => g.status === 'high' || g.status === 'low').length;
+    if ($('insightSummary')) $('insightSummary').innerHTML = [
+      ['总支出', yuan(expense)], ['结余率', rate], ['合理分组', okCnt + ' 组'], ['需调整', badCnt + ' 组']
+    ].map(([l, v]) => `<div class="is-cell"><div class="v">${v}</div><div class="l">${l}</div></div>`).join('');
+    goodBox.innerHTML = goodRows.length ? goodRows.join('') : '<div class="insight-empty">暂无合理项</div>';
+    badBox.innerHTML = badRows.length ? badRows.join('') : '<div class="insight-empty">暂无不合理项，各项占比与收支状态良好</div>';
+    tipBox.innerHTML = tipRows.length ? tipRows.join('') : '<div class="insight-empty">暂无额外建议</div>';
+    if ($('insightBasis')) $('insightBasis').textContent = `基准说明：占比以「${label}总支出 ${yuan(r.expense)}」为分母，进度条竖线为建议上限；住房＋债务另按收入校验 50% 红线。分组按分类名关键词自动识别，自定义分类如「房租」「房贷」「生活费」「娱乐」同样适用。此处已整合原「支出占比合理性分析」与「数据分析与建议」，仅输出一份完整结果。`;
+    const total = goodRows.length + badRows.length + tipRows.length;
+    if ($('insightScope')) $('insightScope').textContent = `${label} · 共 ${total} 条`;
+    return total;
   }
   if ($('btnOpenSavings')) $('btnOpenSavings').onclick = () => openSavingsModal('plan');
   if ($('btnSpCheck')) $('btnSpCheck').onclick = () => { spCheckMonth = curMonth(); openSavingsModal('check'); };
@@ -2540,8 +3722,8 @@
     statsTab = 'search';
     if (projectId != null) {
       pmSearchLockedProj = projectId;
-      const sel = $('pmSearchProject');
-      if (sel) sel.value = projectId;
+      const p = (ledger?.projects || []).find(x => x.id === projectId && !x.deleted);
+      if (p) { pmSearchProjs.set.clear(); pmSearchProjs.set.add(p.name); pmSearchProjs.paint(); }
     }
     go('stats');
     applyStatsView();
@@ -2555,8 +3737,8 @@
     if (box) box.classList.toggle('hidden', !insightOpen);
     if (btn) {
       btn.classList.toggle('active', insightOpen);
-      btn.innerHTML = (insightOpen ? '🙈 收起分析与建议' : '💡 查看分析与建议') +
-        (insightOpen || !lastAdviceCount ? '' : ` <span class="insight-badge">${lastAdviceCount}</span>`);
+      btn.innerHTML = (insightOpen ? '收起分析与建议' : '▤ 查看分析与建议') +
+        (insightOpen || !lastAdviceCount ? '' : ` <span id="insightCount" class="insight-badge">${lastAdviceCount}</span>`);
     }
     if (statsTab === 'search') { fillPmSelects(); renderPmSearch(); }
   }
@@ -2573,12 +3755,25 @@
     ledger = await Store.getLedger();
     const [from, to] = statsBounds();
     const label = statRangeLabel(from, to);
+    const mode = statsCashMode;
+    const viewAmt = r => viewAmount(r, mode);
+    document.querySelectorAll('#statsCashModeSeg button').forEach(x => x.classList.toggle('active', x.dataset.scmode === mode));
     const recs = ledger.records.filter(r => !r.deleted && (!from || r.date >= from) && (!to || r.date <= to));
-    const income = recs.filter(r => r.type === 'income').reduce((s, r) => s + effAmount(r), 0);
-    const expense = recs.filter(r => r.type === 'expense').reduce((s, r) => s + effAmount(r), 0);
+    const income = recs.filter(r => r.type === 'income').reduce((s, r) => s + viewAmt(r), 0);
+    const expense = recs.filter(r => r.type === 'expense').reduce((s, r) => s + viewAmt(r), 0);
+    // 预算与存钱计划始终按真实成本口径（与月度计划、存钱核对一致）
+    const costIncome = recs.filter(r => r.type === 'income').reduce((s, r) => s + effAmount(r), 0);
+    const costExpense = recs.filter(r => r.type === 'expense').reduce((s, r) => s + effAmount(r), 0);
     if ($('basisStats')) $('basisStats').value = amountBasis;
     // 标题与范围提示
-    $('statsTitle').textContent = label + '概览';
+    $('statsTitle').textContent = label + '概览' + (mode === 'cash' ? ' · 现金流' : '');
+    const note = $('statsModeNote');
+    if (note) {
+      note.classList.toggle('hidden', mode !== 'cash');
+      note.textContent = mode === 'cash'
+        ? '当前按支付日现金流口径统计（含他人代付，便于资金对账）；预算与存钱计划始终按真实成本口径，切回「真实成本」可查看核对。'
+        : '';
+    }
     const rangeText = (from || to) ? `${from || '最早'} ~ ${to || '至今'}` : '全部时间';
     $('statsRangeHint').textContent = `统计区间：${label}（${rangeText}）· 共 ${recs.length} 笔`;
     document.querySelectorAll('#statsRangeSeg button').forEach(b => b.classList.toggle('active', b.dataset.srange === statsRange));
@@ -2587,56 +3782,57 @@
     $('stIncome').textContent = yuan(income);
     $('stExpense').textContent = yuan(expense);
     $('stBalance').textContent = yuan(income - expense);
-    // 预算：本月=单月预算；跨月=区间内各月预算之和；保存只作用于当前月
+    // 预算：本月=单月预算；跨月=区间内各月预算之和；保存只作用于当前月（按真实成本）
     const months = monthsBetween(from, to);
     const isCurrentMonthOnly = (statsRange === 'month' && !statsCustom.from && !statsCustom.to);
     const budgetMonths = isCurrentMonthOnly ? [curMonth()] : months;
     const budget = budgetMonths.reduce((s, mk) => s + ((ledger.budgets || {})[mk] || 0), 0);
     $('budgetTitle').textContent = isCurrentMonthOnly ? '本月预算' : label + '预算（各月合计）';
     $('budgetInput').value = (ledger.budgets || {})[curMonth()] ? ((ledger.budgets[curMonth()]) / 100).toFixed(2) : '';
-    const pct = budget ? Math.min(100, Math.round(expense / budget * 100)) : 0;
+    const pct = budget ? Math.min(100, Math.round(costExpense / budget * 100)) : 0;
     $('budgetFill').style.width = pct + '%';
-    $('budgetText').textContent = budget ? `已用 ${pct}% · ${yuan(expense)} / ${yuan(budget)}` : '该区间未设置预算';
-    $('catBarsTitle').textContent = label + '支出分类占比';
+    $('budgetText').textContent = budget ? `已用 ${pct}% · ${yuan(costExpense)} / ${yuan(budget)}` : '该区间未设置预算';
     const byCat = {};
-    recs.filter(r => r.type === 'expense').forEach(r => { byCat[r.category] = (byCat[r.category] || 0) + effAmount(r); });
+    recs.filter(r => r.type === 'expense').forEach(r => { byCat[r.category] = (byCat[r.category] || 0) + viewAmt(r); });
     const arr = Object.entries(byCat).sort((a, b) => b[1] - a[1]);
-    const max = arr.length ? arr[0][1] : 1;
-    $('catBars').innerHTML = arr.length ? arr.map(([c, v]) => `<div class="bar-row"><span class="name">${esc(c)}</span><span class="track"><span class="fill" style="width:${Math.round(v / max * 100)}%"></span></span><span class="pct">${expense > 0 ? Math.round(v / expense * 100) : 0}%</span><span class="val">${yuan(v)}</span></div>`).join('') : `<div class="empty">${label}暂无支出</div>`;
-    // 支出/收入结构环形图
-    $('expenseStructTitle').textContent = label + '支出结构';
-    $('incomeStructTitle').textContent = label + '收入结构';
+    // v23.0 仅保留支出/收入百分比环形结构
+    $('expenseStructTitle').textContent = label + '支出结构' + (mode === 'cash' ? '（现金流）' : '');
+    $('incomeStructTitle').textContent = label + '收入结构' + (mode === 'cash' ? '（现金流）' : '');
     const incomeByCat = {};
-    recs.filter(r => r.type === 'income').forEach(r => { incomeByCat[r.category] = (incomeByCat[r.category] || 0) + effAmount(r); });
+    recs.filter(r => r.type === 'income').forEach(r => { incomeByCat[r.category] = (incomeByCat[r.category] || 0) + viewAmt(r); });
     renderDonut($('expenseDonut'), $('expenseLegend'), $('expenseDonutLabel'), $('expenseCatTotal'), byCat, expense);
     renderDonut($('incomeDonut'), $('incomeLegend'), $('incomeDonutLabel'), $('incomeCatTotal'), incomeByCat, income);
     // v20.9 年度存钱计划 · 薪资规划：按「有记录的月份数」均摊成月均口径对比「每月需存」，
-    // 避免切到本年/全部时空月份把月均拉低而误判缺口
+    // 避免切到本年/全部时空月份把月均拉低而误判缺口；始终用真实成本口径
     const activeMonths = new Set(recs.map(r => (r.date || '').slice(0, 7)).filter(Boolean)).size;
     const spanMonths = Math.max(1, Math.min(months.length || 12, activeMonths || 1));
     // income / expense / arr 均为「分」，规划引擎按「元」接收，这里统一 ÷100 并摊到有记录的月份
-    const byCatList = arr.map(([name, amount]) => ({ name, amount: Math.round(amount / 100 / spanMonths * 100) / 100 }));
+    const costByCat = {};
+    recs.filter(r => r.type === 'expense').forEach(r => { costByCat[r.category] = (costByCat[r.category] || 0) + effAmount(r); });
+    const costArr = Object.entries(costByCat).sort((a, b) => b[1] - a[1]);
+    const byCatList = costArr.map(([name, amount]) => ({ name, amount: Math.round(amount / 100 / spanMonths * 100) / 100 }));
     const plan = Store.computeSavingsPlan(ledger, {
       month: curMonth(),
-      actualIncome: Math.round(income / 100 / spanMonths * 100) / 100,
-      actualExpense: Math.round(expense / 100 / spanMonths * 100) / 100,
+      actualIncome: Math.round(costIncome / 100 / spanMonths * 100) / 100,
+      actualExpense: Math.round(costExpense / 100 / spanMonths * 100) / 100,
       byCat: byCatList
     });
     lastPlan = plan; lastExpenseByCat = byCat;
     renderSpMini(plan);
     renderAstSavingsMini(plan);
-    const reason = renderReasonCard(byCat, income, expense, label);
-    // 趋势：按所选区间生成月份序列
-    const trendData = renderTrend(ledger.records.filter(r => !r.deleted), from, to, label);
-    // 智能建议（含存钱目标驱动 + 支出占比合理性调整建议）
+    const reason = Store.expenseReasonableness(byCat, { income, expense });
+    // 趋势数据仅参与建议判断，不再渲染趋势图；按当前查询口径
+    const trendData = calcTrend(ledger.records.filter(r => !r.deleted), from, to, viewAmt);
     const s = Store.summary(ledger);
-    const tips = buildAdvice(recs, income, expense, budget, trendData, s.netWorth, label, plan, reason);
-    lastAdviceCount = tips.length;
-    $('adviceList').innerHTML = tips.map(t => `<div class="advice-item ${t.kind}"><span class="ai-ico">${t.ico}</span><span class="ai-txt">${esc(t.text)}</span></div>`).join('');
+    const tips = buildAdvice(recs, income, expense, mode === 'cash' ? 0 : budget, trendData, s.netWorth, label, plan, reason, viewAmt);
+    if (mode === 'cash') tips.push({ bucket: 'tip', ico: '💳', text: '当前为现金流口径（支付日实际进出）；预算与存钱计划按真实成本口径计算，切回「真实成本」可查看核对。' });
+    lastAdviceCount = renderInsightCard(byCat, income, expense, tips, label, reason);
     applyStatsView();
     const conflicts = ledger.conflicts || [];
+    const conflictCard = $('conflictCard');
+    if (conflictCard) conflictCard.classList.toggle('hidden', !conflicts.length);
     $('conflictCount').textContent = conflicts.length ? `(${conflicts.length})` : '';
-    $('conflictList').innerHTML = conflicts.length ? conflicts.map(c => `<div class="commit-item"><div class="m">${esc(c.entity)} · ${String(c.recordId).slice(0, 8)}</div><div class="d">本机与远程同时修改，请选择保留版本</div><div class="btn-row" style="margin-top:6px"><button class="btn small ghost" data-resolve="local:${c.entity}:${c.recordId}">保留本机</button><button class="btn small ghost" data-resolve="remote:${c.entity}:${c.recordId}">保留远程</button></div></div>`).join('') : '<div class="muted">无冲突，数据一致</div>';
+    $('conflictList').innerHTML = conflicts.length ? conflicts.map(c => `<div class="commit-item"><div class="m">${esc(c.entity)} · ${String(c.recordId).slice(0, 8)}</div><div class="d">本机与远程同时修改，请选择保留版本</div><div class="btn-row" style="margin-top:6px"><button class="btn small ghost" data-resolve="local:${c.entity}:${c.recordId}">保留本机</button><button class="btn small ghost" data-resolve="remote:${c.entity}:${c.recordId}">保留远程</button></div></div>`).join('') : '';
     $('conflictList').querySelectorAll('[data-resolve]').forEach(btn => btn.onclick = async () => {
       const [choice, entity, id] = btn.dataset.resolve.split(':');
       await Store.resolveConflict(entity, id, choice, cfg);
@@ -2645,6 +3841,7 @@
   }
   $('btnBudget').onclick = async () => {
     const v = parseFloat($('budgetInput').value);
+    if (isFinite(v) && v < 0) { toast('预算不能为负数'); return; }
     await Store.setBudget(curMonth(), isFinite(v) ? v : 0, cfg);
     toast('预算已保存'); renderStats(); triggerSync();
   };
@@ -2843,6 +4040,7 @@
     cfg = await Store.getConfig();
     renderCatManager();
     renderPaymentManage();
+    renderPmConfig(); // v21.9 进入设置页即回填最新默认分类（含自定义分类）
     $('cfgOwner').value = cfg.github.owner || ''; $('cfgRepo').value = cfg.github.repo || '';
     $('cfgBranch').value = cfg.github.branch || 'main';
     $('cfgRegistryPath').value = cfg.registryPath || 'registry/books.json';
@@ -3543,7 +4741,8 @@
           pmOk++;
         } else if (it.pmKind === 'recharge') {
           // 预充值：默认充入第一个预充值账户（没有则自动建一个），记支出流水
-          let accts = (ledger.prepaid || []).filter(a => !a.deleted && a.kind === 'account');
+          // v21.8 修复：每笔都从最新账本重取账户余额，避免同一次智能录入多笔充值相互覆盖
+          let accts = ((await Store.getLedger()).prepaid || []).filter(a => !a.deleted && a.kind === 'account');
           if (!accts.length) {
             const newId = Store.uuid();
             await Store.pmUpsert('prepaid', { id: newId, kind: 'account', platform: '预充值账户', ident: '', balance: 0 }, cfg);
@@ -3583,6 +4782,18 @@
   function pmCfg() { return (ledger && ledger.pmConfig) || Store.defaultPMConfig(); }
   // v20.8 统一默认分类：recharge=记充值支出 / sale=记销售与销售额收入 / income=通用收入(默认兼职) / expense=通用支出
   function defCat(kind) { return Store.pmDefaultCategory ? Store.pmDefaultCategory(ledger, kind) : (kind === 'expense' || kind === 'recharge' ? '其他' : '兼职'); }
+  // v21.9 预充值平台自定义分类输入：账本分类 + 平台自定义分类合并候选，支持直接手输任意分类名
+  function pmCatOptions(kind) { return Store.pmCategoryOptions ? Store.pmCategoryOptions(ledger, kind) : ((ledger?.categories?.[kind] || []).map(c => typeof c === 'string' ? c : c.name)); }
+  function pmCatInput(id, kind, val, placeholder) {
+    const list = pmCatOptions(kind), cur = String(val || '').trim();
+    const pool = cur && list.indexOf(cur) < 0 ? [cur].concat(list) : list;
+    return `<input id="${id}" list="dl_${id}" value="${esc(cur)}" placeholder="${esc(placeholder || '选择或输入自定义分类')}" autocomplete="off">`
+      + `<datalist id="dl_${id}">${pool.map(c => `<option value="${esc(c)}"></option>`).join('')}</datalist>`;
+  }
+  async function pmRememberCat(kind, name) {
+    if (!name) return;
+    try { await Store.pmRememberCustomCategory(kind, name, cfg); } catch (e) { console.warn('记忆自定义分类跳过', e); }
+  }
   // v11.0 项目类型：recharge 预充值收益 / trade 低买高卖 / batch 批量分销 / general 通用
   function pmCurProject() { return (ledger.projects || []).find(p => p.id === pmActiveProjectId && !p.deleted) || null; }
   // v17.5 预充值平台项目：ptype=recharge 的按"平台预充值→消耗→加价卖出"链路运作
@@ -4009,9 +5220,10 @@
   }
 
   // ============ v12.0 流水页：本项目每一笔资金事件 ============
+  let pmFlowLimit = 20, pmOpsLimit = 20; // v23.1 长流水默认先看最近 20 条，避免一直滑
   function renderPmFlows() {
     const box = $('pmFlowList'); if (!box) return;
-    const f = $('pmFlowFilter')?.value || 'all';
+    const fs = pmFlowTypes.set;
     const from = $('pmFlowFrom')?.value || '', to = $('pmFlowTo')?.value || '';
     // v17.8 项目流水严格只基于当前项目；跨项目请到「检索」选「全部项目」
     const recs = (ledger.records || []).filter(r => !r.deleted && r.projectId === pmActiveProjectId);
@@ -4020,9 +5232,7 @@
       date: r.date, kind: r.flowKind || r.sourceType || '', type: r.type, amount: r.amount, noCharge: r.noCharge, chargeAmount: r.chargeAmount,
       note: r.note || '', category: r.category || '', accountName: r.accountName || ''
     }));
-    if (f === 'recharge') rows = rows.filter(r => r.kind === 'recharge');
-    else if (f === 'platform_income') rows = rows.filter(r => r.kind === 'platform_income');
-    else if (f !== 'all') rows = rows.filter(r => r.kind === f);
+    if (fs.size) rows = rows.filter(r => fs.has(r.kind));
     rows = rows.filter(r => (!from || r.date >= from) && (!to || r.date <= to))
       .sort((a, b) => String(b.date).localeCompare(String(a.date)));
     const inc = rows.filter(r => r.type === 'income').reduce((s, r) => s + (r.noCharge ? 0 : r.amount), 0);
@@ -4032,11 +5242,18 @@
       <div><div class="k">支出合计</div><div class="v down">${yuan(exp)}</div></div>
       <div><div class="k">净额</div><div class="v ${inc - exp >= 0 ? 'up' : 'down'}">${yuan(inc - exp)}</div></div>
     </div>`;
-    box.innerHTML = rows.length ? rows.map(r =>
+    const flowShown = rows.slice(0, pmFlowLimit);
+    box.innerHTML = flowShown.length ? flowShown.map(r =>
       `<div class="pm-row"><span>${esc(r.date)} · ${kindName[r.kind] || (r.type === 'income' ? '收入' : '支出')}${r.noCharge ? ' <b style="color:#6f6a99">（留痕·不计费）</b>' : ''}${r.accountName ? ' · <b>' + esc(r.accountName) + '</b>' : ''} · ${esc(r.note || r.category || '—')}</span>
         <span class="${r.type === 'income' ? 'up' : 'down'}">${r.noCharge ? '¥0.00' : (r.type === 'income' ? '+' : '−') + yuan(r.amount)}</span></div>`
-    ).join('') : '<div class="empty">该筛选下暂无流水</div>';
-    ['pmFlowFilter', 'pmFlowFrom', 'pmFlowTo'].forEach(id => {
+    ).join('') + (rows.length > flowShown.length || pmFlowLimit > 20
+      ? `<div class="ins-jrn-btns">${rows.length > flowShown.length ? `<button class="mini-btn primary" type="button" data-pmflow-more="1">显示更多（还剩 ${rows.length - flowShown.length} 条）</button>` : ''}${pmFlowLimit > 20 ? '<button class="mini-btn" type="button" data-pmflow-less="1">收起为 20 条</button>' : ''}</div>` : '')
+      : '<div class="empty">该筛选下暂无流水</div>';
+    const fMore = box.querySelector('[data-pmflow-more]');
+    if (fMore) fMore.onclick = () => { pmFlowLimit = Infinity; renderPmFlows(); };
+    const fLess = box.querySelector('[data-pmflow-less]');
+    if (fLess) fLess.onclick = () => { pmFlowLimit = 20; renderPmFlows(); };
+    ['pmFlowFrom', 'pmFlowTo'].forEach(id => {
       const el = $(id); if (el) { el.onchange = renderPmFlows; }
     });
   }
@@ -4101,9 +5318,9 @@
   }
   function renderPmOps() {
     const box = $('pmOpsList'); if (!box) return;
-    const f = $('pmOpsFilter')?.value || 'all';
+    const fs = pmOpsTypes.set;
     const opFrom = $('pmOpsFrom')?.value || '', opTo = $('pmOpsTo')?.value || '';
-    const rows = pmOpsRows().filter(r => (f === 'all' || r.kind === f)
+    const rows = pmOpsRows().filter(r => (!fs.size || fs.has(r.kind))
         && (!opFrom || String(r.date) >= opFrom) && (!opTo || String(r.date) <= opTo))
       .sort((a, b) => String(b.date).localeCompare(String(a.date)));
     const linked = Store.pmLinkedPlatformIds(ledger, pmActiveProjectId).length > 0;
@@ -4126,12 +5343,18 @@
     if ($('pmOpsFormula')) $('pmOpsFormula').innerHTML = noDoubleCount
       ? '📐 ' + (linked ? '已关联平台：' : '') + '<b>支出合计不含「录入消耗」与「记自用」</b>：消耗扣平台余额、自用成本已含在采购支出，均不二次计费；净额＝收入合计 − 支出合计；两项单独列出供对账。'
       : '📐 支出合计＝除收入类、自用留痕外的操作（自用成本已含在采购，不重复计费）；净额＝收入合计 − 支出合计。';
-    box.innerHTML = rows.length ? rows.map(r =>
+    const opsShown = rows.slice(0, pmOpsLimit);
+    box.innerHTML = opsShown.length ? opsShown.map(r =>
       `<div class="pm-item"><div class="t">${esc(r.title)} · ${yuan(r.amount)}</div>
         <div class="s">${esc(r.date)} · ${PM_OPS_NAMES[r.kind] || r.kind}${r.note ? ' · ' + esc(r.note) : ''}
           <span class="pm-row-actions"><button data-pmops-edit="${r.kind}:${r.id}">改</button><button data-pmops-del="${r.kind}:${r.id}">作废</button></span></div></div>`
-    ).join('') : '<div class="empty">当前项目暂无操作流水，用上方快捷操作记第一笔</div>';
-    if ($('pmOpsFilter')) $('pmOpsFilter').onchange = renderPmOps;
+    ).join('') + (rows.length > opsShown.length || pmOpsLimit > 20
+      ? `<div class="ins-jrn-btns">${rows.length > opsShown.length ? `<button class="mini-btn primary" type="button" data-pmops-more="1">显示更多（还剩 ${rows.length - opsShown.length} 条）</button>` : ''}${pmOpsLimit > 20 ? '<button class="mini-btn" type="button" data-pmops-less="1">收起为 20 条</button>' : ''}</div>` : '')
+      : '<div class="empty">当前项目暂无操作流水，用上方快捷操作记第一笔</div>';
+    const oMore = box.querySelector('[data-pmops-more]');
+    if (oMore) oMore.onclick = () => { pmOpsLimit = Infinity; renderPmOps(); };
+    const oLess = box.querySelector('[data-pmops-less]');
+    if (oLess) oLess.onclick = () => { pmOpsLimit = 20; renderPmOps(); };
     ['pmOpsFrom', 'pmOpsTo'].forEach(id => { const el = $(id); if (el) el.onchange = renderPmOps; });
     box.querySelectorAll('[data-pmops-edit]').forEach(b => b.onclick = () => pmOpsEdit(b.dataset.pmopsEdit));
     box.querySelectorAll('[data-pmops-del]').forEach(b => b.onclick = () => pmOpsVoid(b.dataset.pmopsDel));
@@ -4141,12 +5364,11 @@
   // v17.9 编辑「录入收益」：与新建同一套字段口径，编辑权威实体，账本明细/平台余额/项目侧自动同步
   function pmIncomeEditForm(id) {
     const inc = (ledger.platformIncomes || []).find(x => x.id === id && !x.deleted); if (!inc) return;
-    const cats = (ledger.categories?.income || []).map(c => typeof c === 'string' ? c : c.name);
     openSubModal(`<h3>编辑录入收益</h3>
       <div class="hint">项目「${esc(pmProjName(inc.projectId) || '当前项目')}」与平台「${esc(inc.platformName || '未关联平台')}」共用同一份收益单据；修改后两侧与账本明细自动同步。</div>
       <div class="row"><div class="field"><label>收益金额（元）</label><input id="iefAmount" type="number" step="0.01" value="${(inc.amount / 100).toFixed(2)}"></div>
       <div class="field"><label>日期</label><input id="iefDate" type="date" value="${inc.date}"></div></div>
-      <div class="field"><label>收入分类</label><select id="iefCat">${(cats.length ? cats : ['其他']).map(c => `<option value="${esc(c)}" ${c === inc.category ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></div>
+      <div class="field"><label>收入分类（可自定义输入）</label>${pmCatInput('iefCat', 'income', inc.category || defCat('income'))}</div>
       <div class="field"><label>关联预充值平台（可选）</label><select id="iefAccount"><option value="">不关联（只记收入流水）</option>
         ${rpAccounts().map(a => `<option value="${a.id}" ${a.id === inc.accountId ? 'selected' : ''}>${esc(a.platform)}</option>`).join('')}
       </select></div>
@@ -4156,10 +5378,12 @@
     $('iefSave').onclick = async () => {
       const amt = parseFloat($('iefAmount').value || 0);
       if (!(amt > 0)) { toast('请填收益金额'); return; }
+      const cat = ($('iefCat').value || '').trim() || '其他';
       await Store.pmEditPlatformIncome(id, {
-        amount: amt, date: $('iefDate').value, category: $('iefCat').value || '其他',
+        amount: amt, date: $('iefDate').value, category: cat,
         accountId: $('iefAccount').value, note: $('iefNote').value.trim()
       }, cfg);
+      await pmRememberCat('income', cat);
       await pmFormDone('收益已更新，项目/平台/明细已同步');
     };
   }
@@ -4168,7 +5392,6 @@
   function pmSaleEditForm(id) {
     const s = (ledger.sales || []).find(x => x.id === id && !x.deleted); if (!s) return;
     const pn = (ledger.products || []).find(p => p.id === s.productId && !p.deleted)?.name || '—';
-    const cats = (ledger.categories?.income || []).map(c => typeof c === 'string' ? c : c.name);
     openSubModal(`<h3>编辑记销售</h3>
       <div class="hint">数量与成本锁定（避免库存错乱）；改售价 / 手续费 / 运费会重算到账收入与利润，并同步账本收入流水。</div>
       <div class="hint">产品：${esc(pn)} ×${s.qty} · 成本 ${yuan(s.cost)}</div>
@@ -4176,7 +5399,7 @@
       <div class="field"><label>手续费（元）</label><input id="sefFee" type="number" step="0.01" value="${((s.fee || 0) / 100).toFixed(2)}"></div></div>
       <div class="row"><div class="field"><label>运费（元）</label><input id="sefFreight" type="number" step="0.01" value="${((s.freight || 0) / 100).toFixed(2)}"></div>
       <div class="field"><label>日期</label><input id="sefDate" type="date" value="${s.date}"></div></div>
-      <div class="field"><label>收入分类</label><select id="sefCat">${(cats.length ? cats : ['其他']).map(c => `<option value="${esc(c)}" ${c === s.category ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></div>
+      <div class="field"><label>收入分类（可自定义输入）</label>${pmCatInput('sefCat', 'income', s.category || defCat('sale'))}</div>
       <div class="field"><label>买家</label><input id="sefBuyer" value="${esc(s.buyer || '')}"></div>
       <div class="field"><label>平台</label><input id="sefPlatform" value="${esc(s.platform || '')}"></div>
       <div class="card" style="margin:8px 0"><div class="pm-calc" id="sefCalc"></div></div>
@@ -4198,12 +5421,14 @@
     recalc();
     $('sefCancel').onclick = closeModal;
     $('sefSave').onclick = async () => {
+      const cat = ($('sefCat').value || '').trim() || '其他';
       await Store.pmEditSale(id, {
         price: parseFloat($('sefPrice').value || 0), fee: parseFloat($('sefFee').value || 0),
         freight: parseFloat($('sefFreight').value || 0), profit: (parseInt($('sefCalc').dataset.profit, 10) || 0) / 100,
-        date: $('sefDate').value, category: $('sefCat').value || '其他',
+        date: $('sefDate').value, category: cat,
         buyer: $('sefBuyer').value.trim(), platform: $('sefPlatform').value.trim()
       }, cfg);
+      await pmRememberCat('income', cat);
       await pmReload(); closeModal(); await renderProject(); toast('销售单已更新，账本收入流水同步');
       if (Sync.configured(cfg)) triggerSync();
     };
@@ -4211,7 +5436,6 @@
   // 录入收益（预充值项目）：记一笔收入流水，账户名称可自定义，可选计入账户余额
   // v17.9 录入收益（项目快捷操作）：写权威收益实体，关联平台后平台详情同步出现并双向联动
   function pmIncomeForm() {
-    const incomeCats = (ledger.categories?.income || []).map(c => typeof c === 'string' ? c : c.name);
     const proj = pmCurProject();
     const bound = (proj?.platformRefs || []).find(id => rpAccounts().some(a => a.id === id)) || '';
     const defAcc = bound || pmCfg().lastUsed?.incomeAccount || '';
@@ -4219,7 +5443,7 @@
       <div class="hint">平台返还/到账的收益记为<b>收入</b>，与充值、消耗、销售额共用同一套口径。关联预充值平台后，该笔收益会同步出现在<b>平台详情</b>与<b>本项目操作流水</b>里，任一侧改/删都自动同步。</div>
       <div class="row"><div class="field"><label>收益金额（元）</label><input id="pifAmount" type="number" step="0.01"></div>
       <div class="field"><label>日期</label><input id="pifDate" type="date" value="${today()}"></div></div>
-      <div class="field"><label>收入分类（默认「兼职」）</label><select id="pifCat"><option value="">请选择</option>${incomeCats.map(c => `<option value="${esc(c)}" ${c === defCat('income') ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></div>
+      <div class="field"><label>收入分类（可自定义输入，默认「${esc(defCat('income'))}」）</label>${pmCatInput('pifCat', 'income', defCat('income'))}</div>
       <div class="field"><label>关联预充值平台（可选）</label><select id="pifAccount">
         <option value="">不关联（只记收入流水）</option>
         ${rpAccounts().map(a => `<option value="${a.id}" data-proj="${esc(a.projectId || '')}" ${a.id === defAcc ? 'selected' : ''}>${esc(a.platform)}（余额 ${yuan2(pmBal(a))}）</option>`).join('')}
@@ -4230,11 +5454,13 @@
     $('pifSave').onclick = async () => {
       const amt = parseFloat($('pifAmount').value || 0);
       if (!(amt > 0)) { toast('请填收益金额'); return; }
+      const cat = ($('pifCat').value || '').trim() || defCat('income');
       await Store.pmAddPlatformIncome({
         accountId: $('pifAccount').value, projectId: pmActiveProjectId || '',
-        amount: amt, date: $('pifDate').value, category: $('pifCat').value || defCat('income'),
+        amount: amt, date: $('pifDate').value, category: cat,
         note: $('pifNote').value.trim()
       }, cfg);
+      await pmRememberCat('income', cat);
       await Store.pmConfig({ lastUsed: Object.assign({}, pmCfg().lastUsed, { incomeAccount: $('pifAccount').value }) }, cfg);
       await pmFormDone('收益已记入，平台与明细同步');
     };
@@ -4306,7 +5532,6 @@
     const defItem = edit?.itemId || (refs[0]?.id || '');
     const defPrice = edit?.unitPrice != null ? edit.unitPrice : (rpItemDefaultPrice(defItem) != null ? rpItemDefaultPrice(defItem) : 0);
     const defSalePrice = edit?.salePrice != null ? edit.salePrice : (rpItemDefaultSalePrice(defItem) != null ? rpItemDefaultSalePrice(defItem) : 0);
-    const incomeCats = (ledger.categories?.income || []).map(c => typeof c === 'string' ? c : c.name);
     const defSaleCat = pairedSale?.category || edit?.category || defCat('sale');
     openSubModal(`<h3>${edit ? '编辑消耗' : '录入消耗'}</h3>
       <div class="hint">只扣预充值平台余额、不进账本明细。选引用产品会<b>同时带出固定消耗单价与固定销售单价</b>，下方两个金额一起算给你确认；勾选「同时录入销售额」则一次生成配对的两条单据，之后改任意一侧另一侧自动更新。</div>
@@ -4321,7 +5546,7 @@
       <div class="row"><div class="field"><label>消耗金额（元，自动算）</label><input id="acfAmount" type="number" step="0.01" readonly value="${((edit?.amount != null ? edit.amount : defPrice) / 100).toFixed(2)}"></div>
       <div class="field"><label>应录销售额（元，自动算可改）</label><input id="acfSaleAmount" type="number" step="0.01" value="${((pairedSale?.amount != null ? pairedSale.amount : Math.round((edit?.qty || 1) * defSalePrice)) / 100).toFixed(2)}"></div></div>
       <label class="pmf-switch" style="margin:2px 0 10px"><input type="checkbox" id="acfCreateSale" ${pairedSale || defSalePrice > 0 ? 'checked' : ''}><span>同时录入销售额（与本次消耗配对，双向联动）</span></label>
-      <div class="field"><label>销售额收入分类</label><select id="acfSaleCat">${(incomeCats.length ? incomeCats : ['其他']).map(c => `<option value="${esc(c)}" ${c === defSaleCat ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></div>
+      <div class="field"><label>销售额收入分类（可自定义输入）</label>${pmCatInput('acfSaleCat', 'income', defSaleCat)}</div>
       <div class="card" id="acfNewWrap" style="margin:6px 0;display:none">
         <label class="pmf-switch"><input type="checkbox" id="acfNewChk"><span>同时建立新消耗产品（并自动引用到本平台）</span></label>
         <div id="acfNewFields" style="display:none;margin-top:8px">
@@ -4425,11 +5650,13 @@
       if (createSale && !(saleAmount > 0)) { toast('请填应录销售额（或取消勾选）'); return; }
       const amount = Math.round(qty * Math.round(price * 100));
       if (!edit && Store.pmBalanceOf(ledger, acc.id) < amount) { toast('平台余额不足（需 ' + yuan2(amount) + '）'); return; }
+      const saleCategory = ($('acfSaleCat').value || '').trim() || '其他';
       const payload = {
         accountId, projectId, itemId, productName, qty, unitPrice: price,
-        salePrice, saleAmount, createSale, saleCategory: $('acfSaleCat').value || '其他',
+        salePrice, saleAmount, createSale, saleCategory,
         date: $('acfDate').value, note: $('acfNote').value.trim()
       };
+      await pmRememberCat('income', saleCategory);
       if (edit) await Store.pmEditAppConsume(edit.id, payload, cfg);
       else await Store.pmAddConsumeWithSale(payload, cfg);
       await Store.pmConfig({ lastUsed: Object.assign({}, pmCfg().lastUsed, { rpAccount: accountId }) }, cfg);
@@ -4451,7 +5678,6 @@
     const defItem = edit?.itemId || (refs[0]?.id || '');
     const defPrice = edit?.unitPrice != null ? edit.unitPrice :
       (rpItemDefaultSalePrice(defItem) != null ? rpItemDefaultSalePrice(defItem) : (rpItemDefaultPrice(defItem) != null ? rpItemDefaultPrice(defItem) : 0));
-    const incomeCats = (ledger.categories?.income || []).map(c => typeof c === 'string' ? c : c.name);
     const defQty = edit?.qty != null ? edit.qty : rpItemConsumedQty(defItem, defAcc);
     openSubModal(`<h3>${edit ? '编辑销售额' : '录入销售额'}</h3>
       <div class="hint">只录销售数字、不计算差额，进账本明细。可<b>一笔一笔对应消耗记录</b>：选某笔消耗后自动带出数量、销售单价与应录销售额；不选则按累计消耗数量自行填写。配对后改数量/金额，对应消耗与平台余额自动同步。</div>
@@ -4463,7 +5689,7 @@
       <div class="row"><div class="field"><label>数量</label><input id="asfQty" type="number" step="1" value="${defQty}"></div>
       <div class="field"><label>销售单价（元，自动带出）</label><input id="asfPrice" type="number" step="0.01" value="${(defPrice / 100).toFixed(2)}"></div></div>
       <div class="field"><label>销售额（元，自动预填可改）</label><input id="asfAmount" type="number" step="0.01" value="${((edit?.amount != null ? edit.amount : Math.round(defQty * defPrice)) / 100).toFixed(2)}"></div>
-      <div class="row"><div class="field"><label>收入分类（默认「${esc(defCat('sale'))}」）</label><select id="asfCat"><option value="">请选择</option>${incomeCats.map(c => `<option value="${esc(c)}" ${c === (edit?.category || defCat('sale')) ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></div>
+      <div class="row"><div class="field"><label>收入分类（可自定义输入，默认「${esc(defCat('sale'))}」）</label>${pmCatInput('asfCat', 'income', edit?.category || defCat('sale'))}</div>
       <div class="field"><label>日期</label><input id="asfDate" type="date" value="${edit?.date || today()}"></div></div>
       <label class="pm-switch-row" style="margin:0 0 10px"><input type="checkbox" id="asfDefCat"><span>设为以后记销售的默认收入分类<small>保存后下次自动选中此项，不影响已录入单据</small></span></label>
       <div class="field"><label>备注</label><input id="asfNote" value="${esc(edit?.note || '')}"></div>
@@ -4542,7 +5768,8 @@
         platformName: acc?.platform || '', qty: parseInt($('asfQty').value, 10) || 0,
         unitPrice: parseFloat($('asfPrice').value || 0), amount,
         consumeId: $('asfConsume').value || '',
-        date: $('asfDate').value, note: $('asfNote').value.trim(), category: $('asfCat').value || defCat('sale') };
+        date: $('asfDate').value, note: $('asfNote').value.trim(), category: ($('asfCat').value || '').trim() || defCat('sale') };
+      await pmRememberCat('income', payload.category);
       if ($('asfDefCat') && $('asfDefCat').checked) {
         ledger.pmConfig = await Store.pmConfig({ defaults: { saleIncomeCategory: payload.category, incomeCategory: payload.category } }, cfg);
       }
@@ -5237,29 +6464,76 @@
   if ($('btnPmAddAccount')) $('btnPmAddAccount').onclick = () => pmAccountForm();
   if ($('btnPmAddAccount2')) $('btnPmAddAccount2').onclick = () => pmAccountForm();
   // v20.8 默认收入/支出分类快捷设置弹窗（项目头部、预充值平台头部共用）
-  function pmDefaultCatModal() {
-    const expCats = (ledger.categories?.expense || []).map(c => typeof c === 'string' ? c : c.name);
-    const incCats = (ledger.categories?.income || []).map(c => typeof c === 'string' ? c : c.name);
-    const d = pmCfg().defaults || {};
-    const opts = (list, val, emptyLabel) => {
-      const pool = list.slice();
-      if (val && pool.indexOf(val) < 0) pool.push(val);
-      return (emptyLabel ? `<option value="">${esc(emptyLabel)}</option>` : '') +
-        pool.map(o => `<option value="${esc(o)}" ${o === val ? 'selected' : ''}>${esc(o)}</option>`).join('');
-    };
+  // v21.9 支持直接输入自定义分类 + 自定义分类候选增删；支出默认与收入默认严格分开，互不覆盖
+  function pmDefaultCatModal(prefill) {
+    const d = Object.assign({}, pmCfg().defaults || {}, prefill || {});
+    const custom = pmCfg().customCategories || {};
+    const curExp = Array.isArray(custom.expense) ? custom.expense : [];
+    const curInc = Array.isArray(custom.income) ? custom.income : [];
+    const chips = (kind, list) => list.length
+      ? `<div class="pm-custom-chips">${list.map(c => `<span class="pm-custom-chip">${esc(c)}<button type="button" data-cat-del="${kind}" data-cat-name="${esc(c)}" title="仅移除候选，不影响已录入单据">×</button></span>`).join('')}</div>`
+      : '<div class="hint" style="margin:4px 0 0">暂无自定义分类，可在上方直接输入新分类名</div>';
     openModal(`<h3>⚙️ 默认收入 / 支出分类设置</h3>
-      <div class="hint">设置后，项目与预充值平台的「记充值」「记销售 / 录入销售额」新建时会自动选中默认分类；整个 app 的收入默认选「兼职」。只影响以后新建的单据，<b>已录入的历史单据一律不变</b>。</div>
-      <div class="field" style="margin-top:10px"><label>记充值 · 默认支出分类</label><select id="dcModalRecharge">${opts(expCats, d.rechargeExpenseCategory || '', '跟随通用默认（' + esc(defCat('expense')) + '）')}</select></div>
-      <div class="field"><label>记销售 / 录入销售额 · 默认收入分类</label><select id="dcModalSale">${opts(incCats, d.saleIncomeCategory || '兼职', '')}</select></div>
-      <div class="field"><label>通用默认收入分类（录入收益等）</label><select id="dcModalIncome">${opts(incCats, d.incomeCategory || '兼职', '')}</select></div>
+      <div class="hint">各项均可<b>直接输入自定义分类名</b>（下拉候选可点选，输入后自动记住）。<b>支出默认与收入默认互不覆盖</b>：收入默认「兼职」只作用于收入，不会改掉你设的支出默认。只影响以后新建的单据，<b>已录入的历史单据一律不变</b>。</div>
+      <div class="field" style="margin-top:10px"><label>记充值 · 默认支出分类</label>${pmCatInput('dcModalRecharge', 'expense', d.rechargeExpenseCategory || '', '留空跟随通用支出默认（' + defCat('expense') + '）')}</div>
+      <div class="field"><label>通用默认支出分类（手动记账等）</label>${pmCatInput('dcModalExpense', 'expense', d.expenseCategory || '', '留空默认（其他）')}</div>
+      <div class="field"><label>记销售 / 录入销售额 · 默认收入分类</label>${pmCatInput('dcModalSale', 'income', d.saleIncomeCategory || '兼职', '')}</div>
+      <div class="field"><label>通用默认收入分类（录入收益等）</label>${pmCatInput('dcModalIncome', 'income', d.incomeCategory || '兼职', '')}</div>
+      <div class="pm-custom-cat-box">
+        <div class="pm-custom-cat-t">自定义支出分类</div>
+        <div class="row"><div class="field" style="margin:0"><input id="dcNewExp" placeholder="输入支出分类名，如：平台充值" autocomplete="off"></div><button type="button" class="btn small" id="dcAddExp" style="flex:0 0 auto;align-self:flex-end">＋ 添加</button></div>
+        ${chips('expense', curExp)}
+        <div class="pm-custom-cat-t" style="margin-top:10px">自定义收入分类</div>
+        <div class="row"><div class="field" style="margin:0"><input id="dcNewInc" placeholder="输入收入分类名，如：平台返利" autocomplete="off"></div><button type="button" class="btn small" id="dcAddInc" style="flex:0 0 auto;align-self:flex-end">＋ 添加</button></div>
+        ${chips('income', curInc)}
+      </div>
       <div class="btn-row"><button class="btn ghost" id="dcModalCancel">取消</button><button class="btn" id="dcModalSave">保存默认设置</button></div>`);
+    const collect = () => ({
+      rechargeExpenseCategory: ($('dcModalRecharge')?.value || '').trim(),
+      expenseCategory: ($('dcModalExpense')?.value || '').trim(),
+      saleIncomeCategory: ($('dcModalSale')?.value || '').trim() || '兼职',
+      incomeCategory: ($('dcModalIncome')?.value || '').trim() || '兼职'
+    });
+    const nextCustomOf = () => {
+      const cc = pmCfg().customCategories || {};
+      return {
+        expense: Array.isArray(cc.expense) ? cc.expense.slice() : [],
+        income: Array.isArray(cc.income) ? cc.income.slice() : []
+      };
+    };
+    const apply = async (nextCustom, msg) => {
+      ledger.pmConfig = await Store.pmConfig({ defaults: collect(), customCategories: nextCustom }, cfg);
+      pmDefaultCatModal(collect());
+      if (msg) toast(msg);
+      if (Sync.configured(cfg)) triggerSync();
+    };
     $('dcModalCancel').onclick = closeModal;
+    $('dcAddExp').onclick = async () => {
+      const nm = ($('dcNewExp').value || '').trim();
+      if (!nm) { toast('请输入支出分类名'); return; }
+      if (pmCatOptions('expense').indexOf(nm) >= 0) { toast('该分类已在候选列表中'); return; }
+      const nc = nextCustomOf(); nc.expense.push(nm);
+      await apply(nc, '已添加自定义支出分类：' + nm);
+    };
+    $('dcAddInc').onclick = async () => {
+      const nm = ($('dcNewInc').value || '').trim();
+      if (!nm) { toast('请输入收入分类名'); return; }
+      if (pmCatOptions('income').indexOf(nm) >= 0) { toast('该分类已在候选列表中'); return; }
+      const nc = nextCustomOf(); nc.income.push(nm);
+      await apply(nc, '已添加自定义收入分类：' + nm);
+    };
+    document.querySelectorAll('[data-cat-del]').forEach(b => b.onclick = async () => {
+      const nc = nextCustomOf(), k = b.dataset.catDel, nm = b.dataset.catName;
+      nc[k] = nc[k].filter(x => x !== nm);
+      await apply(nc, '已移除候选「' + nm + '」（已录入单据不变）');
+    });
     $('dcModalSave').onclick = async () => {
-      ledger.pmConfig = await Store.pmConfig({ defaults: {
-        rechargeExpenseCategory: $('dcModalRecharge').value.trim(),
-        saleIncomeCategory: $('dcModalSale').value || '兼职',
-        incomeCategory: $('dcModalIncome').value || '兼职'
-      } }, cfg);
+      const d1 = collect(), nc = nextCustomOf();
+      const expBase = (ledger.categories?.expense || []).map(c => typeof c === 'string' ? c : c.name);
+      const incBase = (ledger.categories?.income || []).map(c => typeof c === 'string' ? c : c.name);
+      [['expense', d1.rechargeExpenseCategory], ['expense', d1.expenseCategory], ['income', d1.saleIncomeCategory], ['income', d1.incomeCategory]]
+        .forEach(([k, nm]) => { if (nm && (k === 'expense' ? expBase : incBase).indexOf(nm) < 0 && nc[k].indexOf(nm) < 0) nc[k].push(nm); });
+      ledger.pmConfig = await Store.pmConfig({ defaults: d1, customCategories: nc }, cfg);
       closeModal();
       await renderProject();
       toast('默认分类已保存（下次记充值/记销售自动带出）');
@@ -5531,7 +6805,6 @@
     // v17.9 记充值仅归属平台；项目只作为「可选关联」用于双向对账，不再强制归属
     const boundProj = Store.pmLinkedProjectOf(ledger, preset) || '';
     const defProj = fromProject ? opts.projectId : (edit?.projectId || boundProj || '');
-    const expenseCats = (ledger.categories?.expense || []).map(c => typeof c === 'string' ? c : c.name);
     openSubModal(`<h3>${edit ? '编辑充值记录' : '记充值'}</h3>
       <div class="hint">${fromProject
         ? '项目侧充值<b>已锁定到本项目关联的预充值平台</b>，同时生成平台余额流水与账本支出流水，任意一侧改/删都会自动同步另外两侧。若需充到其他平台，请到「预充值平台」板块操作。'
@@ -5545,7 +6818,7 @@
       <div class="row"><div class="field"><label>金额（元）</label><input id="prfAmount" type="number" step="0.01" value="${edit ? (edit.amount / 100).toFixed(2) : ''}"></div>
       <div class="field"><label>手续费（元）</label><input id="prfFee" type="number" step="0.01" value="${edit ? (edit.fee || 0) / 100 : 0}"></div></div>
       <div class="field"><label>日期</label><input id="prfDate" type="date" value="${edit?.date || today()}"></div>
-      <div class="field"><label>支出分类（默认「${esc(defCat('recharge'))}」）</label><select id="prfCat">${(expenseCats.length ? expenseCats : ['其他']).map(c => `<option value="${esc(c)}" ${c === (edit?.category || defCat('recharge')) ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></div>
+      <div class="field"><label>支出分类（可自定义输入，默认「${esc(defCat('recharge'))}」）</label>${pmCatInput('prfCat', 'expense', edit?.category || defCat('recharge'))}</div>
       <label class="pm-switch-row" style="margin:0 0 10px"><input type="checkbox" id="prfDefCat"><span>设为以后记充值的默认支出分类<small>保存后下次自动选中此项，不影响已录入单据</small></span></label>
       <div class="field"><label>备注</label><input id="prfNote" value="${esc(edit?.note || '')}" placeholder="可留空"></div>
       <div class="btn-row"><button class="btn ghost" id="prfCancel">取消</button><button class="btn" id="prfSave">${edit ? '保存修改' : '确认充值'}</button></div>`);
@@ -5562,8 +6835,9 @@
       const payload = {
         accountId: $('prfAccount').value, projectId: fromProject ? opts.projectId : $('prfProject').value,
         amount: amt, fee: parseFloat($('prfFee').value || 0),
-        date: $('prfDate').value, category: $('prfCat').value || defCat('recharge'), note: $('prfNote').value.trim()
+        date: $('prfDate').value, category: ($('prfCat').value || '').trim() || defCat('recharge'), note: $('prfNote').value.trim()
       };
+      await pmRememberCat('expense', payload.category);
       if ($('prfDefCat') && $('prfDefCat').checked) {
         ledger.pmConfig = await Store.pmConfig({ defaults: { rechargeExpenseCategory: payload.category, expenseCategory: payload.category } }, cfg);
       }
@@ -5707,7 +6981,6 @@
       const fromSrc = (ledger.purchases || []).some(x => !x.deleted && x.projectId === proj.invSource && x.productId === p.id);
       return fromSrc ? `（来自「${srcName}」）` : '';
     };
-    const incomeCats = (ledger.categories?.income || []).map(c => typeof c === 'string' ? c : c.name);
     openModal(`<h3>记销售</h3>
       ${srcName ? `<div class="hint">本项目共用「${srcName}」的库存，成本按批次实际价自动划归本项目，对方项目自动生成「调拨出库」留痕。</div>` : ''}
       <div class="row"><div class="field"><label>项目</label><select id="safProject"></select></div>
@@ -5722,7 +6995,7 @@
       <div class="field"><label>${fLabel('freight')}（元）</label><input id="safFreight" type="number" step="0.01" value="0"></div></div>
       ${fieldOn('sale', 'buyer') ? `<div class="field"><label>${fLabel('buyer')}</label><input id="safBuyer"></div>` : ''}
       <div class="row">${fieldOn('sale', 'platform') ? `<div class="field"><label>${fLabel('platform')}</label><input id="safPlatform" value="${esc(cfgNow.defaults?.platform || '闲鱼')}"></div>` : ''}
-      <div class="field"><label>收入分类（默认「${esc(defCat('sale'))}」）</label><select id="safCat"><option value="">请选择</option>${incomeCats.map(c => `<option value="${esc(c)}" ${c === defCat('sale') ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></div></div>
+      <div class="field"><label>收入分类（可自定义输入，默认「${esc(defCat('sale'))}」）</label>${pmCatInput('safCat', 'income', defCat('sale'))}</div></div>
       <label class="pm-switch-row" style="margin:0 0 8px"><input type="checkbox" id="safDefCat"><span>设为以后记销售的默认收入分类<small>保存后下次自动选中此项，不影响已录入单据</small></span></label>
       <div class="field"><label>日期</label><input id="safDate" type="date" value="${today()}"></div>
       <div class="card" style="margin:8px 0"><div class="pm-calc" id="safCalc">填写金额后自动计算</div></div>
@@ -5765,25 +7038,25 @@
       const res = await Store.pmConsume(productId, qty, cfg, { projectId: $('safProject').value, invSource: proj?.invSource || '', date: $('safDate').value });
       const srcNames = (res.parts || []).filter(x => x.projectId && x.projectId !== $('safProject').value).map(x => '「' + pmProjName(x.projectId) + '」').filter(n => n !== '「」');
       // 保存销售单（利润按公式算，手续费先扣）
-      const saleId = Store.uuid();
+      const saleId = Store.uuid(), saleCat = ($('safCat').value || '').trim() || defCat('sale');
       await Store.pmUpsert('sales', {
         id: saleId, projectId: $('safProject').value, productId, qty,
         price: Math.round((parseFloat($('safPrice').value) || 0) * 100), fee: d.fee, freight: d.freight,
         platform: autoFee() ? '闲鱼' : ($('safPlatform')?.value || cfgNow.defaults?.platform || ''), buyer: $('safBuyer')?.value || '',
         feeMode: $('safFeeMode').value,
         income: d.sales - d.fee, cost: res.cost, profit: d.profit,
-        category: $('safCat').value || defCat('sale'), date: $('safDate').value,
+        category: saleCat, date: $('safDate').value,
         transferOutIds: (res.transferOutIds && res.transferOutIds.length) ? res.transferOutIds : undefined,
         allocs: res.allocs || [], unitFixed: true
       }, cfg);
+      await pmRememberCat('income', saleCat);
       if ($('safDefCat') && $('safDefCat').checked) {
-        const c = $('safCat').value || defCat('sale');
-        ledger.pmConfig = await Store.pmConfig({ defaults: { saleIncomeCategory: c, incomeCategory: c } }, cfg);
+        ledger.pmConfig = await Store.pmConfig({ defaults: { saleIncomeCategory: saleCat, incomeCategory: saleCat } }, cfg);
       }
       // 总账流水：按实际到账净额记收入；成本与利润写入备注，保证"扣成本产利润"可查
       await Store.addRecord({
         type: 'income', amount: (d.sales - d.fee) / 100,
-        category: $('safCat').value || '兼职',
+        category: saleCat,
         note: '销售 ' + ((ledger.products || []).find(p => p.id === productId)?.name || '') + ' ×' + qty + ' · 成本' + yuan(d.cost) + ' 利润' + yuan(d.profit) + (srcNames.length ? ' · 挪用 ' + srcNames.join('、') + ' 库存' : ''),
         date: $('safDate').value, sourceModule: 'project_mgmt', sourceType: 'sale', sourceId: saleId,
         projectId: $('safProject').value || '', flowKind: 'sale', unitFixed: true
@@ -5798,10 +7071,10 @@
   const PM_TYPE_NAMES = { purchase: '采购', sale: '销售', self_use: '自用', loss: '损耗', transfer_out: '调拨', recharge: '充值', income: '收益', consume: '消耗（余额）', app_sale: '销售额' };
   function pmSearchRows() {
     const kw = ($('pmSearchText')?.value || '').trim();
-    const proj = $('pmSearchProject')?.value || '';
-    const type = $('pmSearchType')?.value || '';
+    const projs = pmSearchProjs.set, types = pmSearchTypes.set;
     const from = $('pmSearchFrom')?.value || '';
     const to = $('pmSearchTo')?.value || '';
+    const minFen = amountBoundFen($('pmSearchAmountMin')?.value), maxFen = amountBoundFen($('pmSearchAmountMax')?.value);
     const prodName = id => (ledger.products || []).find(p => p.id === id && !p.deleted)?.name || '';
     const projName = id => (ledger.projects || []).find(p => p.id === id && !p.deleted)?.name || '';
     const rows = [];
@@ -5843,11 +7116,17 @@
       });
     });
     return rows.filter(r => {
-      if (type && r.type !== type) return false;
-      if (proj && r.project !== projName(proj)) return false;
+      if (types.size && !types.has(r.type)) return false;
+      if (projs.size && !projs.has(r.project)) return false;
       if (from && String(r.date) < from) return false;
       if (to && String(r.date) > to) return false;
-      if (kw && (r.product + r.project + r.note + r.id).indexOf(kw) < 0) return false;
+      if (!inAmountRange(r.amount || 0, minFen, maxFen)) return false;
+      if (kw) {
+        const yuanVal = (r.amount || 0) / 100;
+        const hay = [r.product, r.project, r.note, r.id, r.accountName, PM_TYPE_NAMES[r.type] || r.type,
+          yuanVal.toFixed(2), String(yuanVal)].join(' ').toLowerCase();
+        if (hay.indexOf(kw) < 0) return false;
+      }
       return true;
     }).sort((a, b) => String(b.date).localeCompare(String(a.date)));
   }
@@ -5893,8 +7172,7 @@
   function renderPmSearch() {
     const rows = pmSearchRows();
     const cells = pmSearchSummary(rows);
-    const projSel = $('pmSearchProject');
-    const scopeName = projSel && projSel.value ? (projSel.options[projSel.selectedIndex]?.textContent || '选中项目') : '全部项目';
+    const scopeName = pmSearchProjs.set.size ? [...pmSearchProjs.set].join('、') : '全部项目';
     if ($('pmSearchScope')) $('pmSearchScope').textContent = '范围：' + scopeName;
     if ($('pmSearchStatScope')) $('pmSearchStatScope').textContent = rows.length + ' 条记录 · ' + scopeName;
     if ($('pmSearchCount')) $('pmSearchCount').textContent = '共 ' + rows.length + ' 条';
@@ -5908,18 +7186,21 @@
   }
   $('btnPmSearch').onclick = renderPmSearch;
   $('btnPmSearchReset').onclick = () => {
-    ['pmSearchText', 'pmSearchFrom', 'pmSearchTo'].forEach(id => { if ($(id)) $(id).value = ''; });
-    if ($('pmSearchProject')) $('pmSearchProject').value = '';
-    if ($('pmSearchType')) $('pmSearchType').value = '';
-    // v18.1 同步把时间快捷按钮恢复到「全部」
+    ['pmSearchText', 'pmSearchAmountMin', 'pmSearchAmountMax'].forEach(id => { if ($(id)) $(id).value = ''; });
+    pmSearchProjs.set.clear(); pmSearchProjs.paint();
+    pmSearchTypes.set.clear(); pmSearchTypes.paint();
+    // v23.0 默认本月
+    const r = pmQuickDateRange('month');
+    if ($('pmSearchFrom')) $('pmSearchFrom').value = r.from;
+    if ($('pmSearchTo')) $('pmSearchTo').value = r.to;
     document.querySelectorAll('.pm-date-quick[data-range-for="search"] button[data-range]').forEach(b =>
-      b.classList.toggle('active', b.dataset.range === 'all'));
+      b.classList.toggle('active', b.dataset.range === 'month'));
     renderPmSearch();
   };
   // v15.0 筛选条件变化即刷新统计与结果（无需每次点查询）
-  ['pmSearchText', 'pmSearchProject', 'pmSearchType', 'pmSearchFrom', 'pmSearchTo'].forEach(id => {
+  ['pmSearchText', 'pmSearchAmountMin', 'pmSearchAmountMax', 'pmSearchFrom', 'pmSearchTo'].forEach(id => {
     const el = $(id); if (!el) return;
-    el.addEventListener(el.tagName === 'SELECT' || el.type === 'date' ? 'change' : 'input', renderPmSearch);
+    el.addEventListener(el.type === 'date' ? 'change' : 'input', renderPmSearch);
   });
 
   // ============ v18.1 时间快捷筛选：当月 / 上月 / 近三月(按自然月) / 本年度 / 全部 ============
@@ -5960,6 +7241,11 @@
           cfg.render();
         };
       });
+      // v23.0 所有快捷筛选默认本月
+      const r0 = pmQuickDateRange('month');
+      if ($(cfg.from)) $(cfg.from).value = r0.from;
+      if ($(cfg.to)) $(cfg.to).value = r0.to;
+      box.querySelectorAll('button[data-range]').forEach(b => b.classList.toggle('active', b.dataset.range === 'month'));
     });
   })();
   $('btnPmExportCsv').onclick = async () => {
@@ -5978,19 +7264,21 @@
     if ($('pmFreightInCost')) $('pmFreightInCost').checked = c.freightInCost !== false;
     if ($('pmXianyuRate')) $('pmXianyuRate').value = (typeof c.xianyuRate === 'number' ? c.xianyuRate : 1.6);
     if ($('pmDefPlatform')) $('pmDefPlatform').value = c.defaults?.platform || '';
-    // v20.8 默认分类下拉（从分类表选择，避免手填错字导致匹配不上）
-    const fillDefSel = (id, list, val, emptyLabel) => {
+    // v21.9 默认分类可输入自定义（账本分类 + 平台自定义分类作候选）
+    const fillDefInput = (id, kind, val, placeholder) => {
       const el = $(id); if (!el) return;
-      const opts = (list || []).map(x => typeof x === 'string' ? x : (x && x.name) || '').filter(Boolean);
-      if (val && opts.indexOf(val) < 0) opts.push(val);
-      el.innerHTML = (emptyLabel ? `<option value="">${esc(emptyLabel)}</option>` : '') + opts.map(o => `<option value="${esc(o)}" ${o === val ? 'selected' : ''}>${esc(o)}</option>`).join('');
+      const pool = pmCatOptions(kind).slice();
+      if (val && pool.indexOf(val) < 0) pool.unshift(val);
       el.value = val || '';
+      el.placeholder = placeholder || '选择或输入自定义分类';
+      const dl = $('dl_' + id);
+      if (dl) dl.innerHTML = pool.map(o => `<option value="${esc(o)}"></option>`).join('');
     };
     const d0 = c.defaults || {};
-    fillDefSel('pmDefRechargeCat', ledger.categories?.expense, d0.rechargeExpenseCategory || '', '跟随通用默认支出分类');
-    fillDefSel('pmDefSaleCat', ledger.categories?.income, d0.saleIncomeCategory || '兼职', '');
-    fillDefSel('pmDefExpenseCat', ledger.categories?.expense, d0.expenseCategory || '', '默认（其他）');
-    fillDefSel('pmDefIncomeCat', ledger.categories?.income, d0.incomeCategory || '兼职', '');
+    fillDefInput('pmDefRechargeCat', 'expense', d0.rechargeExpenseCategory || '', '留空跟随通用支出默认');
+    fillDefInput('pmDefSaleCat', 'income', d0.saleIncomeCategory || '兼职', '');
+    fillDefInput('pmDefExpenseCat', 'expense', d0.expenseCategory || '', '留空默认（其他）');
+    fillDefInput('pmDefIncomeCat', 'income', d0.incomeCategory || '兼职', '');
     const pdProj = $('pmDefProject');
     if (pdProj) {
       pdProj.innerHTML = '<option value="">默认项目</option>' + (ledger.projects || []).filter(p => !p.deleted).map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join('');
@@ -6026,14 +7314,23 @@
     await renderProject(); toast('公式与闲鱼费率已保存（只影响新单据）');
   };
   $('btnPmSaveDefaults').onclick = async () => {
-    ledger.pmConfig = await Store.pmConfig({ defaults: {
+    const d1 = {
       platform: $('pmDefPlatform').value.trim(),
       rechargeExpenseCategory: $('pmDefRechargeCat') ? $('pmDefRechargeCat').value.trim() : '',
       saleIncomeCategory: $('pmDefSaleCat') ? ($('pmDefSaleCat').value.trim() || '兼职') : '兼职',
       expenseCategory: $('pmDefExpenseCat').value.trim(),
       incomeCategory: $('pmDefIncomeCat').value.trim() || '兼职', project: $('pmDefProject').value
-    } }, cfg);
-    toast('默认值已保存');
+    };
+    const cc = pmCfg().customCategories || {};
+    const nc = { expense: Array.isArray(cc.expense) ? cc.expense.slice() : [], income: Array.isArray(cc.income) ? cc.income.slice() : [] };
+    const expBase = (ledger.categories?.expense || []).map(c => typeof c === 'string' ? c : c.name);
+    const incBase = (ledger.categories?.income || []).map(c => typeof c === 'string' ? c : c.name);
+    [['expense', d1.rechargeExpenseCategory], ['expense', d1.expenseCategory], ['income', d1.saleIncomeCategory], ['income', d1.incomeCategory]]
+      .forEach(([k, nm]) => { if (nm && (k === 'expense' ? expBase : incBase).indexOf(nm) < 0 && nc[k].indexOf(nm) < 0) nc[k].push(nm); });
+    ledger.pmConfig = await Store.pmConfig({ defaults: d1, customCategories: nc }, cfg);
+    renderPmConfig();
+    toast('默认值已保存（自定义分类已记住）');
+    if (Sync.configured(cfg)) triggerSync();
   };
   $('btnPmSaveFields').onclick = async () => {
     const vis = {}, alias = {};
@@ -6073,21 +7370,30 @@
       projSel.innerHTML = '<option value="">默认项目</option>' + (ledger.projects || []).filter(p => !p.deleted).map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join('');
       projSel.value = cur;
     }
-    const sProj = $('pmSearchProject');
-    if (sProj) {
-      const cur = sProj.value;
-      sProj.innerHTML = '<option value="">全部项目</option>' + (ledger.projects || []).filter(p => !p.deleted).map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join('');
-      sProj.value = cur;
+    const pBox = $('pmSearchProjectChips');
+    if (pBox) {
+      const names = (ledger.projects || []).filter(p => !p.deleted).map(p => p.name);
+      [...pmSearchProjs.set].forEach(n => { if (!names.includes(n)) pmSearchProjs.set.delete(n); });
+      pBox.innerHTML = names.map(n => `<button type="button" data-val="${esc(n)}">${esc(n)}</button>`).join('');
+      pmSearchProjs.paint();
     }
+    pmSearchTypes.paint();
     applyPmTheme();
   }
 
   // ---------- 启动 ----------
   (async function init() {
+    syncTopbarHeight(); // v23.0 顶栏固定后同步高度，避免遮挡内容
     cfg = await Store.getConfig();
     ledger = await Store.getLedger();
     activeBook = await Store.getActiveBook();
     $('date').value = today();
+    // v23.0 筛选条件默认本月：明细页日期初始化为本月，时间快捷按钮指向本月
+    const [initFrom, initTo] = rangeBounds('month');
+    if ($('filterFrom')) $('filterFrom').value = initFrom;
+    if ($('filterTo')) $('filterTo').value = initTo;
+    document.querySelectorAll('#rangeSeg button').forEach(b => b.classList.toggle('active', b.dataset.range === 'month'));
+    fillPmSelects();
     refreshHeader();
     renderEmptyBookGuide();
     renderCategories(); renderAccountOptions(); renderPaymentMethods();
@@ -6096,6 +7402,8 @@
     // 幂等（sourceType=installment+sourceId+period 去重），只补已到还款日的期数，不影响已录数据。
     try {
       await Store.ensureInstallmentLiabilities(cfg);
+      // v22.0 幂等补齐历史分期的按日期利率段与存钱计划每月固定支出（不覆盖手填金额、不改已录数据）
+      if (Store.syncAllLoanFixedExpenses) await Store.syncAllLoanFixedExpenses(cfg);
       const _loans = (await Store.getLedger()).installments.filter(x => !x.deleted);
       let _added = 0;
       for (const _ln of _loans) { const _r = await Store.syncInstallmentRecords(_ln.id, cfg); _added += _r.added; }

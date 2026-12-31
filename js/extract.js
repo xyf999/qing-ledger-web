@@ -103,7 +103,9 @@
     const Y = now.getFullYear(), M = now.getMonth() + 1, D = now.getDate();
     const pad = n => String(n).padStart(2, '0');
     const fmt = (y, m, d) => {
-      const dt = new Date(y, m - 1, d);
+      // v21.8 修复：目标月天数不足时（如「上个月31号」遇 2 月）钳到当月最后一天，避免溢出到下月
+      const maxD = new Date(y, m, 0).getDate();
+      const dt = new Date(y, m - 1, Math.max(1, Math.min(d, maxD)));
       return dt.getFullYear() + '-' + pad(dt.getMonth() + 1) + '-' + pad(dt.getDate());
     };
     const shiftDays = n => { const d = new Date(Y, M - 1, D + n); return fmt(d.getFullYear(), d.getMonth() + 1, d.getDate()); };

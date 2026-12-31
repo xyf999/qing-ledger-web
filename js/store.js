@@ -238,6 +238,7 @@
       freightInCost: true,   // 运费计入产品成本
       xianyuRate: 1.6,      // v11.0 闲鱼手续费率（%），可在自定义里修改
       lastUsed: {},          // 上次选择（项目/产品/账户/分类/平台）
+      customCategories: { expense: [], income: [] }, // v21.9 预充值平台自定义分类（独立于账本分类表，不改动历史单据）
       theme: 'light',
       fontSize: 'normal',
       customTemplates: []    // v12.0 用户保存的自定义项目模板 [{id,name,features}]
@@ -412,6 +413,10 @@
     if (!l.pmConfig.defaults.incomeCategory) l.pmConfig.defaults.incomeCategory = '兼职';
     if (!l.pmConfig.defaults.saleIncomeCategory) l.pmConfig.defaults.saleIncomeCategory = '兼职';
     if (!Array.isArray(l.pmConfig.customTemplates)) l.pmConfig.customTemplates = [];
+    // v21.9 自定义分类惰性补齐：旧账本无此字段时补空，绝不覆盖已有分类
+    if (!l.pmConfig.customCategories || typeof l.pmConfig.customCategories !== 'object') l.pmConfig.customCategories = {};
+    if (!Array.isArray(l.pmConfig.customCategories.expense)) l.pmConfig.customCategories.expense = [];
+    if (!Array.isArray(l.pmConfig.customCategories.income)) l.pmConfig.customCategories.income = [];
     // v12.0：项目功能模块归一化——旧项目补全量功能（行为与 v11 一致），新字段缺省补齐
     (l.projects || []).forEach(p => {
       if (!Array.isArray(p.features) || !p.features.length) p.features = ALL_PM_FEATURES.slice();
@@ -896,6 +901,57 @@
   }
 
   // ---------- 账目 ----------
+  // v24.0 无余额流水账：报表有效金额（分）
+  //   现金流父账单（isAmortized）：支付日全额记账户变动，但不重复计入报表
+  //   成本子账单（isAmortCost）：每月 1 号计入报表、不扣账户（noCharge 仅表示不扣账户）
+  //   其余沿用历史口径（noCharge 留痕不计）
+  function recEffFen(r) {
+    if (!r || r.deleted) return 0;
+    if (r.isAmortCost) return r.amount || 0;
+    if (r.isAmortized || r.noCharge) return 0;
+    return r.amount || 0;
+  }
+  function addMonthsFirstDay(ym, delta) {
+    const [y, m] = String(ym || '').split('-').map(Number);
+    if (!y || !m) return '';
+    const d = new Date(y, m - 1 + delta, 1);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-01`;
+  }
+  // 父账单 → 生成 N 条每月成本子账单（幂等：先软删旧子账单写墓碑）
+  async function buildAmortChildren(parentId, cfg) {
+    const l = await getLedger();
+    const p = l.records.find(x => x.id === parentId && !x.deleted);
+    if (!p || !p.isAmortized) return 0;
+    const n = Math.min(120, Math.max(2, Number(p.amortizationMonths) || Number(p.amortization_months) || 3));
+    const myFen = p.amortMyCostFen != null ? p.amortMyCostFen
+      : (p.myShareAmount != null ? p.myShareAmount : (p.amount || 0));
+    const base = Math.floor(myFen / n);
+    const ts = nowISO();
+    (l.records || []).forEach(r => {
+      if (!r.deleted && r.isAmortCost && r.parentId === parentId) {
+        r.deleted = true; r.deletedAt = ts; r.deletedBy = cfg.deviceId;
+        r.updatedAt = ts; r.updatedBy = cfg.deviceId;
+      }
+    });
+    const ym = String(p.date || ts.slice(0, 10)).slice(0, 7);
+    for (let i = 1; i <= n; i++) {
+      const amt = i === n ? Math.max(0, myFen - base * (n - 1)) : base;
+      if (amt <= 0) continue;
+      const child = Object.assign(baseEntity({}, cfg), {
+        type: p.type, amount: amt, category: p.category,
+        date: addMonthsFirstDay(ym, i - 1),
+        note: `${p.note || '摊销'}（摊销 ${i}/${n}）`,
+        accountId: null, paymentMethod: p.paymentMethod,
+        mode: p.mode || 'direct',
+        personalAmount: amt, splitTotal: amt,
+        noCharge: true, isAmortCost: true, parentId: parentId, amortIndex: i,
+        sourceModule: 'amortization', sourceId: parentId
+      });
+      l.records.push(child);
+    }
+    await saveLedger(l, cfg); await markPending(cfg);
+    return n;
+  }
   async function addRecord(input, cfg, options) {
     options = options || {};
     const l = await getLedger();
@@ -945,7 +1001,23 @@
       accountName: (input.accountName || '').trim() || undefined, // v14.0 自定义账户/平台名称（充值和收益流水）
       unitFixed: input.unitFixed || undefined, // v13.0 金额单位修复标记（项目管理流水）
       // v16.0 支付方式（支付宝/微信/某行银行卡/信用卡等）
-      paymentMethod: (input.paymentMethod || '').trim() || undefined
+      paymentMethod: (input.paymentMethod || '').trim() || undefined,
+      // v24.0 无余额流水账：多人分摊自定义金额 + 周期摊销（现金流父账单 / 成本子账单）
+      isShared: input.isShared ? true : undefined,
+      myShareAmount: input.myShareAmount != null ? input.myShareAmount : undefined,
+      othersShareAmount: input.othersShareAmount != null ? input.othersShareAmount : undefined,
+      splitCustom: input.splitCustom || undefined,
+      isAmortized: input.isAmortized ? true : undefined,
+      amortizationMonths: input.amortizationMonths != null ? input.amortizationMonths : undefined,
+      monthlyCost: input.monthlyCost != null ? input.monthlyCost : undefined,
+      amortMyCostFen: input.amortMyCostFen != null ? input.amortMyCostFen : undefined,
+      amortTotalFen: input.amortTotalFen != null ? input.amortTotalFen : undefined,
+      is_amortized: input.is_amortized ? true : undefined,
+      amortization_months: input.amortization_months != null ? input.amortization_months : undefined,
+      monthly_cost: input.monthly_cost != null ? input.monthly_cost : undefined,
+      is_shared: input.is_shared ? true : undefined,
+      my_share_amount: input.my_share_amount != null ? input.my_share_amount : undefined,
+      others_share_amount: input.others_share_amount != null ? input.others_share_amount : undefined
     });
     l.records.push(rec);
     if (rec.accountId) {
@@ -1025,8 +1097,22 @@
         itx.amount = merged.amount; itx.date = merged.date; itx.updatedAt = ts; itx.updatedBy = cfg.deviceId;
       }
     }
+    // v24.0 编辑摊销父账单：他人承担金额不变，我的应付随总额找平，并重建每月成本子账单
+    if (merged.isAmortized) {
+      const others = merged.othersShareAmount != null ? merged.othersShareAmount : (old.othersShareAmount || 0);
+      if (merged.amount !== old.amount) {
+        merged.myShareAmount = Math.max(0, merged.amount - others);
+        merged.amortMyCostFen = merged.myShareAmount;
+        merged.monthlyCost = Math.ceil(merged.myShareAmount / Math.max(2, Number(merged.amortizationMonths) || 3));
+        if (patch.note === undefined) merged.note = (merged.note || '').replace(/摊销\d+期·每月报表¥[\d.,]+/, '') +
+          ` · 摊销${merged.amortizationMonths}期·每月报表¥${(merged.monthlyCost / 100).toFixed(2)}`;
+      }
+    }
     l.records[i] = merged;
     await saveLedger(l, cfg); await markPending(cfg);
+    if (merged.isAmortized && (merged.amount !== old.amount || merged.date !== old.date || merged.type !== old.type || merged.category !== old.category)) {
+      await buildAmortChildren(merged.id, cfg);
+    }
     return merged;
   }
   async function deleteRecord(id, cfg) {
@@ -1056,7 +1142,17 @@
         itx.deleted = true; itx.updatedAt = nowISO(); itx.updatedBy = cfg.deviceId;
       }
     }
-    r.deleted = true; r.updatedAt = nowISO(); r.updatedBy = cfg.deviceId;
+    const ts = nowISO();
+    r.deleted = true; r.updatedAt = ts; r.updatedBy = cfg.deviceId;
+    // v24.0 删除摊销父账单 → 其成本子账单一并软删（写墓碑同步）
+    if (r.isAmortized) {
+      (l.records || []).forEach(c => {
+        if (!c.deleted && c.isAmortCost && c.parentId === r.id) {
+          c.deleted = true; c.deletedAt = ts; c.deletedBy = cfg.deviceId;
+          c.updatedAt = ts; c.updatedBy = cfg.deviceId;
+        }
+      });
+    }
     await saveLedger(l, cfg); await markPending(cfg);
   }
 
@@ -1086,21 +1182,40 @@
     const l = await getLedger();
     return (l[coll] || []).filter(x => includeDeleted || !x.deleted);
   }
+  // v21.9 预充值平台分类候选：账本分类 + 平台自定义分类合并去重（纯函数）
+  // kind = 'income' | 'expense'（其他值按 expense 处理）
+  function pmCategoryOptions(l, kind) {
+    const k = kind === 'income' ? 'income' : 'expense';
+    const base = ((l && l.categories && l.categories[k]) || []);
+    const custom = ((l && l.pmConfig && l.pmConfig.customCategories && l.pmConfig.customCategories[k]) || []);
+    return [...new Set([...base, ...custom].map(x => typeof x === 'string' ? x : ((x && x.name) || '')).filter(Boolean))];
+  }
+  // v21.9 记忆用户手输的新分类：只登记进 pmConfig.customCategories，不改账本分类表、不动历史单据
+  async function pmRememberCustomCategory(kind, name, cfg) {
+    const nm = String(name || '').trim();
+    const k = kind === 'income' ? 'income' : 'expense';
+    const l = await getLedger();
+    if (!nm) return l.pmConfig;
+    const cur = (l.pmConfig && l.pmConfig.customCategories) || {};
+    const list = Array.isArray(cur[k]) ? cur[k].slice() : [];
+    const base = ((l.categories || {})[k] || []).map(x => typeof x === 'string' ? x : ((x && x.name) || '')).filter(Boolean);
+    if (base.indexOf(nm) >= 0 || list.indexOf(nm) >= 0) return l.pmConfig;
+    list.push(nm);
+    return pmConfig({ customCategories: Object.assign({}, cur, { [k]: list }) }, cfg);
+  }
   // v20.8 统一默认分类解析（纯函数）：
   // kind = 'recharge'(记充值支出) | 'sale'(记销售/销售额收入) | 'income'(通用收入) | 'expense'(通用支出)
   function pmDefaultCategory(l, kind) {
     const d = (l && l.pmConfig && l.pmConfig.defaults) || {};
-    const cats = (l && l.categories) || {};
-    const listOf = arr => (Array.isArray(arr) ? arr.map(x => typeof x === 'string' ? x : ((x && x.name) || '')).filter(Boolean) : []);
     const pick = (want, list, fallback) => {
       if (want && (!list.length || list.indexOf(want) >= 0)) return want;
       if (fallback && (!list.length || list.indexOf(fallback) >= 0)) return fallback;
       return list[0] || fallback || '其他';
     };
-    if (kind === 'recharge') return pick(d.rechargeExpenseCategory || d.expenseCategory, listOf(cats.expense), '其他');
-    if (kind === 'sale') return pick(d.saleIncomeCategory || d.incomeCategory, listOf(cats.income), '兼职');
-    if (kind === 'income') return pick(d.incomeCategory, listOf(cats.income), '兼职');
-    return pick(d.expenseCategory, listOf(cats.expense), '其他');
+    if (kind === 'recharge') return pick(d.rechargeExpenseCategory || d.expenseCategory, pmCategoryOptions(l, 'expense'), '其他');
+    if (kind === 'sale') return pick(d.saleIncomeCategory || d.incomeCategory, pmCategoryOptions(l, 'income'), '兼职');
+    if (kind === 'income') return pick(d.incomeCategory, pmCategoryOptions(l, 'income'), '兼职');
+    return pick(d.expenseCategory, pmCategoryOptions(l, 'expense'), '其他');
   }
 
   async function pmConfig(patch, cfg) {
@@ -1109,6 +1224,15 @@
     // v20.8 defaults 按键深合并：避免只改某个默认分类时把 platform/incomeCategory 等其他默认项清空
     if (patch && patch.defaults) next.defaults = Object.assign({}, (l.pmConfig && l.pmConfig.defaults) || {}, patch.defaults);
     next.defaults = Object.assign({}, defaultPMConfig().defaults, next.defaults || {});
+    // v21.9 自定义分类按键深合并：避免只更新支出/收入一侧时冲掉另一侧
+    if (patch && patch.customCategories) {
+      const prev = (l.pmConfig && l.pmConfig.customCategories) || {};
+      const d = defaultPMConfig().customCategories;
+      next.customCategories = {
+        expense: Array.isArray(patch.customCategories.expense || prev.expense) ? (patch.customCategories.expense || prev.expense).slice() : d.expense.slice(),
+        income: Array.isArray(patch.customCategories.income || prev.income) ? (patch.customCategories.income || prev.income).slice() : d.income.slice()
+      };
+    }
     l.pmConfig = next;
     await saveLedger(l, cfg); await markPending(cfg);
     return l.pmConfig;
@@ -1359,7 +1483,18 @@
     const effProj = input.projectId || link0.projectId || '';
     const ts = nowISO(), date = input.date || rch.date;
     const oldAcc = (l.prepaid || []).find(a => a.id === rch.accountId && !a.deleted);
-    if (oldAcc) { oldAcc.balance = (oldAcc.balance || 0) - (rch.amount || 0); oldAcc.updatedAt = ts; oldAcc.updatedBy = cfg.deviceId; }
+    // v21.8 修复：编辑充值也要做防倒挂校验（原来只有作废校验），
+    // 否则充值 1000 已消耗 800 后改成 100 会把余额打成负数，导致之后所有作废都被拒绝。
+    if (oldAcc) {
+      const oldAmt = (rch.amount || 0) + (rch.fee || 0);
+      const balBefore = pmBalanceOf(l, oldAcc.id);
+      const after = oldAcc.id === newAcc.id ? balBefore - oldAmt + amount + fee : balBefore - oldAmt;
+      if (after < 0) {
+        throw new Error('无法修改：平台「' + (oldAcc.platform || '') + '」本笔充值已有 ' +
+          ((oldAmt - Math.max(0, balBefore)) / 100).toFixed(2) + ' 元被消耗/支出，改小金额或更换平台会导致余额倒挂');
+      }
+      oldAcc.balance = (oldAcc.balance || 0) - (rch.amount || 0); oldAcc.updatedAt = ts; oldAcc.updatedBy = cfg.deviceId;
+    }
     newAcc.balance = (newAcc.balance || 0) + amount; newAcc.updatedAt = ts; newAcc.updatedBy = cfg.deviceId;
     const txn = (l.prepaid || []).find(t => !t.deleted && t.kind === 'txn' && (t.id === rch.txnId || t.sourceId === id));
     if (txn) {
@@ -2463,7 +2598,8 @@
     if (locked && moneyChanged) throw new Error('该批次已被出库/销售消耗，数量与金额锁定（避免库存错乱）。如需整张调整，可先点「作废」（可连同关联出库一起作废）后重新录入');
     const prevSnap = Object.assign({}, p);
     const freight = patch.freight != null ? fen(patch.freight) : p.freight;
-    const inCost = wantTotal + (l.pmConfig && l.pmConfig.freightInCost !== false ? freight : 0);
+    // v21.8 修复：与 pmPurchaseIn 使用同一运费入成本条件，避免关闭后编辑重建 unitCost 扭曲库存成本
+    const inCost = wantTotal + (cfg.pmFreightInCost !== false && l.pmConfig && l.pmConfig.freightInCost !== false ? freight : 0);
     const unitCost = wantQty > 0 ? Math.round(inCost / wantQty) : 0;
     Object.assign(p, {
       qty: wantQty, total: wantTotal, freight, unitCost,
@@ -2474,21 +2610,31 @@
     if (!locked && batches.length) {
       const ts = nowISO();
       batches.forEach(b => { b.inQty = wantQty; b.remainQty = wantQty; b.unitCost = unitCost; b.inDate = p.date; b.updatedAt = ts; b.updatedBy = cfg.deviceId; });
-      // 先按改前快照/ID 定位原流水，再写入新日期与新金额（修复原来先改 p.total 再按新金额找旧流水找不到的 bug）
+      // 先按改前快照/ID 定位原流水，再写入新金额（修复原来先改 p.total 再按新金额找旧流水找不到的 bug）
       const recs = findPurchaseRecordsIn(l, prevSnap);
       if (!recs.length) recs.push(...findPurchaseRecordsIn(l, p));
       const uniq = [...new Set(recs.map(r => r.id))].map(rid => recs.find(r => r.id === rid));
       uniq.forEach(rec => {
-        rec.amount = wantTotal; rec.date = p.date; rec.sourceId = p.id; rec.sourceType = 'purchase'; rec.flowKind = 'purchase';
+        rec.amount = wantTotal; rec.sourceId = p.id; rec.sourceType = 'purchase'; rec.flowKind = 'purchase';
         rec.updatedAt = ts; rec.updatedBy = cfg.deviceId;
       });
       // 同步平台余额扣款流水与平台余额（公式自动重算）
       const txns = findPurchaseTxnsIn(l, prevSnap);
-      txns.forEach(t => { t.amount = wantTotal; t.date = p.date; t.sourceId = p.id; t.purchaseId = p.id; t.updatedAt = ts; t.updatedBy = cfg.deviceId; });
+      txns.forEach(t => { t.amount = wantTotal; t.sourceId = p.id; t.purchaseId = p.id; t.updatedAt = ts; t.updatedBy = cfg.deviceId; });
       if (txns.length && p.accountId) {
         const acc = (l.prepaid || []).find(a => a.id === p.accountId && !a.deleted);
         if (acc) { acc.balance = pmBalanceOf(l, acc.id); acc.updatedAt = ts; acc.updatedBy = cfg.deviceId; }
       }
+    }
+    // v21.8 修复：批次已锁定（已被出库/销售）时仍允许改日期，日期变化必须同步到账本流水与平台扣款流水
+    if (p.date !== prevSnap.date) {
+      const ts = nowISO();
+      const recs = findPurchaseRecordsIn(l, prevSnap);
+      if (!recs.length) recs.push(...findPurchaseRecordsIn(l, p));
+      [...new Set(recs.map(r => r.id))].map(rid => recs.find(r => r.id === rid)).forEach(rec => {
+        rec.date = p.date; rec.updatedAt = ts; rec.updatedBy = cfg.deviceId;
+      });
+      findPurchaseTxnsIn(l, prevSnap).forEach(t => { t.date = p.date; t.updatedAt = ts; t.updatedBy = cfg.deviceId; });
     }
     await saveLedger(l, cfg); await markPending(cfg);
     return { ok: true };
@@ -2732,22 +2878,152 @@
   // 摊还计算委托给纯函数 amort.js（window.Amort）；store 只负责持久化与账本明细联动。
   function _amort() { return global.Amort || (typeof Amort !== 'undefined' ? Amort : null); }
 
+  // v22.0 计算某笔分期贷款的当前月供（元）：按日期利率段/暂停事件优先，否则按利率历史表
+  function loanMonthlyPaymentYuan(l, loan) {
+    const A = _amort();
+    if (!A || !loan) return 0;
+    const loanY = Object.assign({}, loan, { principal: (Number(loan.principal) || 0) / 100, defaultMonthlyPayment: (Number(loan.defaultMonthlyPaymentFen) || 0) / 100 });
+    let rows = [];
+    try {
+      if (Array.isArray(loan.rateSegments) && loan.rateSegments.length) {
+        rows = A.previewLoan(loanY, loan.rateSegments, loan.suspendEvents || [], {}).rows;
+      } else {
+        const hist = (l.rateHistories || []).filter(r => !r.deleted && r.loanId === loan.id);
+        const ovs = (l.installmentOverrides || []).filter(o => !o.deleted && o.loanId === loan.id);
+        rows = A.buildSchedule(loanY, hist, ovs, { rebase: loan.rebase });
+      }
+    } catch (e) { rows = []; }
+    const next = rows.find(r => r.status !== 'paid' && !r.suspend) || rows.find(r => r.status !== 'paid') || rows[0];
+    return next ? Math.round((Number(next.payment) || 0) * 100) / 100 : 0;
+  }
+
+  // v22.0 分期贷款 → 存钱计划每月固定支出联动（loanId 精确绑定；用户手填金额优先）
+  function syncLoanFixedExpense(l, loan, opts) {
+    const o = opts || {};
+    if (!loan || loan.deleted) return false;
+    const plan = Object.assign(defaultSavingsPlan(), l.savingsPlan || {});
+    const list = normFixedExpenses(plan.fixedExpenses).slice();
+    const pay = loanMonthlyPaymentYuan(l, loan);
+    const name = `${(loan.type || '贷款')}·${loan.name}（月供）`;
+    const idx = list.findIndex(x => x.loanId === loan.id);
+    if (idx >= 0) {
+      const cur = list[idx];
+      if (cur.manualAmount) {
+        if (cur.name !== name) { cur.name = name; l.savingsPlan = Object.assign(plan, { fixedExpenses: list, updatedAt: nowISO() }); return true; }
+        return false;
+      }
+      if (!o.keepAmount && (cur.amount !== pay || cur.name !== name)) {
+        cur.amount = pay; cur.name = name; cur.category = '分期还款';
+        l.savingsPlan = Object.assign(plan, { fixedExpenses: list, updatedAt: nowISO() });
+        return true;
+      }
+      return false;
+    }
+    // 保护用户已手工添加的同名/包含贷款名的固定支出：不重复插入、不覆盖手填数据
+    const dup = list.find(x => !x.loanId && (x.name === name || (loan.name && x.name.indexOf(loan.name) >= 0)));
+    if (dup) return false;
+    if (!(pay > 0)) return false;
+    list.push({ id: 'fxloan_' + loan.id, loanId: loan.id, name, amount: pay, category: '分期还款' });
+    l.savingsPlan = Object.assign(plan, { fixedExpenses: list, updatedAt: nowISO() });
+    return true;
+  }
+
+  // v22.0 启动时幂等补齐：所有未删除分期的按日期利率段与每月固定支出（不覆盖手填金额/已录数据）
+  async function syncAllLoanFixedExpenses(cfg) {
+    const l = await getLedger();
+    let changed = false;
+    (l.installments || []).filter(x => !x.deleted).forEach(loan => {
+      if (!Array.isArray(loan.rateSegments) || !loan.rateSegments.length) {
+        loan.rateSegments = rateHistoriesToSegments(l, loan);
+        changed = true;
+      }
+      if (loan.includeInSavingsPlan !== false && syncLoanFixedExpense(l, loan)) changed = true;
+    });
+    if (changed) { await saveLedger(l, cfg); await markPending(cfg); }
+    return changed;
+  }
+
+  // v22.0 规范化按生效日期利率段 / 暂停还款事件（惰性字段，历史贷款为空数组不影响原口径）
+  function normRateSegments(arr) {
+    if (!Array.isArray(arr)) return [];
+    return arr.filter(s => s && (s.effectiveDate || s.startPeriod != null) && (s.effectiveDate ? /^\d{4}-\d{2}-\d{2}$/.test(String(s.effectiveDate)) : true))
+      .map(s => {
+        const sp = Number(s.startPeriod) >= 1 ? Math.round(Number(s.startPeriod)) : null;
+        const eff = s.effectiveDate ? String(s.effectiveDate) : '';
+        const o = { effectiveDate: eff, annualRate: Number(s.annualRate) || 0,
+          monthlyPayment: Number(s.monthlyPayment) > 0 ? Math.round(Number(s.monthlyPayment) * 100) / 100 : 0,
+          note: String(s.note || '').trim() };
+        if (sp != null) o.startPeriod = sp;
+        if (s.endPeriod != null && s.endPeriod !== '' && isFinite(Number(s.endPeriod)) && Number(s.endPeriod) >= 1) {
+          o.endPeriod = Math.max(sp || 1, Math.round(Number(s.endPeriod)));
+        }
+        return o;
+      })
+      .sort((a, b) => (a.startPeriod || 0) - (b.startPeriod || 0) || a.effectiveDate.localeCompare(b.effectiveDate));
+  }
+  function normSuspendEvents(arr) {
+    if (!Array.isArray(arr)) return [];
+    return arr.filter(e => e && Number(e.startPeriod) >= 1)
+      .map(e => ({
+        type: 'SUSPEND',
+        startPeriod: Math.max(1, Math.round(Number(e.startPeriod) || 1)),
+        endPeriod: Math.max(Math.round(Number(e.startPeriod) || 1), Math.round(Number(e.endPeriod != null ? e.endPeriod : e.startPeriod) || 1)),
+        fixedAmount: Number(e.fixedAmount != null ? e.fixedAmount : 0.01),
+        ratePolicy: ['FREEZE', 'ACCRUE', 'ARREARS'].indexOf(e.ratePolicy) >= 0 ? e.ratePolicy : 'FREEZE',
+        note: String(e.note || '').trim()
+      }));
+  }
+  function rateHistoriesToSegments(l, loan) {
+    const A = _amort();
+    if (!A) return [];
+    return (l.rateHistories || []).filter(r => !r.deleted && r.loanId === loan.id)
+      .sort((a, b) => Number(a.startPeriod) - Number(b.startPeriod))
+      .map(r => {
+        const sp = Math.max(1, Number(r.startPeriod) || 1);
+        const o = { effectiveDate: A.addMonths(loan.startDate || nowISO().slice(0, 10), sp - 1), startPeriod: sp,
+          annualRate: Number(r.annualRate) || 0,
+          monthlyPayment: Number(r.monthlyPayment) > 0 ? Math.round(Number(r.monthlyPayment) * 100) / 100 : 0, note: r.note || '' };
+        if (r.endPeriod != null && r.endPeriod !== '' && Number(r.endPeriod) >= 1) o.endPeriod = Math.max(sp, Math.round(Number(r.endPeriod)));
+        return o;
+      });
+  }
+
   // —— 贷款台账 CRUD ——
   async function addInstallment(input, cfg) {
     const l = await getLedger();
     const principalFen = fen(input.principal);
+    const startDate = input.startDate || nowISO().slice(0, 10);
     const ent = Object.assign(baseEntity(input, cfg), {
       name: (input.name || '未命名贷款').trim(),
       type: input.type || '房贷',
       principal: principalFen,                          // 元→分
-      startDate: input.startDate || nowISO().slice(0, 10),
+      startDate: startDate,
       periods: Math.max(1, Math.round(Number(input.periods) || 1)),
       method: input.method === 'equal_principal' ? 'equal_principal' : 'equal_payment',
       policy: input.policy === 'B' ? 'B' : 'A',
       rebase: input.rebase === 'keep_payment' ? 'keep_payment' : 'keep_term',
       liabilityAccountId: input.liabilityAccountId || '',
       payAccountId: input.payAccountId || '',
-      note: (input.note || '').trim()
+      note: (input.note || '').trim(),
+      // v22.0 扩展字段（元→分，全部惰性，老数据无此字段按 0 处理）
+      totalPriceFen: fen(input.totalPrice != null && input.totalPrice !== '' ? input.totalPrice : (principalFen / 100 + (Number(input.downPayment) || 0))),
+      downPaymentFen: fen(input.downPayment),
+      paidPrincipalFen: fen(input.paidPrincipal),
+      paidInterestFen: fen(input.paidInterest),
+      paidPeriods: Math.max(0, Math.round(Number(input.paidPeriods) || 0)),
+      dayCountBasis: Number(input.dayCountBasis) === 365 ? 365 : 360,
+      includeInSavingsPlan: input.includeInSavingsPlan !== false,
+      rateSegments: normRateSegments(input.rateSegments),
+      suspendEvents: normSuspendEvents(input.suspendEvents),
+      lastBillPrincipalFen: fen(input.lastBillPrincipal),
+      lastBillInterestFen: fen(input.lastBillInterest),
+      lastBillPeriod: Math.max(0, Math.round(Number(input.lastBillPeriod) || 0)),
+      defaultMonthlyPaymentFen: fen(input.defaultMonthlyPayment), // v22.4 默认月供成本（元→分）
+      // v24.0 多模式记账：消费分期 / 现金借款、手续费录入方式与首期还款日
+      loanKind: input.loanKind === 'borrow' ? 'borrow' : 'consumption',
+      feeMode: input.feeMode || 'rate',
+      feeValueFen: fen(input.feeValue),
+      firstDueDate: input.firstDueDate || ''
     });
     // v20.1 负债联动：贷款必定对应一个负债科目（余额=本金），随每期本金自动冲减。
     // 用户指定且该负债仍存在 → 直接以它承载本贷款（余额重置为本金）；
@@ -2768,6 +3044,7 @@
       ent.liabilityAccountId = liab.id;
     }
     l.installments.push(ent);
+    if (ent.includeInSavingsPlan !== false) syncLoanFixedExpense(l, ent);
     await saveLedger(l, cfg); await markPending(cfg);
     return ent;
   }
@@ -2802,7 +3079,23 @@
     if (i < 0) throw new Error('贷款不存在');
     const merged = Object.assign({}, l.installments[i], patch, { id, createdAt: l.installments[i].createdAt, updatedAt: nowISO(), updatedBy: cfg.deviceId });
     if (patch.principal !== undefined) merged.principal = fen(patch.principal);
+    // v22.0 用户手填的金额字段（元→分）原样覆盖，自动值仅作辅助、绝不覆盖手填
+    ['totalPrice', 'downPayment', 'paidPrincipal', 'paidInterest', 'lastBillPrincipal', 'lastBillInterest', 'defaultMonthlyPayment'].forEach(k => {
+      if (patch[k] !== undefined) merged[k + 'Fen'] = fen(patch[k]);
+    });
+    if (patch.paidPeriods !== undefined) merged.paidPeriods = Math.max(0, Math.round(Number(patch.paidPeriods) || 0));
+    if (patch.lastBillPeriod !== undefined) merged.lastBillPeriod = Math.max(0, Math.round(Number(patch.lastBillPeriod) || 0));
+    if (patch.dayCountBasis !== undefined) merged.dayCountBasis = Number(patch.dayCountBasis) === 365 ? 365 : 360;
+    if (patch.includeInSavingsPlan !== undefined) merged.includeInSavingsPlan = patch.includeInSavingsPlan !== false;
+    if (patch.rateSegments !== undefined) merged.rateSegments = normRateSegments(patch.rateSegments);
+    if (patch.suspendEvents !== undefined) merged.suspendEvents = normSuspendEvents(patch.suspendEvents);
     l.installments[i] = merged;
+    if (merged.includeInSavingsPlan !== false) syncLoanFixedExpense(l, merged);
+    else {
+      const plan = Object.assign(defaultSavingsPlan(), l.savingsPlan || {});
+      const list = normFixedExpenses(plan.fixedExpenses).filter(x => x.loanId !== id);
+      if (list.length !== (plan.fixedExpenses || []).length) l.savingsPlan = Object.assign(plan, { fixedExpenses: list, updatedAt: nowISO() });
+    }
     await saveLedger(l, cfg); await markPending(cfg);
     return merged;
   }
@@ -2887,6 +3180,15 @@
     } else {
       summary.keptRecords = pv.recordsCount;
     }
+    // v22.0 清理该分期自动计入的每月固定支出；用户手动改过金额的转为独立固定支出保留
+    const plan = Object.assign(defaultSavingsPlan(), l.savingsPlan || {});
+    const fx = normFixedExpenses(plan.fixedExpenses);
+    const fx2 = fx.map(x => {
+      if (x.loanId !== id) return x;
+      if (x.manualAmount) { const c = Object.assign({}, x); delete c.loanId; delete c.manualAmount; return c; }
+      return null;
+    }).filter(Boolean);
+    if (JSON.stringify(fx2) !== JSON.stringify(fx)) l.savingsPlan = Object.assign(plan, { fixedExpenses: fx2, updatedAt: now });
     await saveLedger(l, cfg); await markPending(cfg);
     return summary;
   }
@@ -2895,11 +3197,24 @@
     // 整笔替换该贷款的利率段（软删旧的，写新的）
     (l.rateHistories || []).filter(r => r.loanId === loanId).forEach(r => { r.deleted = true; r.updatedAt = nowISO(); r.updatedBy = cfg.deviceId; });
     segments.forEach(s => {
-      l.rateHistories.push(Object.assign(baseEntity({}, cfg), {
-        loanId, startPeriod: Math.max(1, Math.round(Number(s.startPeriod) || 1)),
-        annualRate: Number(s.annualRate) || 0, note: (s.note || '').trim()
-      }));
+      const sp = Math.max(1, Math.round(Number(s.startPeriod) || 1));
+      const rec = Object.assign(baseEntity({}, cfg), {
+        loanId, startPeriod: sp,
+        annualRate: Number(s.annualRate) || 0,
+        monthlyPayment: Number(s.monthlyPayment) > 0 ? Math.round(Number(s.monthlyPayment) * 100) / 100 : 0,
+        note: (s.note || '').trim()
+      });
+      if (s.endPeriod != null && s.endPeriod !== '' && isFinite(Number(s.endPeriod)) && Number(s.endPeriod) >= 1) {
+        rec.endPeriod = Math.max(sp, Math.round(Number(s.endPeriod)));
+      }
+      l.rateHistories.push(rec);
     });
+    // v22.0 同步按生效日期利率段并重算自动计入存钱计划的月供固定支出
+    const loan = (l.installments || []).find(x => x.id === loanId && !x.deleted);
+    if (loan) {
+      loan.rateSegments = rateHistoriesToSegments(l, loan);
+      if (loan.includeInSavingsPlan !== false) syncLoanFixedExpense(l, loan);
+    }
     await saveLedger(l, cfg); await markPending(cfg);
   }
   async function setInstallmentOverride(loanId, period, patch, cfg) {
@@ -2912,6 +3227,27 @@
     Object.assign(ov, patch, { updatedAt: nowISO(), updatedBy: cfg.deviceId });
     await saveLedger(l, cfg); await markPending(cfg);
     return ov;
+  }
+  // 清除某一期的手填覆盖（恢复自动计算），写墓碑跨设备同步
+  async function clearInstallmentOverride(loanId, period, cfg) {
+    const l = await getLedger();
+    const ov = (l.installmentOverrides || []).find(o => o.loanId === loanId && Number(o.period) === Number(period) && !o.deleted);
+    if (ov) { ov.deleted = true; ov.updatedAt = nowISO(); ov.updatedBy = cfg.deviceId; }
+    await saveLedger(l, cfg); await markPending(cfg);
+    return !!ov;
+  }
+  // 清除某期之后（不含该期）的全部手填覆盖，让后续各期按新的余额自动重算，写墓碑跨设备同步
+  async function clearInstallmentOverridesAfter(loanId, period, cfg) {
+    const l = await getLedger();
+    const after = Number(period);
+    let count = 0;
+    for (const ov of (l.installmentOverrides || [])) {
+      if (ov.loanId === loanId && !ov.deleted && Number(ov.period) > after) {
+        ov.deleted = true; ov.updatedAt = nowISO(); ov.updatedBy = cfg.deviceId; count++;
+      }
+    }
+    await saveLedger(l, cfg); await markPending(cfg);
+    return count;
   }
 
   // —— 账本参数（规格5.2 参数表）——惰性合并默认值，写 meta 走统一同步通道
@@ -3096,9 +3432,18 @@
     const l = await getLedger();
     const p = patch || {};
     const base = Object.assign(defaultSavingsPlan(), l.savingsPlan || {});
-    if (Array.isArray(p.fixedExpenses)) base.fixedExpenses = normFixedExpenses(p.fixedExpenses);
+    if (Array.isArray(p.fixedExpenses)) {
+      // v22.0 用户手动改动分期联动固定支出的金额 → 标记 manualAmount，后续以手填为准
+      const prev = normFixedExpenses(base.fixedExpenses);
+      const incoming = p.fixedExpenses.map(x => {
+        const old = prev.find(o => o.id === x.id);
+        if (old && old.loanId && Number(x.amount) !== Number(old.amount)) return Object.assign({}, x, { manualAmount: true });
+        return x;
+      });
+      base.fixedExpenses = normFixedExpenses(incoming);
+    }
     if ('createdAt' in p) base.createdAt = String(p.createdAt || '');
-    l.savingsPlan = Object.assign(base, p, { fixedExpenses: base.fixedExpenses });
+    l.savingsPlan = Object.assign(base, p, { fixedExpenses: base.fixedExpenses, updatedAt: nowISO() });
     if (!l.savingsPlan.createdAt) {
       const d = new Date();
       l.savingsPlan.createdAt = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
@@ -3111,12 +3456,18 @@
   function normFixedExpenses(list) {
     const r2 = x => Math.round(((Number(x) || 0) + Number.EPSILON) * 100) / 100;
     if (!Array.isArray(list)) return [];
-    return list.map((x, i) => ({
-      id: String((x && x.id) || ('fx' + Date.now().toString(36) + i)),
-      name: String((x && x.name) || '').trim() || '未命名固定支出',
-      amount: r2(Math.max(0, Number(x && x.amount) || 0)),
-      category: String((x && x.category) || '').trim()
-    })).filter(x => x.amount > 0);
+    return list.map((x, i) => {
+      const o = {
+        id: String((x && x.id) || ('fx' + Date.now().toString(36) + i)),
+        name: String((x && x.name) || '').trim() || '未命名固定支出',
+        amount: r2(Math.max(0, Number(x && x.amount) || 0)),
+        category: String((x && x.category) || '').trim()
+      };
+      // v22.0 分期贷款自动联动标记：loanId 精确绑定，manualAmount 表示用户手动改过金额（以手填为准）
+      if (x && x.loanId) o.loanId = String(x.loanId);
+      if (x && x.manualAmount) o.manualAmount = true;
+      return o;
+    }).filter(x => x.amount > 0);
   }
 
   // 固定支出项 → 某月分类实际支出匹配（优先指定分类，其次同名分类，最后关键词；每个分类只认领一次）
@@ -3146,7 +3497,7 @@
     const mode = plan.mode === 'percent' ? 'percent' : 'amount';
     const emergencyMonths = clamp(Math.round(Number(plan.emergencyMonths) || 3), 1, 12);
     const recs = ((l && l.records) || []).filter(r => !r.deleted);
-    const eff = r => (r.noCharge ? 0 : (r.amount || 0)) / 100; // records 金额单位为分，noCharge 留痕不计
+    const eff = r => recEffFen(r) / 100; // records 金额单位为分，noCharge 留痕不计
     const yuan = x => '¥' + r2(x).toFixed(2).replace(/\.00$/, '');
 
     // —— 月薪基数（v21.3：存款计划直接调用已保存的薪资记录实发月均）——
@@ -3261,6 +3612,11 @@
         if (r.type === 'income') mInc[mk] = (mInc[mk] || 0) + eff(r);
         else if (r.type === 'expense') mExp[mk] = (mExp[mk] || 0) + eff(r);
       });
+      // v21.8：月度实际收入同样纳入薪资记录实发（替代同月账本工资类收入，防重复）
+      months.forEach(mk => {
+        const si = salaryMonthIncome(l, mk);
+        if (si.hasSalary) mInc[mk] = r2((mInc[mk] || 0) + si.salNet - si.ledgerWage);
+      });
       const n = new Set([...Object.keys(mInc), ...Object.keys(mExp)].filter(k => mInc[k] > 0 || mExp[k] > 0)).size || 1;
       actualIncome = r2(Object.values(mInc).reduce((s, x) => s + x, 0) / n);
       actualExpense = r2(Object.values(mExp).reduce((s, x) => s + x, 0) / n);
@@ -3357,14 +3713,27 @@
     };
   }
 
-  // v21.2 每月记录：按自然月汇总账本真实收入/支出，自动套用存钱计划目标与固定支出（不改历史数据）
+  // v21.8 薪资记录纳入月度收入（不写账本流水、不破坏已录入数据）：
+  // 某月有薪资记录时，用其「实发」替代该月账本里的工资类收入（分类含工资/薪资/薪酬），
+  // 其余账本收入（兼职/奖金等）照常相加；无薪资记录的月份完全沿用账本原口径。
+  const SALARY_WAGE_RE = /工资|薪资|薪酬/;
+  function salaryMonthIncome(l, mk) {
+    const r2 = x => Math.round(((Number(x) || 0) + Number.EPSILON) * 100) / 100;
+    const sRecs = ((l && l.salaryRecords) || []).filter(r => !r.deleted && String(r.month || '') === mk);
+    const salNet = r2(sRecs.reduce((s, r) => s + (salarySummary(r).net || 0), 0));
+    const wageFen = ((l && l.records) || []).filter(r => !r.deleted && r.type === 'income' &&
+      (r.date || '').slice(0, 7) === mk && SALARY_WAGE_RE.test(r.category || ''))
+      .reduce((s, r) => s + recEffFen(r), 0);
+    return { hasSalary: sRecs.length > 0, salaryCount: sRecs.length, salNet, ledgerWage: r2(wageFen / 100) };
+  }
+  // v21.2 每月记录：按自然月汇总账本真实收入/支出 + 薪资记录实发，自动套用存钱计划目标与固定支出（不改历史数据）
   function savingsMonthlyRecords(l, planInput, opts) {
     const o = opts || {};
     const r2 = x => Math.round(((Number(x) || 0) + Number.EPSILON) * 100) / 100;
     const plan = Object.assign(defaultSavingsPlan(), (l && l.savingsPlan) || {}, planInput || {});
     const fixed = normFixedExpenses(plan.fixedExpenses);
     const recs = ((l && l.records) || []).filter(r => !r.deleted);
-    const eff = r => (r.noCharge ? 0 : (r.amount || 0)) / 100;
+    const eff = r => recEffFen(r) / 100;
     const buckets = {};
     recs.forEach(r => {
       const mk = (r.date || '').slice(0, 7);
@@ -3378,15 +3747,21 @@
     // 默认汇总全部有记录的月份（便于回溯历史各月超支/合理）；仅显式 sinceCreate 时从创建月算起
     const startMk = o.sinceCreate ? String(plan.createdAt || '').slice(0, 7) : '';
     const target = r2(o.monthlySave);
-    let keys = Object.keys(buckets).filter(k => (!startMk || k >= startMk) && (!o.upTo || k <= o.upTo)).sort();
+    // v21.8：把只记了薪资、账本暂无流水的月份也纳入月度列表（收入=薪资实发）
+    const salaryMonths = ((l && l.salaryRecords) || []).filter(r => !r.deleted).map(r => String(r.month || '').slice(0, 7));
+    let keys = Array.from(new Set([...Object.keys(buckets), ...salaryMonths]))
+      .filter(k => /^\d{4}-\d{2}$/.test(k) && (!startMk || k >= startMk) && (!o.upTo || k <= o.upTo)).sort();
     if (o.limit) keys = keys.slice(-o.limit);
     const fixedBudgetByCat = {};
     fixed.forEach(fx => { if (fx.category) fixedBudgetByCat[fx.category] = (fixedBudgetByCat[fx.category] || 0) + fx.amount; });
     return keys.reverse().map(mk => {
-      const b = buckets[mk];
-      const inc = r2(b.income), exp = r2(b.expense), net = r2(inc - exp);
+      const b = buckets[mk] || { income: 0, expense: 0, byCat: {}, count: 0 };
+      const inc = r2(b.income), exp = r2(b.expense);
+      const si = salaryMonthIncome(l, mk);
+      const otherIncome = r2(b.income - si.ledgerWage);
+      const adjIncome = si.hasSalary ? r2(otherIncome + si.salNet) : inc;
       const cats = Object.entries(b.byCat).map(([name, amount]) => ({ name, amount: r2(amount) })).sort((a, b2) => b2.amount - a.amount);
-      const reason = expenseReasonableness(cats, { income: Math.round(inc * 100), expense: Math.round(exp * 100) });
+      const reason = expenseReasonableness(cats, { income: Math.round(adjIncome * 100), expense: Math.round(exp * 100) });
       const used = new Set();
       const fixedItems = fixed.map(fx => {
         const actual = matchFixedActual(fx, b.byCat, used);
@@ -3404,15 +3779,17 @@
         return { name: c.name, amount: c.amount, pct: exp > 0 ? r2(c.amount / exp * 100) : 0, cap, status,
           group: g ? g.name : '其他 / 未归类' };
       });
-      const status = !target ? 'no_target' : net >= target ? 'ontrack' : net >= target * 0.9 ? 'close' : 'behind';
+      const adjNet = r2(adjIncome - exp);
+      const adjStatus = !target ? 'no_target' : adjNet >= target ? 'ontrack' : adjNet >= target * 0.9 ? 'close' : 'behind';
       return {
-        month: mk, income: inc, expense: exp, net, actualSave: net, targetSave: target,
-        achieved: target > 0 && net >= target,
-        achievePct: target > 0 ? r2(net / target * 100) : 0,
-        status, categories: cats, fixedItems, catChecks,
+        month: mk, income: adjIncome, expense: exp, net: adjNet, actualSave: adjNet, targetSave: target,
+        salaryIncome: si.hasSalary ? si.salNet : 0, ledgerWageReplaced: si.hasSalary ? si.ledgerWage : 0,
+        achieved: target > 0 && adjNet >= target,
+        achievePct: target > 0 ? r2(adjNet / target * 100) : 0,
+        status: adjStatus, categories: cats, fixedItems, catChecks,
         overCats: catChecks.filter(c => c.status === 'over'),
         okCats: catChecks.filter(c => c.status === 'ok'),
-        reason, count: b.count
+        reason, count: b.count + si.salaryCount, ledgerCount: b.count
       };
     });
   }
@@ -3462,6 +3839,10 @@
       notes.push(`${o.month} 实际收入 ${yuan(inc)}、支出 ${yuan(exp)}、结余 ${yuan(net)}，合计超支/缺口 ${yuan(overTotal)}。` +
         (worst ? `主要超出：${worst}，建议优先核对并压降。` : '建议核对下方各项。'));
     } else notes.push(`${o.month} 实际收入 ${yuan(inc)}、支出 ${yuan(exp)}、结余 ${yuan(net)}，各项均在计划额度内，支出结构合理。`);
+    if (rec && rec.salaryIncome > 0) {
+      notes.push(`本月薪资 ${yuan(rec.salaryIncome)} 已按「💼 薪资」记录计入收入（账本不新增流水）` +
+        (rec.ledgerWageReplaced > 0 ? `，同月账本工资类收入 ${yuan(rec.ledgerWageReplaced)} 已由薪资记录替代以防重复` : '') + '。');
+    }
     return { month: o.month || '', income: inc, expense: exp, net, hasData: !!(rec && rec.count),
       fixedItems, planItems, catChecks, overItems, okItems, overTotal, spendOver, saveShort, notes, reason: rec ? rec.reason : null };
   }
@@ -3567,7 +3948,7 @@
     if (!loan) return null;
     const A = _amort();
     if (!A) throw new Error('摊还引擎未加载（amort.js）');
-    const loanY = Object.assign({}, loan, { principal: (loan.principal || 0) / 100 }); // 分→元
+    const loanY = Object.assign({}, loan, { principal: (loan.principal || 0) / 100, defaultMonthlyPayment: (Number(loan.defaultMonthlyPaymentFen) || 0) / 100 }); // 分→元
     const hist = (l.rateHistories || []).filter(r => !r.deleted);
     const ovs = (l.installmentOverrides || []).filter(o => !o.deleted);
     const rows = A.buildSchedule(loanY, hist, ovs, { rebase: loan.rebase });
@@ -3593,7 +3974,7 @@
     const loan = (l.installments || []).find(x => x.id === loanId && !x.deleted);
     if (!loan) return null;
     const A = _amort();
-    const loanY = Object.assign({}, loan, { principal: (loan.principal || 0) / 100 });
+    const loanY = Object.assign({}, loan, { principal: (loan.principal || 0) / 100, defaultMonthlyPayment: (Number(loan.defaultMonthlyPaymentFen) || 0) / 100 });
     const hist = (l.rateHistories || []).filter(r => !r.deleted);
     const ovs = (l.installmentOverrides || []).filter(o => !o.deleted);
     return A.computePolicyB(loanY, hist, ovs, theoryRate, visiblePeriods);
@@ -3606,7 +3987,7 @@
     const loan = (l.installments || []).find(x => x.id === loanId && !x.deleted);
     if (!loan || !global.Amort) return { added: 0, skipped: 0 };
     const A = global.Amort;
-    const loanY = Object.assign({}, loan, { principal: (loan.principal || 0) / 100 });
+    const loanY = Object.assign({}, loan, { principal: (loan.principal || 0) / 100, defaultMonthlyPayment: (Number(loan.defaultMonthlyPaymentFen) || 0) / 100 });
     const hist = (l.rateHistories || []).filter(r => !r.deleted);
     const ovs = (l.installmentOverrides || []).filter(o => !o.deleted);
     const rows = A.buildSchedule(loanY, hist, ovs, { rebase: loan.rebase });
@@ -3653,7 +4034,7 @@
     const loan = (l.installments || []).find(x => x.id === loanId && !x.deleted);
     if (!loan || !global.Amort) return [];
     const A = global.Amort;
-    const loanY = Object.assign({}, loan, { principal: (loan.principal || 0) / 100 });
+    const loanY = Object.assign({}, loan, { principal: (loan.principal || 0) / 100, defaultMonthlyPayment: (Number(loan.defaultMonthlyPaymentFen) || 0) / 100 });
     const hist = (l.rateHistories || []).filter(r => !r.deleted);
     const ovs = (l.installmentOverrides || []).filter(o => !o.deleted);
     // 由 records 反推复式分录：每期两条——
@@ -3784,8 +4165,36 @@
       if (part.p2pSource && typeof part.p2pSource === 'object') local.p2pSource = part.p2pSource;
       if (part.goldPrice && typeof part.goldPrice === 'object') local.goldPrice = part.goldPrice;
       if (part.pmSeeded === true) local.pmSeeded = true;  // v11.0 预设项目播种标记
-      if (part.pmConfig && typeof part.pmConfig === 'object') local.pmConfig = Object.assign(defaultPMConfig(), local.pmConfig || {}, part.pmConfig);
+      // v21.9 修复：pmConfig.defaults 原为整块替换，云端/旧设备若无 rechargeExpenseCategory 等键，
+      // 会把本机刚设的支出默认分类整块抹掉、退回「兼职/其他」。改为按键深合并（远端有值才覆盖），
+      // 自定义分类候选取并集，保证任一设备新增的自定义分类都不丢、支出默认不再被冲回。
+      if (part.pmConfig && typeof part.pmConfig === 'object') {
+        const lp = local.pmConfig || defaultPMConfig();
+        const rp = part.pmConfig;
+        const merged = Object.assign(defaultPMConfig(), lp, rp);
+        merged.defaults = Object.assign({}, lp.defaults || {}, rp.defaults || {});
+        const lcc = lp.customCategories || {}, rcc = rp.customCategories || {};
+        merged.customCategories = {
+          expense: [...new Set([...(Array.isArray(lcc.expense) ? lcc.expense : []), ...(Array.isArray(rcc.expense) ? rcc.expense : [])])],
+          income: [...new Set([...(Array.isArray(lcc.income) ? lcc.income : []), ...(Array.isArray(rcc.income) ? rcc.income : [])])]
+        };
+        local.pmConfig = merged;
+      }
       if (part.installParams && typeof part.installParams === 'object') local.installParams = Object.assign(defaultInstallParams(), local.installParams || {}, part.installParams);
+      // v21.8 修复：savingsPlan 登记在 DATA_LAYOUT.meta 却从未合并，导致新设备拉不到存钱计划，
+      // 反而用默认计划覆盖云端。按 updatedAt/createdAt 时间戳裁决：本地空取远端，谁新听谁。
+      if (part.savingsPlan && typeof part.savingsPlan === 'object') {
+        const lp = Object.assign(defaultSavingsPlan(), local.savingsPlan || {});
+        const rp = part.savingsPlan;
+        const lt = Date.parse(lp.updatedAt || lp.createdAt || '') || 0;
+        const rt = Date.parse(rp.updatedAt || rp.createdAt || '') || 0;
+        const localEmpty = !lp.createdAt && !lp.annualTarget && !lp.savePercent && !lp.monthlyIncome && !(lp.fixedExpenses || []).length;
+        // 远端是空默认计划时不写入本地，避免无意义的 applied=true / 推送
+        const remoteHasPlan = !!(rp.createdAt || rp.updatedAt || rp.annualTarget || rp.savePercent || rp.monthlyIncome || (rp.fixedExpenses || []).length);
+        if (remoteHasPlan && (localEmpty || rt > lt || (rt === lt && lt === 0 && !!rp.createdAt))) {
+          local.savingsPlan = Object.assign({}, lp, rp);
+        }
+      }
       const applied = JSON.stringify(META_FIELDS.map(k => local[k])) !== before;
       return { applied };
     }
@@ -4001,7 +4410,8 @@
   async function exportCSV() {
     const l = await getLedger();
     const accName = new Map((l.accounts || []).map(a => [a.id, a.name]));
-    const live = (l.records || []).filter(r => !r.deleted)
+    // v24.0 成本子账单不单独进 CSV（由父账单的摊销期数推导），避免重复计费
+    const live = (l.records || []).filter(r => !r.deleted && !r.isAmortCost)
       .slice().sort((a, b) => String(a.date).localeCompare(String(b.date)));
     const lines = [CSV_COLS.join(',')];
     live.forEach(r => {
@@ -4144,7 +4554,9 @@
     // 让同步层用"较新者胜"规则把删除传播到远端，实现真正的跨设备清空。
     const l = await getLedger();
     const ts = nowISO();
-    ['records', 'accounts', 'liabilities', 'loans', 'goldTrades'].concat(PM_KEYS).forEach(k => {
+    // v21.8 修复：改用 DATA_LAYOUT.arrays 单一注册表，确保分期、利率历史、薪资与模板等
+    // 后续新增模块同样被打墓碑，不会被同步从云端复活（原来漏了 5 类数组）。
+    DATA_LAYOUT.arrays.forEach(k => {
       (l[k] || []).forEach(x => {
         if (!x.deleted) { x.deleted = true; x.updatedAt = ts; x.updatedBy = cfg.deviceId; }
       });
@@ -4167,7 +4579,7 @@
   async function resetLedgerLocalOnly(cfg) {
     const l = await getLedger();
     const ts = nowISO();
-    ['records', 'accounts', 'liabilities', 'loans', 'goldTrades'].concat(PM_KEYS).forEach(k => {
+    DATA_LAYOUT.arrays.forEach(k => {
       l[k] = []; // 物理删除：彻底的本地清空，不留任何会推送到云端的删除标记
     });
     l.goldPrice = null; l.pmConfig = defaultPMConfig(); l.budgets = {}; l.conflicts = []; l.updatedAt = ts;
@@ -4326,7 +4738,7 @@
     getBooks, saveBooks, getBook, newBook, addBook, updateBook, deleteBook, getActiveBook, switchBook, hasAnyBook,
     exportRegistry, mergeRegistry, emptySync, getTombstones,
     setBookPassword, getBookPassword, hasBookPassword,
-    addRecord, updateRecord, deleteRecord,
+    addRecord, updateRecord, deleteRecord, buildAmortChildren, recEffFen,
     addAccount, updateAccount, deleteAccount,
     addLoan, updateLoan, settleLoan, deleteLoan,
     addGoldTrade, updateGoldTrade, deleteGoldTrade, setGoldPrice,
@@ -4335,7 +4747,7 @@
     exportJSON, importJSON, exportCSV, importCSV, exportConfigJSON, importConfigJSON, resetLedger, resetLedgerLocalOnly, resumeBookSync, requestPersistence,
     // v9.0 项目管理
     defaultPMConfig, PM_KEYS, PROJECT_TYPES, PRESET_PROJECTS, freshPresetProjects, ALL_PM_FEATURES,
-    pmUpsert, pmRemove, pmGet, pmConfig, pmDefaultCategory,
+    pmUpsert, pmRemove, pmGet, pmConfig, pmDefaultCategory, pmCategoryOptions, pmRememberCustomCategory,
     pmPurchaseIn, pmStockOf, pmConsume,
     pmPurchaseBillNoOf, pmPurchaseVoidPreview, pmFindOrphanPurchaseRecords, pmCleanOrphanPurchaseRecords,
     pmAppConsume, pmAppSale, pmEditAppConsume, pmVoidAppConsume, pmEditAppSale, pmVoidAppSale,
@@ -4350,6 +4762,7 @@
     pmScanOrphans, pmCleanOrphans,
     // v19.0 资产负债 / 分期摊还
     defaultInstallParams, setInstallParams, addInstallment, ensureInstallmentLiabilities, updateInstallment, deleteInstallment, installmentDeletePreview,
+    loanMonthlyPaymentYuan, syncLoanFixedExpense, syncAllLoanFixedExpenses,
     // v20.9 存钱计划与薪资规划；v21.2 固定支出 + 每月记录 + 超支/合理核对
     defaultSavingsPlan, setSavingsPlan, computeSavingsPlan, savingsMonthlyRecords, savingsMonthCheck,
     // v21.3 薪资独立记录（组成明细 + 补税/退税，供存钱计划直接调用）
@@ -4359,7 +4772,7 @@
     SALARY_BUILTIN_TEMPLATES, salaryTemplatesOf, saveSalaryTemplate, deleteSalaryTemplate,
     // v21.0 支出占比合理性分析
     EXPENSE_GROUPS, expenseReasonableness,
-    setRateHistory, setInstallmentOverride, getSchedule, computeRebill,
+    setRateHistory, setInstallmentOverride, clearInstallmentOverride, clearInstallmentOverridesAfter, getSchedule, computeRebill,
     syncInstallmentRecords, validateInstallments,
     rememberPaymentMethod, addPaymentMethod, renamePaymentMethod, deletePaymentMethod,
     getLocalDirHandle, setLocalDirHandle, clearLocalDirHandle, fsSupported, storageMode, localDirPath,

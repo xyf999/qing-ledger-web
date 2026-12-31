@@ -39,9 +39,14 @@
   function rateAt(histories, loanId, k) {
     const segs = (histories || []).filter(h => h.loanId === loanId && !h.deleted && Number(h.startPeriod) <= k);
     if (!segs.length) throw new Error('利率历史断档：贷款 ' + loanId + ' 第 ' + k + ' 期无适用利率');
-    let best = segs[0];
-    segs.forEach(s => { if (Number(s.startPeriod) > Number(best.startPeriod)) best = s; });
-    return { annualRate: Number(best.annualRate) || 0, startPeriod: Number(best.startPeriod) };
+    let best = segs[0], bestPay = null;
+    segs.forEach(s => {
+      if (Number(s.startPeriod) > Number(best.startPeriod)) best = s;
+      const payOk = !(s.endPeriod != null && s.endPeriod !== '' && k > Number(s.endPeriod));
+      if (payOk && Number(s.monthlyPayment) > 0 && (!bestPay || Number(s.startPeriod) > Number(bestPay.startPeriod))) bestPay = s;
+    });
+    return { annualRate: Number(best.annualRate) || 0, startPeriod: Number(best.startPeriod),
+      monthlyPayment: bestPay ? Number(bestPay.monthlyPayment) : 0 };
   }
 
   // 利率历史合法性：同贷款同生效期数禁止重复；必须有第1期
@@ -66,6 +71,33 @@
    */
   function buildSchedule(loan, histories, overrides, opts) {
     opts = opts || {};
+    // v22.0 事件驱动状态机（利率按生效日期分段 / 暂停还款三口径 / 按天分段计息 / 末期平账）
+    // 只有当贷款显式配置了按日期利率段或暂停事件时才启用，历史贷款口径完全不变。
+    if (loan && ((Array.isArray(loan.rateSegments) && loan.rateSegments.length) ||
+                 (Array.isArray(loan.suspendEvents) && loan.suspendEvents.length))) {
+      const segs = (Array.isArray(loan.rateSegments) && loan.rateSegments.length) ? loan.rateSegments
+        : (histories || []).filter(h => h.loanId === loan.id && !h.deleted)
+            .map(h => ({ effectiveDate: addMonths(loan.startDate, Math.max(0, (Number(h.startPeriod) || 1) - 1)), annualRate: Number(h.annualRate) || 0 }));
+      // 调用方（store.js / getSchedule）传入的 loan.principal 已是「元」，此处不可再除以 100
+      // 逐期手填金额（installmentOverrides）随 opts.overrides 传入，纳入递推、手填优先
+      const v2 = generateScheduleV2(Object.assign({}, loan), segs, loan.suspendEvents || [],
+        Object.assign({}, opts, { overrides: overrides }));
+      const ovs = new Map((overrides || []).filter(o => o.loanId === loan.id).map(o => [Number(o.period), o]));
+      return v2.rows.map(x => {
+        const ov = ovs.get(x.period);
+        const status = (ov && ov.status) || (x.suspend ? 'suspend' : 'planned');
+        return {
+          loanId: loan.id, period: x.period, dueDate: x.dueDate,
+          annualRate: x.annualRate, rateStartPeriod: x.rateStartPeriod, monthlyRate: x.annualRate / 12,
+          beginBalance: x.beginBalance, payment: x.payment, principalPart: x.principal,
+          interestPart: x.interest, remainBalance: x.balance,
+          status: status, suspend: x.suspend, ratePolicy: x.ratePolicy, manual: x.manual,
+          arrearsDelta: x.arrearsDelta, arrearsBalance: x.arrearsBalance,
+          actualDate: (ov && ov.actualDate) || '',
+          actualAmount: (ov && ov.actualAmount != null) ? ov.actualAmount : (status === 'paid' ? x.payment : 0)
+        };
+      });
+    }
     const n = Number(loan.periods) || 0;
     const principal = Number(loan.principal) || 0;
     const method = loan.method === 'equal_principal' ? 'equal_principal' : 'equal_payment';
@@ -74,12 +106,20 @@
     const rows = [];
     let cumPrincipal = 0;
     const firstRate = rateAt(histories, loan.id, 1);
+    const defPay = Number(loan.defaultMonthlyPayment) || 0; // 默认月供成本（元），历史口径兼容
     for (let k = 1; k <= n; k++) {
       const rate = rateAt(histories, loan.id, k);
       const r = rate.annualRate / 12;
       const begin = round2(principal - cumPrincipal);
       let payment, interest, principalPart;
-      if (method === 'equal_principal') {
+      if (k < n && (rate.monthlyPayment > 0 || defPay > 0)) {
+        // 自定义固定月供成本：按当期利率计息，本金＝月供−利息，余额据此递推
+        payment = round2(rate.monthlyPayment > 0 ? rate.monthlyPayment : defPay);
+        interest = round2(begin * r);
+        if (begin <= 0) { payment = 0; interest = 0; principalPart = 0; }
+        else if (payment - interest >= begin) principalPart = begin;
+        else principalPart = round2(payment - interest);
+      } else if (method === 'equal_principal') {
         principalPart = round2(principal / n);
         interest = round2(begin * r);
         payment = round2(principalPart + interest);
@@ -93,13 +133,26 @@
         principalPart = round2(payment - interest);
       }
       if (k === n) principalPart = round2(begin); // 末期倒挤
-      const remain = round2(begin - principalPart);
       const ov = ovs.get(k);
+      let dueDate = addMonths(loan.startDate, k);
+      let manual = false;
+      // 逐期手填覆盖（手填优先）：可单独改月供/本金/利息，改动本金后后续余额按手填本金递推
+      if (ov) {
+        const hasP = ov.principalPart != null && isFinite(Number(ov.principalPart));
+        const hasI = ov.interestPart != null && isFinite(Number(ov.interestPart));
+        const hasPay = ov.payment != null && isFinite(Number(ov.payment));
+        if (hasP) { principalPart = round2(Number(ov.principalPart)); manual = true; }
+        if (hasI) { interest = round2(Number(ov.interestPart)); manual = true; }
+        if (hasPay) { payment = round2(Number(ov.payment)); manual = true; }
+        else if (hasP || hasI) payment = round2(principalPart + interest);
+        if (ov.dueDate) dueDate = String(ov.dueDate).slice(0, 10);
+      }
+      const remain = round2(begin - principalPart);
       const status = (ov && ov.status) || 'planned';
       rows.push({
         loanId: loan.id,
         period: k,
-        dueDate: addMonths(loan.startDate, k),
+        dueDate: dueDate,
         annualRate: rate.annualRate,
         rateStartPeriod: rate.startPeriod,
         monthlyRate: r,
@@ -109,6 +162,7 @@
         interestPart: interest,
         remainBalance: remain,
         status: status,
+        manual: manual,
         actualDate: (ov && ov.actualDate) || (status === 'paid' ? addMonths(loan.startDate, k) : ''),
         actualAmount: (ov && ov.actualAmount != null) ? ov.actualAmount : (status === 'paid' ? payment : 0)
       });
@@ -193,7 +247,269 @@
     }];
   }
 
-  const Amort = { round2, pmt, addMonths, rateAt, validateRates, buildSchedule, computePolicyB, validate, recordsForPeriod };
+  // ==================== v22.0 事件驱动逐期状态机 ====================
+  // 依据《等额本息还款计算逻辑说明》：利率按生效日期分段 + 暂停还款三口径
+  // + 利率切换期按天分段计息 + 末期吸收舍入误差 + 反推利率对账。
+  // 金额单位：元；逐期 round2 到分，末期倒挤保证逐期本金之和严格等于贷款本金。
+
+  function daysBetween(a, b) {
+    const t1 = Date.parse(a), t2 = Date.parse(b);
+    if (!isFinite(t1) || !isFinite(t2)) return 0;
+    return Math.round((t2 - t1) / 86400000);
+  }
+
+  // 文档第八节：反推利率（月利率 ≈ 本期利息 ÷ 上期剩余本金；年化 = 月利率 × 12）
+  // 绝不能用「利息 ÷ 贷款总金额」当分母，否则会把利率算低近一半。
+  function impliedRate(interest, prevBalance) {
+    const i = Number(interest), b = Number(prevBalance);
+    if (!isFinite(i) || !isFinite(b) || b <= 0) return 0;
+    return (i / b) * 12; // 年化小数，如 0.036 表示 3.6%
+  }
+
+  // 已知「本金 / 期数 / 月供」反推年利率（等额本息二分法；等额本金闭式）
+  function solveRateByPayment(principal, periods, payment, method) {
+    const P = Number(principal), n = Math.round(Number(periods)), M = Number(payment);
+    if (!isFinite(P) || P <= 0 || !n || n < 1 || !isFinite(M) || M <= 0) return null;
+    if (method === 'equal_principal') {
+      const r = (M - P / n) / P;
+      return r >= 0 ? Math.min(r * 12, 12) : 0;
+    }
+    if (M <= P / n + 1e-9) return 0; // 月供只够还本金 → 零利率
+    if (M >= P) return null;         // 一期还清或月供≥本金，无法反推
+    let lo = 0, hi = 1;              // 月利率 0 ~ 100%
+    for (let it = 0; it < 200; it++) {
+      const mid = (lo + hi) / 2;
+      if (-pmt(mid, n, P) > M) hi = mid; else lo = mid; // 月供高于目标 → 利率偏高
+    }
+    return ((lo + hi) / 2) * 12;
+  }
+
+  // 文档第二节：annuity(P, annualRate, n) = P × r × (1+r)^n ÷ ((1+r)^n − 1)
+  function annuity(P, annualRate, n) {
+    const r = Number(annualRate) / 12;
+    if (n <= 0) return 0;
+    if (Math.abs(r) < 1e-12) return P / n;
+    const f = Math.pow(1 + r, n);
+    return P * r * f / (f - 1);
+  }
+
+  // 文档第六节：利率生效日落在还款周期中间，按天分段计息
+  function splitInterest(balance, segStart, segEnd, rateOld, rateNew, switchDate, basis) {
+    const b = Number(basis) === 365 ? 365 : 360;
+    const daysOld = Math.max(0, daysBetween(segStart, switchDate));
+    const daysNew = Math.max(0, daysBetween(switchDate, segEnd));
+    return round2(balance * rateOld / b * daysOld + balance * rateNew / b * daysNew);
+  }
+
+  // 期数区间模式判定：任一段显式设置了 endPeriod 即视为区间模式
+  function isRangeModeSegments(segments) {
+    return (segments || []).some(s => s && s.endPeriod != null && s.endPeriod !== '' && isFinite(Number(s.endPeriod)));
+  }
+
+  // 由 effectiveDate 推算 startPeriod（无显式 startPeriod 时兼容旧数据）
+  function segStartPeriodOf(s, startDate) {
+    if (s && s.startPeriod != null && Number(s.startPeriod) >= 1) return Math.round(Number(s.startPeriod));
+    if (s && s.effectiveDate && startDate) {
+      const a = String(startDate).slice(0, 10).split('-').map(Number);
+      const b = String(s.effectiveDate).slice(0, 10).split('-').map(Number);
+      if (a.length === 3 && b.length === 3 && a[0] && b[0]) {
+        return Math.max(1, (b[0] - a[0]) * 12 + (b[1] - a[1]) + 1);
+      }
+    }
+    return 1;
+  }
+
+  // 区间模式：第 k 期匹配「startPeriod ≤ k ≤ endPeriod」的区间（重叠时取起始期最大者）；
+  // 月供成本只在区间内生效，区间未填月供或未覆盖时回落到默认月供成本（再空则按还款方式自动算）；
+  // 年利率未被区间覆盖时沿用最近的前一段利率（兜底首段利率），保证不断档。
+  function rangeSegAt(segments, k, startDate, defaultPay) {
+    const list = (segments || []).filter(Boolean).map((s, idx) => {
+      const sp = segStartPeriodOf(s, startDate);
+      const ep = (s.endPeriod != null && s.endPeriod !== '' && isFinite(Number(s.endPeriod))) ? Math.max(sp, Math.round(Number(s.endPeriod))) : Infinity;
+      return {
+        sp, ep, idx,
+        annualRate: isFinite(Number(s.annualRate)) ? Number(s.annualRate) : null,
+        monthlyPayment: Number(s.monthlyPayment) > 0 ? Number(s.monthlyPayment) : null,
+        effectiveDate: s.effectiveDate || addMonths(startDate || '2026-01-01', sp - 1)
+      };
+    }).sort((a, b) => a.sp - b.sp || a.idx - b.idx);
+    const covering = list.filter(s => s.sp <= k && k <= s.ep);
+    let best = covering.length ? covering[covering.length - 1] : null;
+    const defP = Number(defaultPay) > 0 ? Number(defaultPay) : 0;
+    if (best) {
+      let rate = best.annualRate;
+      if (rate == null) {
+        for (let i = list.length - 1; i >= 0; i--) { if (list[i].sp <= k && list[i].annualRate != null) { rate = list[i].annualRate; break; } }
+      }
+      return { annualRate: rate != null ? rate : 0, monthlyPayment: best.monthlyPayment != null ? best.monthlyPayment : defP,
+        effectiveDate: best.effectiveDate, segStartPeriod: best.sp };
+    }
+    let prev = null;
+    for (let i = 0; i < list.length; i++) { if (list[i].sp <= k) prev = list[i]; else break; }
+    const fb = prev || list[0];
+    return { annualRate: fb && fb.annualRate != null ? fb.annualRate : 0,
+      monthlyPayment: defP, effectiveDate: fb ? fb.effectiveDate : addMonths(startDate || '2026-01-01', k - 1),
+      segStartPeriod: fb ? fb.sp : k };
+  }
+
+  // 按生效日期取利率段：effectiveDate ≤ date 中生效日期最近的一段
+  function rateSegmentAt(segments, date) {
+    const valid = (segments || []).filter(s => s && s.effectiveDate && String(s.effectiveDate) <= String(date));
+    if (!valid.length) return null;
+    let best = valid[0];
+    valid.forEach(s => { if (String(s.effectiveDate) > String(best.effectiveDate)) best = s; });
+    return { annualRate: Number(best.annualRate) || 0, effectiveDate: String(best.effectiveDate), monthlyPayment: Number(best.monthlyPayment) || 0 };
+  }
+
+  /**
+   * 事件驱动逐期状态机（文档第五节主循环）。
+   * loan: { principal(元), totalPeriods, startDate, dayCountBasis:360|365, method }
+   * rateSegments: [{ effectiveDate:'YYYY-MM-DD', annualRate:0.036 }]（支持任意次调整）
+   * events: [{ type:'SUSPEND', startPeriod, endPeriod, fixedAmount:0.01,
+   *            ratePolicy:'FREEZE'|'ACCRUE'|'ARREARS' }]
+   *   FREEZE  = 口径A 停息挂账（不计息、本金不变、0.01 计入已还）
+   *   ACCRUE  = 口径B 照计挂账/负摊还（照常计息，利息滚入本金，恢复后月供上涨）
+   *   ARREARS = 口径C 照计欠息（本金不变，差额记应收利息，恢复后先补欠息）
+   */
+  function generateScheduleV2(loan, rateSegments, events, opts) {
+    opts = opts || {};
+    const n = Math.max(1, Math.round(Number(loan.totalPeriods || loan.periods) || 1));
+    const basis = Number(loan.dayCountBasis) === 365 ? 365 : 360;
+    const method = loan.method === 'equal_principal' ? 'equal_principal' : 'equal_payment';
+    const startDate = loan.startDate || new Date().toISOString().slice(0, 10);
+    // 区间模式（任一段带 endPeriod）：按「第 X～Y 期」精确匹配，月供成本不跨区间延续；旧数据（无 endPeriod）保持原向下填充口径不变
+    const rawRange = isRangeModeSegments(rateSegments);
+    const rawSegs = (rateSegments || []).filter(s => s && (s.effectiveDate || s.startPeriod != null) &&
+      (isFinite(Number(s.annualRate)) || isFinite(Number(s.monthlyPayment))))
+      .map(s => Object.assign({
+        effectiveDate: String(s.effectiveDate || addMonths(startDate, Math.max(0, (Number(s.startPeriod) || 1) - 1))).slice(0, 10),
+        annualRate: isFinite(Number(s.annualRate)) ? Number(s.annualRate) : null,
+        monthlyPayment: Number(s.monthlyPayment) > 0 ? Number(s.monthlyPayment) : null
+      }, s.startPeriod != null ? { startPeriod: Number(s.startPeriod) } : {},
+         s.endPeriod != null && s.endPeriod !== '' ? { endPeriod: Number(s.endPeriod) } : {}))
+      .sort((a, b) => a.effectiveDate.localeCompare(b.effectiveDate));
+    let carryRate = 0, carryPay = Number(loan.defaultMonthlyPayment) > 0 ? Number(loan.defaultMonthlyPayment) : 0;
+    const segs = rawRange ? rawSegs : rawSegs.map(s => {
+      if (s.annualRate != null) carryRate = s.annualRate;
+      if (s.monthlyPayment != null) carryPay = s.monthlyPayment;
+      return Object.assign({}, s, { annualRate: carryRate, monthlyPayment: carryPay });
+    });
+    const evts = (events || []).filter(e => e && e.type === 'SUSPEND');
+    // 逐期手填覆盖：{period, payment, principalPart, interestPart} —— 手填优先，且改动本金后后续余额按手填本金递推
+    const ovMap = new Map((opts.overrides || []).filter(o => o && o.loanId === loan.id && Number(o.period) >= 1)
+      .map(o => [Number(o.period), o]));
+    let balance = round2(Number(loan.principal) || 0);
+    let arrears = 0;
+    let lastRateStartPeriod = 1;
+    const seenRates = new Set();
+    const rows = [];
+    for (let k = 1; k <= n; k++) {
+      let periodStart = addMonths(startDate, k - 1);
+      let periodEnd = addMonths(startDate, k);
+      // 利率段落在哪一期由「期初日」决定；落在本期中途的生效日由 midSwitch 按天分段计息
+      const cur = rawRange ? rangeSegAt(segs, k, startDate, loan.defaultMonthlyPayment)
+        : (rateSegmentAt(segs, periodStart) || rateSegmentAt(segs, periodEnd)
+        || (segs[0] || { annualRate: 0, effectiveDate: periodStart }));
+      if (rawRange) { lastRateStartPeriod = cur.segStartPeriod || k; }
+      else if (!seenRates.has(cur.effectiveDate)) { seenRates.add(cur.effectiveDate); lastRateStartPeriod = k; }
+      const r = cur.annualRate; // 年利率；月利率 = r / 12
+      const ev = evts.find(e => Number(e.startPeriod) <= k && k <= (e.endPeriod != null ? Number(e.endPeriod) : Number(e.startPeriod)));
+      const fixed = ev ? Math.max(0, Number(ev.fixedAmount != null ? ev.fixedAmount : 0.01)) : 0;
+      const begin = balance;
+      let interest = 0, principal = 0, payment = 0, arrearsDelta = 0;
+      // 利率生效日落在周期中间：按天分段计息（区间模式按期对齐，不做月中分段）
+      const midSwitch = rawRange ? null : segs.find(s => s.effectiveDate > periodStart && s.effectiveDate < periodEnd);
+      const baseInterest = () => midSwitch
+        ? splitInterest(begin, periodStart, periodEnd,
+            (rateSegmentAt(segs, periodStart) || cur).annualRate, cur.annualRate, midSwitch.effectiveDate, basis)
+        : round2(begin * r / 12);
+      if (ev && ev.ratePolicy === 'FREEZE') {
+        // 口径A 停息挂账：不计息，本金不变，fixedAmount 计入已还
+        interest = 0; principal = 0; payment = fixed;
+      } else if (ev && ev.ratePolicy === 'ACCRUE') {
+        // 口径B 照计挂账（负摊还）：principal = payment − interest < 0，balance 增加
+        interest = baseInterest();
+        payment = fixed;
+        principal = round2(payment - interest);
+        balance = round2(begin - principal);
+      } else if (ev) {
+        // 口径C 照计欠息：本金不变，差额记入应收利息，恢复后先补欠息
+        interest = baseInterest();
+        payment = fixed;
+        principal = 0;
+        arrearsDelta = round2(Math.max(0, interest - payment));
+        arrears = round2(arrears + arrearsDelta);
+      } else {
+        const remainPeriods = n - k + 1;
+        interest = baseInterest();
+        if (k === n) {
+          // 末期平账：吸收每期舍入误差，一次还清剩余本金与累计欠息
+          principal = begin;
+          payment = round2(principal + interest + arrears);
+          arrearsDelta = -arrears;
+          arrears = 0;
+        } else if (cur.monthlyPayment > 0) {
+          // 自定义固定月供成本：每期按该段月供还款，利息按当期利率与期初余额算，本金＝月供−利息，余额据此递推
+          payment = round2(cur.monthlyPayment);
+          if (begin <= 0) { payment = 0; interest = 0; principal = 0; }
+          else if (payment - interest >= begin) {
+            // 本期即可结清剩余本金与欠息
+            principal = begin;
+            payment = round2(principal + interest + arrears);
+            arrearsDelta = -arrears; arrears = 0;
+          } else principal = round2(payment - interest);
+        } else if (method === 'equal_principal') {
+          principal = round2(begin / remainPeriods);
+          payment = round2(principal + interest);
+        } else {
+          payment = round2(annuity(begin, cur.annualRate, remainPeriods));
+          principal = round2(payment - interest);
+        }
+        balance = round2(begin - principal);
+      }
+      // 逐期手填覆盖（手填优先）：可单独改月供/本金/利息，改动本金后余额按手填本金递推
+      const ov = ovMap.get(k);
+      let manual = false;
+      if (ov) {
+        const hasP = ov.principalPart != null && isFinite(Number(ov.principalPart));
+        const hasI = ov.interestPart != null && isFinite(Number(ov.interestPart));
+        const hasPay = ov.payment != null && isFinite(Number(ov.payment));
+        if (hasP) { principal = round2(Number(ov.principalPart)); manual = true; }
+        if (hasI) { interest = round2(Number(ov.interestPart)); manual = true; }
+        if (hasPay) { payment = round2(Number(ov.payment)); manual = true; }
+        else if (hasP || hasI) payment = round2(principal + interest);
+        if (hasP) balance = round2(begin - principal); // 手填本金驱动后续余额
+        if (ov.dueDate) periodEnd = String(ov.dueDate).slice(0, 10);
+      }
+      rows.push({
+        period: k, dueDate: periodEnd, payment, interest, principal, balance, beginBalance: begin,
+        annualRate: cur.annualRate, effectiveDate: cur.effectiveDate, rateStartPeriod: lastRateStartPeriod,
+        suspend: !!ev, ratePolicy: ev ? ev.ratePolicy : '', manual,
+        arrearsDelta, arrearsBalance: arrears, dayCountBasis: basis
+      });
+    }
+    return { rows, basis, dayCountBasis: basis };
+  }
+
+  // 摊还预览汇总：首/末期月供、总还款、总利息、总本金、期末余额与逐期明细
+  function previewLoan(loan, rateSegments, events, opts) {
+    const res = generateScheduleV2(loan, rateSegments, events, opts);
+    const rows = res.rows;
+    return {
+      rows, basis: res.basis,
+      firstPayment: rows.length ? rows[0].payment : 0,
+      lastPayment: rows.length ? rows[rows.length - 1].payment : 0,
+      totalPayment: round2(rows.reduce((s, x) => s + x.payment, 0)),
+      totalInterest: round2(rows.reduce((s, x) => s + x.interest, 0)),
+      totalPrincipal: round2(rows.reduce((s, x) => s + x.principal, 0)),
+      finalBalance: rows.length ? rows[rows.length - 1].balance : 0
+    };
+  }
+
+  const Amort = {
+    round2, pmt, annuity, addMonths, rateAt, validateRates, buildSchedule, computePolicyB, validate, recordsForPeriod,
+    impliedRate, solveRateByPayment, splitInterest, rateSegmentAt, rangeSegAt, isRangeModeSegments, generateScheduleV2, previewLoan
+  };
   if (typeof window !== 'undefined') window.Amort = Amort;
   if (typeof module !== 'undefined' && module.exports) module.exports = Amort;
 })();
