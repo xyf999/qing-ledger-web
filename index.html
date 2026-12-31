@@ -8,7 +8,7 @@
    修复 v18.3 的缺陷：从无守卫的旧版升级上来时 last 为空被跳过、旧缓存不清。
    仅作用于 PWA 外壳缓存，绝不触碰 IndexedDB 里的账本数据。 */
 (function () {
-  var VER = '21.7', KEY = '__qzb_last_ver', PREFIX = 'qing-ledger-v';
+  var VER = '24.1', KEY = '__qzb_last_ver', PREFIX = 'qing-ledger-v';
   function purge() {
     var jobs = [];
     try {
@@ -51,10 +51,10 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="轻账本">
-<title>轻账本 · GitHub 同步版 v21.7</title>
+<title>轻账本 · GitHub 同步版 v24.1</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 64 64%27%3E%3Crect width=%2764%27 height=%2764%27 rx=%2714%27 fill=%27%235b8def%27/%3E%3Ctext x=%2732%27 y=%2744%27 font-size=%2736%27 text-anchor=%27middle%27 fill=%27white%27%3E%26%23x7A3F%3B%3C/text%3E%3C/svg%3E" type="image/svg+xml">
 <!-- 单文件版：manifest 为可选，内联图标已满足安装需求 -->
-<link rel="stylesheet" href="css/style.css?v=21.7">
+<link rel="stylesheet" href="css/style.css?v=24.1">
 </head>
 <body>
 
@@ -63,7 +63,7 @@
     <span class="logo-icon">▤</span>
     <div class="brand">
       <span class="logo">轻账本</span>
-      <span class="ver-badge" id="verBadge" title="当前版本">v21.7</span>
+      <span class="ver-badge" id="verBadge" title="当前版本">v24.1</span>
       <button class="ledger-name" id="ledgerName">本地财务记账 · 数据仅存本机 ▾</button>
     </div>
     <div class="topbar-actions">
@@ -137,20 +137,46 @@
       <div class="hint" style="margin-top:4px">手续费率会自动记住，下次打开沿用（默认 1.6%）</div>
     </div>
 
-    <!-- 模式4：分摊记账 -->
+    <!-- 模式4：分摊记账（参与人设置在下方公共高级区，普通记账也可开启） -->
     <div class="mode-panel hidden" data-panel="split">
       <div class="field"><label>总金额（元）</label><input id="spAmount" type="number" inputmode="decimal" step="0.01" min="0" placeholder="0.00"></div>
       <div class="calc-box"><span>每人分摊</span><b id="spEach">¥0.00</b></div>
-      <div class="field">
-        <label>参与人（点选，第一个默认是「我」）</label>
-        <div class="people-picker" id="peoplePicker"></div>
-      </div>
-      <div class="row">
-        <div class="field"><input id="newPerson" type="text" placeholder="输入新分摊人姓名"></div>
-        <div class="field"><button class="btn ghost small" id="btnAddPerson" style="width:100%">+ 添加分摊人</button></div>
-      </div>
-      <div class="hint" style="margin-top:4px">分摊人会自动记住，下次点分摊可快捷选择</div>
+      <div class="hint" style="margin-top:4px">在下方「多人分摊」里可自定义各人承担金额，系统自动算出「我的应付」</div>
     </div>
+
+    <!-- v24.0 高级选项：多人分摊 + 周期/摊销（无余额流水账核心） -->
+    <details class="add-adv" id="addAdvFold">
+      <summary>⚙ 高级选项：多人分摊 / 周期摊销</summary>
+      <div class="add-adv-body">
+        <label class="mi-pm-toggle"><input type="checkbox" id="chkShare"> 包含他人费用（多人分摊）</label>
+        <div id="shareBox" class="hidden">
+          <div class="calc-box"><span>我的应付</span><b id="spMyPay">¥0.00</b></div>
+          <div class="field">
+            <label>参与人（点选，第一个默认是「我」）</label>
+            <div class="people-picker" id="peoplePicker"></div>
+          </div>
+          <div class="row">
+            <div class="field"><input id="newPerson" type="text" placeholder="输入新分摊人姓名"></div>
+            <div class="field"><button class="btn ghost small" id="btnAddPerson" style="width:100%">+ 添加分摊人</button></div>
+          </div>
+          <label class="mi-pm-toggle"><input type="checkbox" id="chkShareCustom"> 自定义各人承担金额（默认平均）</label>
+          <div id="shareCustomBox" class="hidden"></div>
+          <div class="hint" style="margin-top:4px">分摊人自动记住；付款流水记总金额并标「含他人」，报表完全剔除他人部分</div>
+        </div>
+        <label class="mi-pm-toggle"><input type="checkbox" id="chkAmort"> 周期 / 摊销（现金流与每月真实成本分离）</label>
+        <div id="amortBox" class="hidden">
+          <div class="field"><label>分摊期数</label>
+            <div class="amort-quick" id="amortQuick">
+              <button type="button" data-m="3">3期</button><button type="button" data-m="6">6期</button>
+              <button type="button" data-m="12">12期</button><button type="button" data-m="24">24期</button>
+            </div>
+            <input id="amortMonths" type="number" inputmode="numeric" min="2" max="120" step="1" placeholder="自定义期数（2~120）">
+          </div>
+          <div class="hint">平均摊销：支付日按总金额记一笔现金流，每月 1 号按「我的应付 ÷ 期数」计入报表</div>
+          <div class="calc-box"><span>每月计入报表</span><b id="amortMonthly">¥0.00</b></div>
+        </div>
+      </div>
+    </details>
 
     <div class="field">
       <label>选择分类</label>
@@ -179,6 +205,11 @@
     <button data-mine="mine" class="active">只看我的</button>
     <button data-mine="all">查看全部</button>
   </div>
+  <!-- v24.1 现金流 / 真实成本查询口径切换（支付日对账 ↔ 归属月报表） -->
+  <div class="seg seg-cashmode" id="cashModeSeg" title="现金流：按支付日看实际资金进出（含他人代付）；真实成本：按归属月看我的摊销成本">
+    <button data-cmode="cash" class="active">💳 现金流</button>
+    <button data-cmode="cost">📊 真实成本</button>
+  </div>
   <div class="card summary">
     <div class="label" id="summaryMonth" style="margin-bottom:10px">全部时间</div>
     <div class="stat-grid">
@@ -187,39 +218,33 @@
       <div class="stat-tile"><div class="k">结余</div><div class="val" id="summaryBalance">¥0.00</div></div>
       <div class="stat-tile cnt"><div class="k">记录笔数</div><div class="val" id="summaryCount">0</div></div>
     </div>
+    <div class="cash-compare hidden" id="cashCompare"></div>
   </div>
   <div class="card filter-card">
     <div class="filter-head">
-      <b>筛选条件</b>
+      <b>筛选</b>
       <div class="seg seg-range" id="rangeSeg">
-        <button data-range="all" class="active">全部</button>
-        <button data-range="month">本月</button>
+        <button data-range="all">全部</button>
+        <button data-range="month" class="active">本月</button>
         <button data-range="lastmonth">上月</button>
         <button data-range="year">本年</button>
       </div>
     </div>
-    <div class="row">
-      <div class="field"><label>开始日期</label><input id="filterFrom" type="date"></div>
-      <div class="field"><label>结束日期</label><input id="filterTo" type="date"></div>
+    <div class="fc-line"><span class="fc-label">类型</span><div class="chip-group" id="filterTypeChips"><button type="button" data-val="expense">支出</button><button type="button" data-val="income">收入</button></div></div>
+    <div class="fc-line"><span class="fc-label">分类</span><div class="chip-group fc-cats" id="filterCategoryChips"></div></div>
+    <div class="fc-grid">
+      <input id="filterFrom" type="date" aria-label="开始日期">
+      <input id="filterTo" type="date" aria-label="结束日期">
+      <input id="filterKeyword" class="fc-kw" type="text" placeholder="关键词 / 备注 / 分类 / 金额">
+      <input id="filterAmountMin" type="number" inputmode="decimal" min="0" step="0.01" placeholder="最小金额">
+      <input id="filterAmountMax" type="number" inputmode="decimal" min="0" step="0.01" placeholder="最大金额">
     </div>
-    <div class="row">
-      <div class="field"><label>类型</label><select id="filterType">
-        <option value="all">全部类型</option><option value="expense">仅支出</option><option value="income">仅收入</option>
-      </select></div>
-      <div class="field"><label>分类</label><select id="filterCategory"><option value="all">全部分类</option></select></div>
+    <div class="fc-foot">
+      <button class="mini-btn" id="btnResetFilter" type="button">↺ 重置</button>
+      <label class="mini-check"><input type="checkbox" id="filterShowProjectFlows"> 项目流水</label>
+      <label class="mini-check"><input type="checkbox" id="filterShowAssetFlows"> 资产流水</label>
+      <select id="basisList" class="mini-select" title="分摊金额口径"><option value="personal">个人份额</option><option value="total">全额口径</option></select>
     </div>
-    <div class="field"><label>关键词</label><input id="filterKeyword" type="text" placeholder="搜索备注或分类名称"></div>
-    <div class="basis-switch basis-inline">
-      <span>分摊金额口径</span>
-      <select id="basisList">
-        <option value="personal">按个人份额</option>
-        <option value="total">按全额（含他人分摊）</option>
-      </select>
-    </div>
-    <label class="mi-pm-toggle" style="display:flex;margin-top:8px;padding:8px 10px;border:1px solid var(--line);border-radius:8px">
-      <input type="checkbox" id="filterShowProjectFlows"> 显示项目流水（充值/采购/销售/自用/消耗等，默认隐藏）
-    </label>
-    <button class="btn ghost" id="btnResetFilter" style="width:100%;margin-top:8px">重置筛选</button>
   </div>
   <div class="list-head"><span id="recordCount">收支明细</span><select id="sortOrder"><option value="date_desc">日期 ↓</option><option value="date_asc">日期 ↑</option><option value="amount_desc">金额 ↓</option><option value="amount_asc">金额 ↑</option></select></div>
   <div id="recordList"></div>
@@ -259,15 +284,23 @@
         <div class="ins-dash-card" data-drill="dti"><div class="k">负债收入比</div><div class="v" id="insDti">—</div></div>
         <div class="ins-dash-card" data-drill="surplus"><div class="k">当期结余</div><div class="v" id="insSurplus">¥0.00</div></div>
       </div>
-      <div id="insHealth" class="ins-health"></div>
+      <details class="ins-fold"><summary>查看健康诊断 <span class="ins-fold-hint" id="insHealthHint"></span></summary>
+        <div id="insHealth" class="ins-health"></div>
+      </details>
     </div>
     <div class="card">
       <div class="card-head"><h3>📒 科目余额速览</h3><button class="link-btn" id="btnAstGoSubjects">查看科目表 ›</button></div>
-      <div id="insSubjectQuick" class="ins-subject-quick"></div>
+      <details class="ins-fold"><summary>展开各科目余额 <span class="ins-fold-hint" id="insSubjectHint"></span></summary>
+        <div id="insSubjectQuick" class="ins-subject-quick"></div>
+      </details>
     </div>
     <div class="card" id="astSavingsCard">
       <div class="card-head"><h3>🎯 存钱计划 · 薪资与月度核对</h3><button class="btn small" id="btnAstOpenSavings">打开工作台 ›</button></div>
       <div id="astSavingsMini"></div>
+    </div>
+    <div class="card" id="astFlowCard">
+      <div class="card-head"><h3>💧 资产流水</h3><button class="btn ghost small" id="btnAstToggleFlows">👁 显示流水</button></div>
+      <div id="astFlowBox" class="hidden"></div>
     </div>
   </div>
 
@@ -361,110 +394,113 @@
       <button class="icon-btn" id="btnInsDetailBack">‹</button>
       <div><div class="ins-detail-title" id="insDetailTitle">贷款明细</div><div class="ins-detail-sub" id="insDetailSub"></div></div>
     </div>
-    <div class="card" id="insSummaryCard"><div id="insDetailSummary"></div></div>
-    <div class="card">
-      <div class="card-head"><h3>📅 摊还计划（逐期）</h3><div><button class="btn ghost small" id="btnInsExportCsv">⬇ 导出CSV</button> <button class="btn ghost small" id="btnPolicyCompare">⚖ 政策A/B对比</button></div></div>
-      <div class="ins-year-filter" id="insYearFilter"></div>
-      <div class="ins-table-wrap"><table class="ins-table" id="insScheduleTable"></table></div>
-      <div class="ins-legend">
-        <span><i class="lg lg-normal"></i>正常/计划</span><span><i class="lg lg-rate"></i>利率调整首期</span><span><i class="lg lg-late"></i>逾期</span>
-      </div>
+    <div class="card" id="insSummaryCard">
+      <div id="insDetailSummary"></div>
+      <details class="ins-fold ins-more-summary"><summary>展开完整摘要 <small>总额 / 首付 / 已还本息 / 总利息</small></summary><div id="insDetailSummaryMore"></div></details>
     </div>
-    <div class="card">
-      <div class="card-head"><h3>📈 利率历史表</h3><div class="btn-row" style="margin:0;gap:6px"><button class="btn danger small" id="btnInsDeleteLoan">删除分期</button><button class="btn ghost small" id="btnInsEditRates">编辑利率段</button></div></div>
-      <div id="insRateHistory"></div>
+    <div class="ins-impact ins-manual-notice" id="insManualNotice" style="display:none"></div>
+    <div class="card ins-fold-card">
+      <details class="ins-fold" id="insScheduleFold"><summary>📅 摊还计划（逐期） <span class="ins-fold-hint" id="insScheduleHint"></span></summary>
+        <div class="ins-fold-bar"><button class="btn ghost small" id="btnInsExportCsv">⬇ 导出CSV</button> <button class="btn ghost small" id="btnPolicyCompare">⚖ 政策A/B对比</button></div>
+        <div class="ins-year-filter" id="insYearFilter"></div>
+        <div class="ins-table-wrap"><table class="ins-table" id="insScheduleTable"></table></div>
+        <div class="ins-legend">
+          <span><i class="lg lg-normal"></i>正常/计划</span><span><i class="lg lg-rate"></i>利率调整首期</span><span><i class="lg lg-late"></i>逾期</span>
+        </div>
+      </details>
     </div>
-    <div class="card">
-      <div class="card-head"><h3>🧾 交易分录表</h3><span class="muted" style="font-size:12px">每期还款 = 本金冲减负债 + 利息计费用</span></div>
-      <div id="insJournal"></div>
+    <div class="card ins-fold-card">
+      <details class="ins-fold" id="insRateFold"><summary>📈 利率历史表 <span class="ins-fold-hint" id="insRateFoldHint"></span></summary>
+        <div class="ins-fold-bar"><button class="btn danger small" id="btnInsDeleteLoan">删除分期</button><button class="btn ghost small" id="btnInsEditRates">编辑利率段</button></div>
+        <div id="insRateHistory"></div>
+      </details>
     </div>
-    <div class="card">
-      <div class="card-head"><h3>✅ 对账校验</h3><span class="muted" style="font-size:12px">五项全部通过才算正确</span></div>
-      <div id="insChecks"></div>
+    <div class="card ins-fold-card">
+      <details class="ins-fold" id="insJournalFold"><summary>🧾 交易分录表 <span class="ins-fold-hint" id="insJournalHint"></span></summary>
+        <div id="insJournal"></div>
+      </details>
+    </div>
+    <div class="card ins-fold-card">
+      <details class="ins-fold" id="insChecksFold"><summary>✅ 对账校验 <span class="ins-fold-hint" id="insChecksHint"></span></summary>
+        <div id="insChecks"></div>
+      </details>
     </div>
   </div>
 </section>
 
 <!-- ============ 统计 ============ -->
 <section class="page" id="page-stats">
-  <div class="card">
-    <h2 id="statsTitle">月度概览</h2>
-    <div class="seg seg-range stats-range" id="statsRangeSeg">
-      <button data-srange="month" class="active">本月</button>
-      <button data-srange="lastmonth">上月</button>
-      <button data-srange="quarter">近3月</button>
-      <button data-srange="year">本年</button>
-      <button data-srange="all">全部</button>
+  <div class="card stats-hero">
+    <div class="sh-top">
+      <h2 id="statsTitle">本月概览</h2>
+      <div class="seg seg-range stats-range" id="statsRangeSeg">
+        <button data-srange="month" class="active">本月</button>
+        <button data-srange="lastmonth">上月</button>
+        <button data-srange="quarter">近3月</button>
+        <button data-srange="year">本年</button>
+        <button data-srange="all">全部</button>
+      </div>
     </div>
-    <div class="row">
-      <div class="field"><label>开始日期（自选）</label><input id="statsFrom" type="date"></div>
-      <div class="field"><label>结束日期（自选）</label><input id="statsTo" type="date"></div>
+    <!-- v24.1 统计页口径切换：默认真实成本（与预算/存钱计划一致），可切现金流对账 -->
+    <div class="seg seg-cashmode stats-cashmode" id="statsCashModeSeg" title="真实成本：按归属月看我的摊销成本；现金流：按支付日看实际资金进出">
+      <button data-scmode="cost" class="active">📊 真实成本</button>
+      <button data-scmode="cash">💳 现金流</button>
     </div>
-    <div class="btn-row" style="margin:2px 0 10px">
-      <button class="btn ghost small" id="statsApplyCustom" style="flex:1">按自选区间查看</button>
-      <button class="btn ghost small" id="statsResetRange" style="flex:1">重置为本月</button>
-    </div>
-    <div class="hint" id="statsRangeHint" style="margin-bottom:8px">统计区间：本月</div>
-    <div class="basis-switch">
-      <span>分摊金额口径</span>
-      <select id="basisStats">
-        <option value="personal">按个人份额</option>
-        <option value="total">按全额（含他人分摊）</option>
-      </select>
-    </div>
-    <div class="metric">
+    <div class="stats-mode-note hidden" id="statsModeNote"></div>
+    <div class="metric sh-metric">
       <div><div class="v" id="stIncome">¥0</div><div class="l">收入</div></div>
       <div><div class="v" id="stExpense">¥0</div><div class="l">支出</div></div>
       <div><div class="v" id="stBalance">¥0</div><div class="l">结余</div></div>
     </div>
-    <div class="sp-entry" id="spEntry">
-      <div class="sp-entry-txt"><b>🎯 存钱计划 · 薪资与月度核对</b><span id="spMiniBadge">记录每月薪资组成与补退税，计划自动调用实发月均，逐月核对超支与合理</span></div>
-      <div class="sp-entry-btns"><button class="btn ghost small" id="btnSpCheck">⚖️ 本月核对</button><button class="btn small" id="btnOpenSavings">打开工作台 ›</button></div>
-    </div>
-    <div style="margin-top:14px">
-      <div class="section-title" id="budgetTitle">本月预算</div>
-      <div class="row">
-        <input id="budgetInput" type="number" inputmode="decimal" placeholder="设置预算金额" style="border:1px solid var(--border);border-radius:9px;padding:9px 10px;background:#fafbfd">
-        <button class="btn small" id="btnBudget">保存</button>
-      </div>
+    <div class="sh-budget">
+      <div class="sh-budget-line"><b id="budgetTitle">本月预算</b><span id="budgetText">未设置预算</span></div>
       <div class="progress"><div class="fill" id="budgetFill" style="width:0%"></div></div>
-      <div class="muted" id="budgetText" style="margin-top:5px">未设置预算</div>
-      <div class="hint" id="budgetHint" style="margin-top:4px">预算按月设置；跨月区间显示各月预算之和，保存仅作用于当前月。</div>
+      <div class="sh-budget-set"><input id="budgetInput" type="number" inputmode="decimal" placeholder="设置预算金额（元）"><button class="mini-btn primary" id="btnBudget" type="button">保存</button></div>
     </div>
+    <div class="sp-entry" id="spEntry">
+      <div class="sp-entry-txt"><b>◎ 存钱计划 · 本月核对</b><span id="spMiniBadge">记录每月薪资组成与补退税，计划自动调用实发月均，逐月核对超支与合理</span></div>
+      <div class="sp-entry-btns"><button class="mini-btn" id="btnSpCheck" type="button">核对</button><button class="mini-btn primary" id="btnOpenSavings" type="button">工作台 ›</button></div>
+    </div>
+    <details class="stats-more"><summary>自选区间 / 分摊口径</summary>
+      <div class="row">
+        <div class="field"><label>开始日期</label><input id="statsFrom" type="date"></div>
+        <div class="field"><label>结束日期</label><input id="statsTo" type="date"></div>
+      </div>
+      <div class="btn-row" style="margin:0 0 8px">
+        <button class="mini-btn primary" id="statsApplyCustom" type="button">按自选区间查看</button>
+        <button class="mini-btn" id="statsResetRange" type="button">重置为本月</button>
+      </div>
+      <div class="hint" id="statsRangeHint" style="margin:0 0 6px">统计区间：本月</div>
+      <div class="basis-switch"><span>分摊金额口径</span><select id="basisStats"><option value="personal">按个人份额</option><option value="total">按全额（含他人分摊）</option></select></div>
+    </details>
   </div>
   <div class="seg seg-stats" id="statsTabs">
-    <button data-statstab="charts" class="active">📊 收支图表</button>
+    <button data-statstab="charts" class="active">📊 收支结构</button>
     <button data-statstab="search">🔍 数据检索</button>
   </div>
 
   <div id="statsTabCharts">
-    <div class="card">
-      <h2><span id="catBarsTitle">支出分类占比</span></h2>
-      <div id="catBars"></div>
-    </div>
-    <div class="card">
-      <h2><span id="expenseStructTitle">支出结构</span> <span class="muted" id="expenseCatTotal"></span></h2>
-      <div class="donut-wrap"><div class="donut" id="expenseDonut"><div class="donut-hole"><span id="expenseDonutLabel">¥0</span><small id="expenseDonutSmall">总支出</small></div></div><div class="legend" id="expenseLegend"></div></div>
-    </div>
-    <div class="card">
-      <h2><span id="incomeStructTitle">收入结构</span> <span class="muted" id="incomeCatTotal"></span></h2>
-      <div class="donut-wrap"><div class="donut" id="incomeDonut"><div class="donut-hole"><span id="incomeDonutLabel">¥0</span><small id="incomeDonutSmall">总收入</small></div></div><div class="legend" id="incomeLegend"></div></div>
-    </div>
-    <div class="card">
-      <h2><span id="trendTitle">近 6 个月收支趋势</span></h2>
-      <div class="trend" id="trendChart"></div>
+    <div class="donut-grid">
+      <div class="card donut-card">
+        <h2><span id="expenseStructTitle">支出结构</span> <span class="muted" id="expenseCatTotal"></span></h2>
+        <div class="donut-wrap"><div class="donut" id="expenseDonut"><div class="donut-hole"><span id="expenseDonutLabel">¥0</span><small id="expenseDonutSmall">总支出</small></div></div><div class="legend" id="expenseLegend"></div></div>
+      </div>
+      <div class="card donut-card">
+        <h2><span id="incomeStructTitle">收入结构</span> <span class="muted" id="incomeCatTotal"></span></h2>
+        <div class="donut-wrap"><div class="donut" id="incomeDonut"><div class="donut-hole"><span id="incomeDonutLabel">¥0</span><small id="incomeDonutSmall">总收入</small></div></div><div class="legend" id="incomeLegend"></div></div>
+      </div>
     </div>
     <div class="insight-trigger">
-      <button class="btn" id="btnToggleInsight" type="button">💡 查看分析与建议 <span id="insightCount" class="insight-badge"></span></button>
+      <button class="btn" id="btnToggleInsight" type="button">▤ 查看分析与建议 <span id="insightCount" class="insight-badge"></span></button>
     </div>
     <div id="insightBox" class="hidden">
-      <div class="card" id="reasonCard">
-        <h2>⚖️ 支出占比合理性分析</h2>
-        <div id="reasonBox"></div>
-      </div>
-      <div class="card advice-card">
-        <h2>💡 数据分析与建议</h2>
-        <div id="adviceList"></div>
+      <div class="card insight-card" id="insightCard">
+        <div class="card-head"><h2>▤ 分析与建议</h2><span class="muted" id="insightScope"></span></div>
+        <div id="insightSummary" class="insight-summary"></div>
+        <div class="insight-group g-good"><h3>✓ 合理</h3><div id="insightGood"></div></div>
+        <div class="insight-group g-bad"><h3>! 不合理</h3><div id="insightBad"></div></div>
+        <div class="insight-group g-tip"><h3>▸ 建议</h3><div id="insightTips"></div></div>
+        <div id="insightBasis" class="hint"></div>
       </div>
     </div>
   </div>
@@ -472,27 +508,28 @@
   <div id="statsTabSearch" class="hidden">
     <div class="card pm-search-card">
       <div class="card-head"><h3>🔍 多维检索</h3><span class="muted" id="pmSearchScope">全部项目</span></div>
-      <div class="hint">按项目 / 类型 / 日期 / 关键词筛选，<b>项目可选「全部项目」</b>跨项目查；下方自动汇总所选范围的总数据（与看板同款统计面板）。</div>
-      <div class="field"><label>关键词</label><input id="pmSearchText" type="text" placeholder="名称 / 备注 / 单号"></div>
-      <div class="row">
-        <div class="field"><label>项目</label><select id="pmSearchProject"><option value="">全部项目</option></select></div>
-        <div class="field"><label>类型</label><select id="pmSearchType"><option value="">全部类型</option><option value="recharge">充值</option><option value="income">收益</option><option value="purchase">采购</option><option value="sale">销售</option><option value="app_sale">销售额（平台）</option><option value="consume">消耗（平台余额）</option><option value="self_use">自用</option><option value="loss">损耗</option><option value="transfer_out">调拨出库</option></select></div>
-      </div>
-      <div class="row">
-        <div class="field"><label>起始日期</label><input id="pmSearchFrom" type="date"></div>
-        <div class="field"><label>结束日期</label><input id="pmSearchTo" type="date"></div>
+      <div class="fc-line"><span class="fc-label">项目</span><div class="chip-group" id="pmSearchProjectChips"></div></div>
+      <div class="fc-line"><span class="fc-label">类型</span><div class="chip-group" id="pmSearchTypeChips">
+        <button type="button" data-val="recharge">充值</button><button type="button" data-val="income">收益</button><button type="button" data-val="purchase">采购</button><button type="button" data-val="sale">销售</button><button type="button" data-val="app_sale">销售额</button><button type="button" data-val="consume">消耗</button><button type="button" data-val="self_use">自用</button><button type="button" data-val="loss">损耗</button><button type="button" data-val="transfer_out">调拨</button>
+      </div></div>
+      <div class="fc-grid">
+        <input id="pmSearchText" class="fc-kw" type="text" placeholder="关键词 / 名称 / 备注 / 单号 / 金额">
+        <input id="pmSearchAmountMin" type="number" inputmode="decimal" min="0" step="0.01" placeholder="最小金额">
+        <input id="pmSearchAmountMax" type="number" inputmode="decimal" min="0" step="0.01" placeholder="最大金额">
+        <input id="pmSearchFrom" type="date" aria-label="起始日期">
+        <input id="pmSearchTo" type="date" aria-label="结束日期">
       </div>
       <div class="pm-date-quick" data-range-for="search">
-        <button type="button" data-range="all" class="active">全部</button>
-        <button type="button" data-range="month">当月</button>
+        <button type="button" data-range="month" class="active">本月</button>
         <button type="button" data-range="lastmonth">上月</button>
         <button type="button" data-range="quarter">近三月</button>
         <button type="button" data-range="year">本年度</button>
+        <button type="button" data-range="all">全部</button>
       </div>
       <div class="btn-row pm-search-actions">
-        <button class="btn small" id="btnPmSearch">🔍 查询</button>
-        <button class="btn ghost small" id="btnPmSearchReset">↺ 重置</button>
-        <button class="btn ghost small" id="btnPmExportCsv">⬇ 导出 CSV</button>
+        <button class="mini-btn primary" id="btnPmSearch" type="button">🔍 查询</button>
+        <button class="mini-btn" id="btnPmSearchReset" type="button">↺ 重置</button>
+        <button class="mini-btn" id="btnPmExportCsv" type="button">⬇ CSV</button>
       </div>
     </div>
     <div class="card" id="pmSearchStatsCard">
@@ -505,7 +542,7 @@
     </div>
   </div>
 
-  <div class="card" id="conflictCard">
+  <div class="card hidden" id="conflictCard">
     <h2>待处理冲突 <span id="conflictCount" class="muted"></span></h2>
     <div id="conflictList"></div>
   </div>
@@ -517,7 +554,7 @@
   <div id="pmLanding">
     <div class="card pm-hero">
       <div class="card-head"><h2>📁 项目管理</h2><div class="pm-head-actions"><button class="btn small ghost" id="btnPmDefCatTop">默认分类</button><button class="btn small" id="btnPmNewProject">＋ 新建项目</button></div></div>
-      <div class="hint">每个项目都有<b>专属页面</b>：按需勾选功能（收支流水/采购/库存/销售/检索），看板与快捷操作随之变化。<b>点项目卡片进入</b>；预充值平台、消耗产品、公共产品库是并列独立模块，与项目分开管理。项目可在编辑页<b>关联预充值平台</b>，关联后两侧共享同一份业务单据、双向联动。</div>
+      <details class="ins-fold"><summary>功能说明</summary><div class="hint">每个项目都有<b>专属页面</b>：按需勾选功能（收支流水/采购/库存/销售/检索），看板与快捷操作随之变化。<b>点项目卡片进入</b>；预充值平台、消耗产品、公共产品库是并列独立模块，与项目分开管理。项目可在编辑页<b>关联预充值平台</b>，关联后两侧共享同一份业务单据、双向联动。</div></details>
     </div>
     <div class="seg tabs3 pm-tabs">
       <button data-pmview="list" class="active">我的项目</button>
@@ -529,14 +566,14 @@
     <div id="pmLandingItems" class="hidden">
       <div class="card pm-hero">
         <div class="card-head"><h2>🧾 消耗产品</h2><button class="btn small" id="btnPmAddItem">＋ 新建消耗产品</button></div>
-        <div class="hint">与项目、预充值平台、公共产品库并列的<b>独立板块</b>，可随时自主编辑/删除，删除项目不影响它。每项可设<b>固定消耗单价</b>与<b>固定销售单价</b>（均可多档、默认第一条）；项目和平台在各自的编辑页里<b>单独引用</b>，默认都不引用。录入消耗时两个单价×数量<b>同时算出</b>，确认后一次生成「消耗＋配对销售额」两条单据；录入销售额可<b>逐笔对应消耗记录</b>，改任一侧另一侧自动更新。</div>
+        <details class="ins-fold"><summary>功能说明</summary><div class="hint">与项目、预充值平台、公共产品库并列的<b>独立板块</b>，可随时自主编辑/删除，删除项目不影响它。每项可设<b>固定消耗单价</b>与<b>固定销售单价</b>（均可多档、默认第一条）；项目和平台在各自的编辑页里<b>单独引用</b>，默认都不引用。录入消耗时两个单价×数量<b>同时算出</b>，确认后一次生成「消耗＋配对销售额」两条单据；录入销售额可<b>逐笔对应消耗记录</b>，改任一侧另一侧自动更新。</div></details>
       </div>
       <div id="pmConsumeItemList"></div>
     </div>
     <div id="pmLandingPlatforms" class="hidden">
       <div class="card pm-hero">
         <div class="card-head"><h2>💳 预充值平台</h2><div class="pm-head-actions"><button class="btn small ghost" id="btnPmDefCat">默认分类</button><button class="btn small ghost" id="btnPmRefreshBalances" title="按「记充值总额 − 消耗金额」重新计算所有平台余额">⟳ 自动刷新余额</button><button class="btn small" id="btnPmAddAccount2">＋ 新建平台</button></div></div>
-        <div class="hint">平台余额 = <b>记充值金额总额 − 消耗金额</b>（含手续费，自动计算，随充值/消耗实时更新；点「⟳ 自动刷新余额」可一键校准全部平台）。平台的<b>记充值 / 录入消耗 / 录入销售额 / 收益仅归属于平台</b>，可建多个、各有独立余额。消耗只扣平台余额、不进账本明细；销售额与收益记入账本明细。在「编辑平台」里可<b>关联一个项目</b>做双向对账（默认不关联）。点平台卡片进入：统计与快捷按钮常显、流水分区折叠、编辑平台与关闭固定在底部，几百条也不用来回滑。</div>
+        <details class="ins-fold"><summary>功能说明</summary><div class="hint">平台余额 = <b>记充值金额总额 − 消耗金额</b>（含手续费，自动计算，随充值/消耗实时更新；点「⟳ 自动刷新余额」可一键校准全部平台）。平台的<b>记充值 / 录入消耗 / 录入销售额 / 收益仅归属于平台</b>，可建多个、各有独立余额。消耗只扣平台余额、不进账本明细；销售额与收益记入账本明细。在「编辑平台」里可<b>关联一个项目</b>做双向对账（默认不关联）。点平台卡片进入：统计与快捷按钮常显、流水分区折叠、编辑平台与关闭固定在底部，几百条也不用来回滑。</div></details>
       </div>
       <div id="pmPlatformList"></div>
     </div>
@@ -570,7 +607,7 @@
 
     <!-- 看板 -->
     <div id="pmtab-board">
-      <div class="card" id="pmStatsCard"><div id="pmStatsBox"></div><div class="pm-formula" id="pmBoardFormula" style="margin-top:10px"></div></div>
+      <div class="card" id="pmStatsCard"><div id="pmStatsBox"></div><details class="ins-fold"><summary>📐 查看计算公式</summary><div class="pm-formula" id="pmBoardFormula"></div></details></div>
       <div class="card pm-quick-card">
         <div class="card-head"><h3>⚡ 快捷操作</h3></div>
         <div class="pm-quick-grid">
@@ -594,25 +631,16 @@
     <div id="pmtab-flow" class="hidden">
       <div class="card">
         <div class="card-head"><h3>项目流水（每一笔）</h3><span class="muted" style="font-size:11px">仅当前项目</span></div>
-        <div class="hint">只汇总<b>当前项目</b>的账本流水；需要跨项目查看请在「检索」里把项目选为「全部项目」。</div>
-        <div class="row">
-          <select id="pmFlowFilter">
-            <option value="all">全部收支</option>
-            <option value="recharge">仅充值</option>
-            <option value="platform_income">仅收益</option>
-            <option value="app_sale">仅销售额</option>
-            <option value="purchase">采购</option>
-            <option value="sale">销售</option>
-            <option value="self_use">自用</option>
-          </select>
-          <input type="date" id="pmFlowFrom"><input type="date" id="pmFlowTo">
+        <div class="fc-line"><span class="fc-label">类型</span><div class="chip-group" id="pmFlowChips"><button type="button" data-val="recharge">充值</button><button type="button" data-val="platform_income">收益</button><button type="button" data-val="app_sale">销售额</button><button type="button" data-val="purchase">采购</button><button type="button" data-val="sale">销售</button><button type="button" data-val="self_use">自用</button></div></div>
+        <div class="fc-grid">
+          <input type="date" id="pmFlowFrom" aria-label="开始日期"><input type="date" id="pmFlowTo" aria-label="结束日期">
         </div>
         <div class="pm-date-quick" data-range-for="flow">
-          <button type="button" data-range="all" class="active">全部</button>
-          <button type="button" data-range="month">当月</button>
+          <button type="button" data-range="month" class="active">本月</button>
           <button type="button" data-range="lastmonth">上月</button>
           <button type="button" data-range="quarter">近三月</button>
           <button type="button" data-range="year">本年度</button>
+          <button type="button" data-range="all">全部</button>
         </div>
         <div id="pmFlowSummary" style="margin-top:10px"></div>
         <div id="pmFlowList" style="margin-top:6px"></div>
@@ -622,30 +650,22 @@
     <!-- 项目操作流水（v17.8：基于项目的记充值/录入收益/记销售等，可查看编辑删除） -->
     <div id="pmtab-ops" class="hidden">
       <div class="card">
-        <div class="card-head"><h3>⚡ 操作流水</h3>
-          <select id="pmOpsFilter" style="width:auto;padding:6px 8px;font-size:12px">
-            <option value="all">全部操作</option>
-            <option value="recharge">记充值</option>
-            <option value="platform_income">录入收益</option>
-            <option value="sale">记销售</option>
-            <option value="purchase">采购入库</option>
-            <option value="self_use">记自用</option>
-            <option value="app_sale">销售额</option>
-            <option value="app_consume">消耗</option>
-          </select>
-        </div>
-        <div class="row" style="margin-top:8px">
-          <input type="date" id="pmOpsFrom"><input type="date" id="pmOpsTo">
+        <div class="card-head"><h3>⚡ 操作流水</h3></div>
+        <div class="fc-line"><span class="fc-label">类型</span><div class="chip-group" id="pmOpsChips"><button type="button" data-val="recharge">记充值</button><button type="button" data-val="platform_income">录入收益</button><button type="button" data-val="sale">记销售</button><button type="button" data-val="purchase">采购入库</button><button type="button" data-val="self_use">记自用</button><button type="button" data-val="app_sale">销售额</button><button type="button" data-val="app_consume">消耗</button></div></div>
+        <div class="fc-grid">
+          <input type="date" id="pmOpsFrom" aria-label="开始日期"><input type="date" id="pmOpsTo" aria-label="结束日期">
         </div>
         <div class="pm-date-quick" data-range-for="ops">
-          <button type="button" data-range="all" class="active">全部</button>
-          <button type="button" data-range="month">当月</button>
+          <button type="button" data-range="month" class="active">本月</button>
           <button type="button" data-range="lastmonth">上月</button>
           <button type="button" data-range="quarter">近三月</button>
           <button type="button" data-range="year">本年度</button>
+          <button type="button" data-range="all">全部</button>
         </div>
-        <div class="hint">只显示<b>当前项目</b>的操作流水；每条可「改 / 作废」。项目关联平台后，平台侧的<b>录入消耗 / 录入销售额</b>也会出现在这里，且与平台详情共用同一份单据、弹框内容一致，任一侧改动另一侧自动同步。作废则该回退的回退、该删的删。想查全部项目请到「检索」里选「全部项目」。</div>
-        <div class="pm-formula" id="pmOpsFormula" style="margin-top:8px"></div>
+        <details class="ins-fold"><summary>说明与计算口径</summary>
+          <div class="hint">只显示<b>当前项目</b>的操作流水；每条可「改 / 作废」。项目关联平台后，平台侧的<b>录入消耗 / 录入销售额</b>也会出现在这里，且与平台详情共用同一份单据、弹框内容一致，任一侧改动另一侧自动同步。作废则该回退的回退、该删的删。想查全部项目请到「检索」里选「全部项目」。</div>
+          <div class="pm-formula" id="pmOpsFormula"></div>
+        </details>
         <div id="pmOpsSummary" style="margin-top:10px"></div>
         <div id="pmOpsList" style="margin-top:8px"></div>
       </div>
@@ -656,7 +676,7 @@
       <div class="card">
         <div class="card-head"><h3>🧾 本项目引用的消耗产品</h3>
           <div><button class="btn small" id="btnPmItemAdd">管理引用</button></div></div>
-        <div class="hint">消耗产品是<b>独立板块</b>，不随项目删除；这里只显示本项目<b>引用</b>的产品，默认不引用任何产品。点「管理引用」在编辑项目里勾选，或到顶部「消耗产品」板块新建/编辑。未引用时录入消耗不显示消耗产品，单价数量自己填写。</div>
+        <details class="ins-fold"><summary>功能说明</summary><div class="hint">消耗产品是<b>独立板块</b>，不随项目删除；这里只显示本项目<b>引用</b>的产品，默认不引用任何产品。点「管理引用」在编辑项目里勾选，或到顶部「消耗产品」板块新建/编辑。未引用时录入消耗不显示消耗产品，单价数量自己填写。</div></details>
         <div id="pmProjectItemList" style="margin-top:10px"></div>
       </div>
     </div>
@@ -719,14 +739,14 @@
     </div>
     <div class="card pm-config-card">
       <div class="card-head"><h3>🎯 默认值与上次选择</h3></div>
-      <div class="hint">新建单据时自动带出，减少重复填写。在「记充值 / 记销售 / 录入销售额」表单里勾选「设为以后默认」也会同步到这里。</div>
+      <div class="hint">新建单据时自动带出，减少重复填写；分类可<b>直接输入自定义名称</b>，支出默认与收入默认互不覆盖。在「记充值 / 记销售 / 录入销售额」表单里勾选「设为以后默认」也会同步到这里。</div>
       <div class="row" style="margin-top:10px">
-        <div class="field"><label>记充值 · 默认支出分类</label><select id="pmDefRechargeCat"></select></div>
-        <div class="field"><label>记销售 / 销售额 · 默认收入分类</label><select id="pmDefSaleCat"></select></div>
+        <div class="field"><label>记充值 · 默认支出分类</label><input id="pmDefRechargeCat" list="dl_pmDefRechargeCat" autocomplete="off"><datalist id="dl_pmDefRechargeCat"></datalist></div>
+        <div class="field"><label>记销售 / 销售额 · 默认收入分类</label><input id="pmDefSaleCat" list="dl_pmDefSaleCat" autocomplete="off"><datalist id="dl_pmDefSaleCat"></datalist></div>
       </div>
       <div class="row">
-        <div class="field"><label>通用默认支出分类</label><select id="pmDefExpenseCat"></select></div>
-        <div class="field"><label>通用默认收入分类（默认兼职）</label><select id="pmDefIncomeCat"></select></div>
+        <div class="field"><label>通用默认支出分类</label><input id="pmDefExpenseCat" list="dl_pmDefExpenseCat" autocomplete="off"><datalist id="dl_pmDefExpenseCat"></datalist></div>
+        <div class="field"><label>通用默认收入分类（默认兼职）</label><input id="pmDefIncomeCat" list="dl_pmDefIncomeCat" autocomplete="off"><datalist id="dl_pmDefIncomeCat"></datalist></div>
       </div>
       <div class="row">
         <div class="field"><label>默认平台</label><input id="pmDefPlatform" placeholder="闲鱼"></div>
@@ -936,7 +956,7 @@
         <button class="btn ghost" id="btnExportCsv">导出 CSV（收支明细）</button>
         <button class="btn ghost" id="btnImportCsv">导入 CSV（追加明细）</button>
       </div>
-      <div class="hint" style="margin-top:6px">CSV 仅含<b>收支明细</b>（日期/类型/金额/分类/备注/账户/模式/单价×数量/闲鱼费率/分摊等），用于表格查看与批量录入；资产、黄金、借欠款、分类请用 JSON 完整备份。导入按记录 ID 去重，重复行自动跳过。</div>
+      <details class="ins-fold"><summary>CSV / 导入说明</summary><div class="hint">CSV 仅含<b>收支明细</b>（日期/类型/金额/分类/备注/账户/模式/单价×数量/闲鱼费率/分摊等），用于表格查看与批量录入；资产、黄金、借欠款、分类请用 JSON 完整备份。导入按记录 ID 去重，重复行自动跳过。</div></details>
     </div>
     <div style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--border)">
       <div class="muted" style="margin-bottom:6px">配置备份（含 GitHub 令牌，请妥善保管，勿发给他人）：<br>🔒 换设备用「从 GitHub 恢复账本列表」即可找回全部账本（含个人账本）；配置备份是双保险，也建议导出一份妥善保存。所有账本强制加密，没有密码别人无法查看数据。</div>
@@ -962,9 +982,9 @@
 
   <div class="card">
     <h2>关于</h2>
-    <div class="about-brief">轻账本 · GitHub 同步版 <b>v21.7</b> · 自动更新/清旧缓存 / 版本号可见 / 私有仓库同步 / 强制加密</div>
+    <div class="about-brief">轻账本 · GitHub 同步版 <b>v24.1</b> · 自动更新/清旧缓存 / 版本号可见 / 私有仓库同步 / 强制加密</div>
     <details class="about-history"><summary>查看完整更新历史</summary>
-    <div class="muted">轻账本 · GitHub 同步版 <b>v21.7</b>（<b>v21.7：存钱计划·薪资工作台新增「总金额自动找平」——可填写实发总额（到手）或应发总额（税前），已填明细未对应上的最终差额自动计入「其他部分」（正差额记应发、负差额记扣缴），实时显示明细合计与差额，支持只填总金额快速记账、再次编辑回填不重复叠加，存钱计划自动采用找平后的实发；明细未变时不重建输入框，连续打字不丢焦点</b>；<b>v21.6：修复采购作废与跨项目使用联动 bug——① 采购单新增可读单号（CG-日期-序号）与库存状态标识，出库记录持久化精确批次分配 allocs，作废出库/销售优先退回原批次，不再产生无主回退批次导致采购永久锁死；② 采购账本支出流水与平台余额扣款流水改为 sourceId=采购单ID 精确绑定（智能采购也补齐 flowKind/sourceId），历史未绑定流水按排位一一配对，修复同天同额采购作废删错/漏删流水；③ 采购作废改为选择弹框，被出库/挪用/销售也能作废，可勾选连同下游单据一并作废，按库存守恒公式精确回退库存与平台余额；④ 采购列表自动检测「已作废采购残留的支出流水」并支持一键清理；⑤ 修复采购编辑先改金额再按新金额找旧流水导致流水金额不更新的问题，已录入有效数据不受影响</b>；<b>v21.5：删除分期贷款时可自主选择「连同已生成的数据一起删除」或「仅删除分期配置」——彻底清理模式会软删该分期自动生成的全部还贷款账本明细（墓碑同步其他设备），退回还款账户已扣款、删除自动创建的负债科目（或恢复原负债科目已冲减本金），弹框内先列出影响清单并可逐项勾选；分期详情页新增「删除分期」按钮，已录入数据按所选方案处理</b>；<b>v21.4：① 多维检索与分析模块整合为统一「📊 分析」中心——保留原百分比柱状图 / 支出收入结构环形图 / 趋势图，多维检索收拢到「🔍 数据检索」标签（项目内「检索」入口自动带入当前项目跳转），不再分散；② 分析与建议默认不展示，点「💡 查看分析与建议」按钮才展开，并合并去重支出占比合理性与建议文字；③ 薪资组成模板后台自定义——可保存 / 修改 / 删除整套组成明细为模板（含固定金额），每月一键套用固定组成部分，仅微调变动项；salaryTemplates 已登记单一注册表，导出/导入/GitHub 同步全覆盖，已录入数据零改动</b>；<b>v21.3：① 存钱计划「存 20% / 30% / 50%」快捷按钮改为只把百分比填入输入框并联动换算年目标，不再自动保存覆盖原计划，需点「保存存钱计划」才生效；② 顶栏新增「简」简洁模式开关，一键隐藏全局非必要说明提示词，并把原提示词占用的空间还给功能卡片与表单，界面更紧凑（仅本机界面偏好）；③ 新增「💼 薪资记录」独立模块（存钱计划工作台第 4 页）：按月份记录每月不同实发，薪资组成明细可自定义（应发/扣缴/退税/补税四类，含基本工资、绩效、社保、公积金、个税、补税、退税常用模板），自动算出应发、扣缴、退税、补税与实发，支持改/删与明细展开；④ 存款计划直接调用已保存薪资记录的近 6 个月实发月均作为月薪基数（可在「目标」页切换手动填写），并修复打开工作台时表单回显为空的问题；薪资记录独立保存、不生成账本流水，已录入数据零改动</b>；<b>v21.2：① 存钱计划升级为三页工作台（目标与固定支出 / 每月记录 / 超支·合理），分析页与资产总览双入口共用；② 可自定义每月固定支出（名称、金额、关联账本分类或按名称自动匹配），固定支出优先计入必要支出并参与薪资百分比划分与应急金测算，超出时先压缩弹性消费再缩减可存金额；③ 本月收入/支出自动纳入计划，无需手工填；创建计划后按自然月自动生成每月记录（收入/支出/结余/目标/达成率/状态，展开可看固定支出与分类超支明细）；④ 新增「超支 / 合理」核对页——可切换月份，逐项核对固定支出、必要/弹性/储蓄计划额度与全部分类，明确标出超支、未达标与合理项及差额；⑤ 固定支出随 savingsPlan 纳入单一注册表，导出/导入/GitHub 同步全覆盖，已录入数据零改动</b>；<b>v21.1：修复「新增收支分类后一会儿就被自动删除」——根因是分类挂在同步 meta 块里被云端旧列表整块覆盖，现改为「并集 + 删除墓碑」跨设备合并（与支付方式同构，按支出/收入分别裁决），任何设备新增分类都不会被其他设备的旧列表冲掉，删除仍能跨设备传播且不被并集复活，重新添加可压过旧墓碑；分类墓碑/添加时间已登记单一注册表并随 GitHub 同步、导出/导入/qzb 往返全覆盖，已录入数据零改动</b>；<b>v21.0：① 新增「支出占比合理性分析」卡片——按「住房/房租、贷款/债务、生活必需、娱乐/弹性、其他」语义归组（兼容房租/房贷/生活费/娱乐等自定义分类名），对照合理占比区间与收入红线给出状态、超标金额、压缩建议与综合诊断，并接入「数据分析与建议」；② 「年度存钱计划 · 薪资规划」改为独立弹框，分析页与资产总览双入口共用同一份计划——分析页保留精简入口与达成速览、资产总览新增「🎯 年度存钱计划」速览卡片，打开规划弹框后仍可设定金额/百分比、快捷档、查看 50/30/20 划分与后续执行方案；③ 已录入数据零改动，纯新增分析口径与界面调整</b>；<b>v20.9：① 分析模块优化——新增「年度存钱计划 · 薪资规划」卡片，可设定「一年存多少钱」或「想存住薪资的百分之几」（两种视角自动双向换算，也可用 20%/30%/50% 快捷档），按月薪基数（计划填写＞账本参数月税后收入＞近 6 个有收入月份实际月均）自动给出 50/30/20 自适应的储蓄/必要支出/弹性消费百分比金额划分、应急备用金拨备与分步骤后续执行方案；② 结合目标与实际收支给出可量化调整建议——达成率与缺口、支出上限、分类压缩金额、增收或延长周期方案，并强化原分析建议（结余率差额、最大分类压降 20% 可省金额、餐饮降到 25% 可省金额、预算与趋势金额化）；③ 目标存钱率超过 70% 时自动提示不可持续并按 80% 上限给替代方案；④ 存钱计划登记进单一注册表，导出/导入/GitHub 同步全覆盖，已录入数据零改动</b>；<b>v20.8：① 记充值 / 记销售 / 录入销售额新增默认收入与支出分类设置——表单内自动带出默认分类并可勾选「设为以后默认」，设置页「默认值与上次选择」也新增专用下拉（记充值默认支出分类、记销售默认收入分类），只影响以后新建单据、已录入数据零改动；② 整个 app 所有收入默认选「兼职」——手动记账切到收入、编辑账单切收入、平台录入收益、记销售与销售额、智能录入收入以及 addRecord 兜底统一默认「兼职」（未命中具体收入关键词时），default 配置按键深合并保存不再互相覆盖</b>；<b>v20.7：① 跨项目采购成本按实际消耗方转嫁——在 A 项目采购、B 项目挪用出库（自用/销售/损耗）时，按批次实际成本从 A 项目总投入中扣减、计入 B 项目总投入，A 看板显示「采购成本转出」、B 看板显示「跨项目转入成本」，总账仍只保留采购时的一笔真实支出、绝不重复计费；② 出库表单对所有非本项目库存批次直接标注来源项目，不再依赖是否配置共用库存来源；③ 作废自用/销售时按调拨记录把回退库存逐笔归还原来源项目，并同步软删对应调拨留痕，成本转嫁与库存归属一起回滚；④ 已录入正常数据零改动，导出/导入/GitHub 同步全覆盖</b>；<b>v20.6：① 修复「采购 + 自用」重复计费——采购入库计一次支出后，「记自用」不再产生第二笔等额支出，只生成一条 0 元不计费的对应流水留痕（保留支出分类、日期与对应成本，便于按分类对账）；② 所有支出合计、项目总投入、净额、检索汇总、产品明细累计支出统一排除自用留痕，自用成本单列参考；③ 启动自愈历史已录入的重复自用支出（幂等、写墓碑同步，不动采购与手工记账）；④ 已录入正常数据零改动，导出/导入/GitHub同步全覆盖</b>；<b>v20.5：① 新建项目 / 编辑平台关联时新增可勾选「📥 继承历史流水」——若关联平台下有归属已删除项目的历史单据（充值/消耗/销售额/收益，含派生账本明细与平台余额流水），勾选后一并改归新项目，使平台详情与新项目操作流水完全对齐；② 只改归属字段，不改金额、日期与平台归属，平台余额公式与已录入单据零影响；③ 幂等去重、不误伤其他存活项目，导出/导入/GitHub同步全覆盖</b>；<b>v20.4：① 项目↔预充值平台流水双向严格一致——关联解析改为双向对称（项目 platformRefs 与平台 projectId 互相反查），无论从「项目记充值」还是「平台记充值」录入，充值/消耗/销售额/收益四类单据都自动同时带正确的平台与项目归属，两侧看到的是同一份单据而非两份拷贝；② 修复"仅在项目编辑页勾选平台时，从平台侧记充值不会进项目操作流水"的不对称漏洞；③ 改/作废任一侧，另一侧同步更新；④ 已录入单据零改动，导出/导入/GitHub同步全覆盖</b>；<b>v20.3：① 预充值平台余额口径统一为「记充值金额总额 − 消耗金额」（含手续费，与平台详情累计充值/消耗合计两格直接相减一致），所有界面余额、下拉、余额校验改为实时公式计算，不再依赖易漂移的增量字段；② 预充值平台列表与平台详情新增「⟳ 自动刷新余额 / 重算余额」按钮，一键校准全部平台余额并同步；③ 启动自动按公式校准余额、作废充值防倒挂同步改用公式口径；④ 已录入正常单据零改动，导出/导入/GitHub同步全覆盖</b>；<b>v20.2：① 修复项目充值串台——从项目「记充值」进入时平台锁定到本项目关联的预充值平台、关联项目锁定当前项目，杜绝充到未关联平台；② 历史错配充值自动迁回——启动时自动把「挂在项目P却进了未关联平台A」的充值连同余额流水、账本支出流水迁回项目关联平台，余额守恒、幂等去重；③ 作废充值防倒挂——平台余额不足以回退时阻止作废并说明已被消耗多少，避免余额变负；④ 已录入正常数据零改动，所有修复延续单一注册表，导出/导入/GitHub同步全覆盖</b>；<b>v20.1：① 分期贷款联动升级——创建房贷等分期时自动生成并绑定负债科目（余额=本金），此后每期入账的本金自动冲减该负债，资产负债科目与净资产实时同步；② 历史贷款启动时自动补齐负债科目（不改动用户已有科目余额）；③ 分期明细「到期自动入账」——打开应用即把已到还款日的期数自动写入账本明细与账本分析，无需再手动点补录；④ 逐期明细默认仍展开当年，但「📅 全部 N 期」入口醒目突出，一键查看全周期；⑤ 幂等去重、数据零丢失，所有新增数据延续单一注册表，导出/导入/GitHub 同步全覆盖</b>；<b>v20.0：① 资产模块布局分类全面重构——新增「总览 / 科目表 / 分期 / 黄金 / 借欠款」五大分类，总览含六指标仪表盘＋财务健康诊断＋科目余额速览（均可下钻）；② 科目表按会计恒等式「资产=负债+净资产」重排，新增恒等式实时校验；③ 分期明细补齐规格要求：利率历史表、交易分录表（借贷必相等）、逾期天数、已还实际日期/实还金额、利率变动首期高亮＋详情提示、默认展开当前年度、点击展开复式分录；④ 新增「账本参数」可视化编辑（本位币/月税后收入/默认政策/重算基准/容差），即时影响健康度与对账；⑤ 贷款表单补齐贷款类型/关联负债科目；⑥ 数据零改动，所有新区块延续单一注册表，导出/导入/GitHub同步全覆盖</b>；<b>v19.0：① 资产负债模块按《个人资产负债账本实现规格说明书》重做——复式记账（借贷必相等）、本金/利息分离、负债只按剩余本金记账；② 分期摊还引擎：等额本息/等额本金、利率分段匹配（断档明确报错）、政策A不追溯/政策B追溯重算+一次性调整分录、末期倒挤到分；③ 分期每月【自动录入账本明细】——到期月份自动生成还款明细（含本金/利息拆分、幂等去重、自动扣还款账户），点「⟳ 补录明细」可补录历史；④ 分期列表卡片（进度条/状态色/下次还款日）+ 逐期明细表（点击展开分录、利率变动首期高亮徽标、年份筛选、CSV导出）+ 政策A/B对比弹窗 + 五项对账校验；⑤ 仪表盘六卡片（净资产/资产负债率/负债收入比等）可下钻；⑥ 新增数据分区已纳入单一注册表，导出/导入/GitHub同步全覆盖；⑦ 已录入账本数据零改动</b>；<b>v18.5：① 修复苹果端「预充值平台/消耗产品」点击后仍显示「我的项目」——根因是漏传 js/app.js，部署自检现覆盖全部 7 个 js，一旦 app.js 是旧版立即红条提示；② 数据一一对应：建立单一数据注册表，项目/平台/消耗产品/支付方式/资产(现金/借贷/黄金)/预算/手续费率等所有分区，导出、导入、GitHub 上传、拉取共用同一份清单，后续新增模块登记一次即自动全覆盖；③ 修复 qzb 格式导出丢失预算/分摊人/手续费率的问题；④ 已录入账本数据零改动</b>；<b>v18.4：修复启动守卫缺陷——旧版升级上来时本地无版本记录被跳过、旧缓存不清，导致苹果端一直停在旧界面；现在只要检测到旧外壳缓存就自动注销旧 Service Worker、清旧缓存并强制刷新一次，重新上传后打开即可看到完整四板块（我的项目/预充值平台/消耗产品/公共产品库）；已录入账本数据零改动</b>；<b>v18.3：① 新增「启动版本守卫」——每次打开自动比对版本，发现从旧版升级上来就自动注销旧 Service Worker、清掉旧版外壳缓存并刷新一次（用本地记录防死循环），苹果端不再卡在旧界面；② 顶部栏新增<b>版本号徽章 v18.3</b>，一眼就能确认加载的是不是最新版；③ SW 支持新版本就绪即立即接管 + 主动检查更新；④ 已录入账本数据零改动，全部只作用于 PWA 外壳缓存与界面</b>；<b>v18.2：新增「🧹 孤儿数据清理」——删除项目/平台后残留、账本明细没有但「全部项目检索」仍可见的孤儿单据（采购/销售/调拨/充值/消耗/销售额/收益/余额流水/残留项目流水），可在设置页一键「扫描预览 → 按类别勾选 → 确认清理」；只清理宿主（项目/平台）已被删除且没有任何存活宿主的单据，只要还有一处宿主在用就绝不动，无宿主引用的独立数据与正常账本明细也不碰；清理为软删除并写同步墓碑，不会被引擎同步回来的旧设备复活；已录入有效数据零改动</b>；<b>v18.1：① 毛利率口径修正——不再只等于「收益合计 ÷ 消耗额」，改为「收益合计 ÷ 总投入」；② 总投入 = 所有计费项（充值含手续费 + 采购含运费 + 采购自用成本），项目在平台有付费、采购也付费时全部计入；③ 充值手续费单独列在看板一格供核对（手续费本身也含在总投入里）；④ 看板排版重排——「总投入/总收入/累计收益」同排，「消耗笔数/消耗额合计/平台余额合计」同排；⑤ 检索、项目流水、操作流水三处新增时间快捷筛选（全部/当月/上月/近三月按自然月/本年度），默认全部；⑥ 已录入历史数据零改动，纯计算与界面口径调整</b>；<b>v18.0：① 项目「操作流水」不再把支出与消耗合并计算——关联预充值平台后只有充值计为消费，消耗扣的是平台余额、不二次计费，消耗额单独列一格供对账；② 项目关联平台后，原来的「录入收益」快捷操作替换为平台的「录入消耗 / 录入销售额」两个入口，仍仅归属当前项目并与平台详情共用同一份单据、双向联动；③ 项目收益合计 = 销售额 − 消耗额，预充值平台收益合计 = 销售额 − 累计充值，两处口径各自独立、都随单据自动更新；④ 项目看板九宫格全部接上计算公式并实时刷新——总投入=累计充值、总收入=销售额、毛利/收益合计=销售额−消耗额、毛利率=收益合计÷消耗额、消耗/销售额笔数、净收益=销售额−累计充值，另加消耗额合计（不计费）、平台余额合计、历史手工收益等板块，每格带公式脚注，整块有公式说明条；⑤ 项目卡片、项目操作流水、多维检索汇总与看板口径统一，检索可查消耗与销售额；⑥ 平台详情收益合计改为公式值，历史手工收益记录独立折叠分区保留可改/作废，不计入公式；⑦ 已录入历史数据零改动，全部为纯计算与界面口径调整</b>；<b>v17.9：① 归属纠正——项目的快捷操作（记充值/录入收益/记销售）仅归属项目，预充值平台的记充值/录入消耗/录入销售额/收益仅归属平台，不再把平台功能塞进项目；② 项目与平台可「关联绑定」（项目编辑页勾平台、平台编辑页选项目，默认都不关联），绑定后同一份业务单据在两侧共享、弹框字段口径一致，任一侧录入/编辑/作废另一侧自动同步；项目里录入收益会同步到平台余额与流水，平台里录入消耗/销售额在项目「操作流水」里有对应记录；③ 消耗产品消耗价＋销售价在录入消耗时同时算出两个金额供确认，勾选即一次生成「消耗＋配对销售额」两条单据，之后改任一侧另一侧自动更新（含账本明细、平台余额反向联动）；④ 录入销售额可一笔一笔对应消耗记录，不再只有累计数量；⑤ 平台详情改为固定底栏＋四类流水折叠分区，几百条流水也不用滑到底才能点编辑平台/关闭；⑥ 侧滑/返回键与「取消」走同一路径，逐级回到上一级页面（弹窗→平台详情→列表→首页），不再直接跳出；⑦ 收益记录升级为权威实体并与账本明细、平台余额双向联动；⑧ 已录入历史数据零改动，新增集合与字段全部惰性迁移、历史记录仅新增派生实体</b>；<b>v17.8：①「消耗产品」独立成板块，与项目、预充值平台、公共产品库并列，可自主编辑/删除，删除项目不影响它；消耗产品可设固定消耗单价与固定销售单价（均可多档、默认第一条）；② 项目与平台在各自编辑页单独引用消耗产品，默认都不引用，不引用时录入消耗不显示消耗产品、单价数量自己填，可顺手建立新消耗产品；③ 录入消耗自动匹配消耗单价×数量，录入销售额自动匹配销售单价×累计消耗数量并预填；④ 平台详情里记充值/录入消耗/录入销售额保存或取消后都停留在当前平台，不再跳出；⑤ 充值记录独立成流水，可编辑/作废，与账本明细、平台余额三向联动（任一侧改/删都自动同步，作废自动回退）；⑥ 记充值/录入收益/记销售都基于项目，项目新增「操作流水」页可查看、修改、作废这些操作并联动回退；项目流水严格只看当前项目，检索可选「全部项目」；⑦ 安卓返回键/侧滑逐级回退（弹窗→项目详情→板块列表→首页），不再直接退出 APP；⑧ 已录入历史数据零改动，新增字段全部惰性迁移</b>；<b>v17.7：新建/编辑项目表单改为分区式架构并全面美化——渐变头部、①基础信息 ②模板卡片三列等宽可高亮 ③功能模块整块可点的勾选卡片（修复原先「方框在上、文字在下」的错位）④库存来源随勾选自动显隐 ⑤更多设置与说明折叠收起 ⑥底部固定操作栏；模板点选与勾选实时联动、显示「已选 N 项」；所有原有字段与保存逻辑不变，已录入数据零改动</b>；<b>v17.6：预充值平台独立成模块 / 固定金额基于项目 / 消耗销售额按平台归属</b>；（<b>v17.6：①「预充值平台」独立成模块——从项目里拆出来，可在项目页顶部标签单独管理多个平台，每个平台独立余额/充值/消耗/销售额，录入消耗与销售额都在平台里操作；②固定金额改为<b>基于项目</b>——每个项目有专属「消耗产品」（独立于库存产品），可设固定金额（可多条、默认第一条、录入只填数量）或波动金额（每次手填），还可联动库存产品或其他项目的产品作为初始来源；③消耗/销售额记录改按平台维度归属（itemId 关联项目级消耗产品），不再写死项目；④已录入历史数据一律零改动——旧记录和旧产品原样保留，新字段走惰性迁移</b>；<b>v17.5：入库出库可改可作废 / 预充值消耗销售额 / 项目挪用自用 / 明细项目流水开关</b>；（<b>v17.5：① 入库/出库记录现在可修改、可作废——作废自动回退库存并清理对应账本流水，已被出库/销售消耗掉的采购批次禁止作废以免库存错乱；② 预充值项目新增「录入消耗」（产品可设多条固定单价、默认第一条，只填数量，金额=数量×单价，只扣平台余额不进明细）与「录入销售额」（按累计消耗数量×单价自动预填、可改，只记收入不计算差额，进明细），平台账户名称自定义、可建多个；③ 新建项目可自定义挪用某采购项目的产品为自用、消耗成本划归本项目；④ 账本明细默认隐藏项目流水，勾选「显示项目流水」可全选一起查看筛选；⑤ 已录入的历史数据一律不动——新功能全部走惰性迁移，作废只作用于你主动操作的那一笔</b>；<b>v17.4：新设备不再自动建账本、不再共用 ledger/ 目录、删掉的账本不会再冒回来；设置页精简，冗长说明折叠收起</b>；<b>v17.3：支付方式改名/删除</b>；（<b>v17.3：支付方式现在可以改名和删除了——设置页新增「💳 支付方式管理」，支持新增 / 改名 / 删除；改名会同步更新历史账单，删除写墓碑跨设备生效、不会被旧设备或云端同步回来；同时修掉每次读取账本都会从历史账单把已删支付方式偷偷加回的问题</b>；<b>v17.2：修复「改密码后一直从未同步」的最后一道死锁——旧版本改过密码的账本，云端数据仍是旧密码加密、新密码无法解开，导致输新密码被误判"密码错误"进不去、同步永远跳过。现在输入新密码可正常进入，并自动把云端数据用新密码重新加密自愈，同步恢复；真密码错误仍被拒绝</b>；<b>v17.1：修复「改密码后同步卡死、界面一直显示从未同步」——改密码现在会把全部账目用新密码重新加密再上传，云端数据锁与密码校验器保持一致；同步时遇旧数据块自动用新密码重加密兜底；未解锁/旧密码解不开时安全拒绝，防止覆盖丢数据</b>；<b>v17.0：修复多台设备（安卓/苹果）密码不一致——验密改为以【云端账目数据能否解开】为准，输入原始密码即可自动纠正各设备被污染的密码校验器，一次输入永久统一；同步不再反复重置云端密码锁</b>；<b>v17：智能语音录入升级——自动解析中文日期（26年11月1日 / 上个月3号 / 上周三 / 1号补当月等），日期数字不再被误当金额，预付款充值=支出、收入/咸鱼卖=收入、采购=支出</b>；<b>v16.16：修复设置页「仓库私有✓ · 你的角色」处角色徽章显示成原始 HTML 文本的问题；同步选项等其余功能与安卓完全一致</b>；<b>v16.12：删除账本报"Update is not a fast forward"已修复——自动重读最新引用重试最多 3 次；旧版占位路径 books/新账本ID 账本删除时额外警示；一键部署脚本升级（自动找目录、只传有变化的文件）</b>；<b>v16.11：删除账本连根拔起——账本内所有数据（本机 + 其他设备 + GitHub 云端目录）一次性全部删除，云端单次提交完成可回溯，云端删除失败可降级；设置页新增「⟳ 立即同步」手动按钮；同步间隔自由输入任意秒数（15~86400 秒）+ 五个快捷档，即改即存</b>；<b>v16.10：自动同步开关即改即存——拨到关闭立即生效，关闭后定时检查/切回前台/网络恢复全部静默，仅手动同步与操作后推送仍执行</b>；<b>v16.9 同步静默化：本地无变化不推送、云端无变化不刷新，GitHub 提交历史不再空转；删除加密账本必须验证密码</b>；v16.6 电脑端自动切换桌面排版）　多账本、<b>个人账本统一注册表 v16.4（所有账本含个人账本都进同一注册表，新设备填主仓库+Token 即可一次查回全部账本并直接同步；隐私靠强制加密——账本内容 AES-256-GCM 加密、密码不上传不落地，别人即使看到账本条目、读到密文文件也无法解密导出明文）</b>、<b>强制私有仓库 + 强制密码加密</b>、<b>按 GitHub 协作者角色细分权限（所有者/编辑/只读）</b>、<b>📁 项目管理 v14：每个项目都有专属页面——内置三种模板（预充值收益 / 低买高卖 / 批量采购分销），新建项目可自由勾选功能模块（收支流水/采购/库存/销售/检索），看板与快捷操作随之变化，功能组合可存为自定义模板</b>、<b>预充值项目只记流水看净收益；低买高卖含采购→库存→出库→销售→检索全链路（按批次实际成本结转、运费计入成本、闲鱼手续费按费率自动算可改）</b>、<b>跨项目库存挪用：一次配置库存来源，出库自动优先用对方项目的货，成本划归本项目并在对方生成「调拨出库」留痕，两边对应记录免手填</b>、<b>项目内充值/采购/销售/自用等全部资金流水自动同步总账本流水并带项目标签</b>、<b>库存点击查每笔入库、产品库跨项目复用、买入价可改</b>、<b>充值/收益账户名称可自定义（直接输入即自动建账户），流水并入对应产品明细查看</b>、<b>项目各模块界面与按钮优化；导出 JSON 再导入新APP自动重建项目/产品/账户并恢复默认值</b>、<b>检索面板新增看板式汇总统计（所选项目的投入/收入/毛利/成本/充值/收益/净额一键汇总，筛选即刷新），检索与设置面板画面按钮全面优化</b>、<b>记账支付方式可自选（支付宝/微信/某行银行卡/信用卡，默认带出上次、新名称自动记住并跨设备同步），明细可反查支付方式；公共产品库改为卡片网格＋统计＋快捷按钮</b>、<b>统一智能录入（文字/语音一句话多笔，自动识别带货/采购/充值并录入项目管理）</b>、<b>语音识别（安卓系统语音 + 浏览器语音降级）</b>、四种录入模式、分摊双口径、自定义分类、数据分析与建议、黄金持仓盈亏与买卖记录、金价联网实时更新、<b>CSV 导入导出</b>、<b>清空支持「含云端删除 / 仅清空本机」两种</b>。<b>导出 ledger.json 与本地APP双向兼容</b>。本地优先、多端合并、提交可回溯。</div>
+    <div class="muted">轻账本 · GitHub 同步版 <b>v24.1</b>（<b>v24.1：新增「现金流 / 真实成本」双口径切换查询——① 明细页与分析页顶部均有醒目的「💳 现金流 / 📊 真实成本」切换，两口径下的收支汇总、记录列表、金额与关键词筛选、环形结构与建议完全联动一致；② 现金流模式按支付日看实际资金进出（含他人代付，便于核对银行卡扣款），真实成本模式按归属月看每月 1 号个人摊销成本（剔除外人、跨期分摊）；③ 有摊销/分摊账单时显示两口径支出与差额对照，一点即可互转；④ 分析页预算与存钱计划始终按真实成本口径并明确提示；⑤ 仅新增查询口径，已录入数据与手填优先规则零改动</b>；<b>v24.0：按《多模式记账功能逻辑与交互设计》升级——① 点「记一笔」弹出底部模式选择器（普通记账默认高亮 / 多人分摊 / 贷款分期，可选以后直接进普通记账）；② 普通记账表单新增「周期 / 摊销」高级开关：一笔支付拆为「现金流父账单（支付日全额、扣账户）」与「每月成本子账单（每月 1 号、我的应付÷期数、不扣账户）」，现金流对账与真实支出报表彻底分离；③ 多人分摊支持自定义各人承担金额、自动算出「我的应付」，与时间分摊叠加时先按归属过滤、再按时间过滤（流水记总金额并标「含他人」，报表完全剔除外人部分）；④ 贷款/分期直达独立表单，补齐消费分期 / 现金借款、每期手续费 / 总利息辅助换算与首期还款日，借款自动生成资产增加与负债增加、消费分期不立即记支出；⑤ 编辑/删除父账单自动级联重建或清理各期成本，已录入数据零改动</b>；<b>v23.1：长表与摘要折叠瘦身 + 左右滑动切页——① 分期详情摘要分「重点 4 格常驻 + 完整摘要折叠」，摊还计划、利率历史表、交易分录表、对账校验全部默认折叠，折叠标题直接显示期数/条数/借贷合计/校验通过状态（异常自动展开）；② 交易分录表改为卡片式「借→贷 + 摘要」直读布局，默认只显示最近 3 期，可按需加载到 12 期或全部，不再横向滚动找摘要；③ 资产总览健康诊断、科目余额速览、项目看板公式与冗长说明统一折叠；④ 项目流水/操作流水默认先看最近 20 条，按需显示更多；⑤ 屏幕左右滑动可在底部「明细 / 项目 / 资产 / 分析 / 设置」五个标签间直接切换，带轻量过渡，弹窗与横向表格内不误触；已录入数据零改动</b>；<b>v23.0：界面瘦身与筛选升级——① 顶部「轻账本」栏改为 fixed 固定，滑动页面不消失；② 明细筛选、多维检索、项目流水/操作流水的时间与类型/分类/项目筛选全部改为小而美的多选 chips（可同时选多项，不选即全部），筛选条件默认本月；③ 收支图表只保留支出/收入环形百分比结构，去掉分类条形图与趋势柱状图；④ 合并「支出占比合理性分析」与「数据分析与建议」为单一「合理 / 不合理 / 建议」三类输出，分组占比、收入红线、分类明细、预算与目标建议全部保留、不重复；⑤ 分析页工作台与存钱计划速览聚焦重点数字、折叠次要设置；已录入数据零改动</b>；<b>v22.5：利率与月供改为「第几期～第几期」区间设置——① 每行直接填「第 X ～ Y 期 + 年利率% + 月供成本」，区间内所有月份统一生效、区间外自动恢复默认月供/自动公式，不再按生效期无限向下延续，也不用逐期编辑；② 新增「快捷设置某段期数」一键应用工具条，自动切分已有区间不重叠；③ 支持单行「拆分」「删除」与「📅 按整年自动分段（每12期一段）」，每行实时显示期数对应的还款年月；④ 修改总期数自动收拢区间结束期；旧版向下填充数据打开时无损转换为等价区间、月供不变；手填优先、已录入账本流水零改动</b>；<b>v22.4：自定义月供成本 + 分段利率/月供联动——①「金额与已还信息」新增「默认月供成本」设置，填了则全期按此固定月供递推（利息按当期利率与期初余额算、本金＝月供−利息）；②「利率历史」每行除年利率外新增「月供成本(元)」，可只改利率、只改月供或两者都改，从生效期起持续影响后续、后面各期按新余额自动变更，段级月供覆盖默认月供、两者皆空才按还款方式自动算；③ 详情利率历史表新增月供成本列、汇总显示「固定月供」标记；手填数据始终优先，已录入历史账本流水零改动</b>；<b>v22.3：分期手填影响预估与乱序冲突解决——① 逐期「✎ 改本月」弹框新增<b>实时影响预估</b>：改本金时立即试算并明确列出受影响的后续期数、紧接下一期月供变化、末期月供/期末余额变化；② 若改动期早于已手填期，醒目警告「从早到晚修改」并给出<b>一键清除其后手填、统一按新余额重算</b>选项；③ 余额为负 / 末期月供倒挤时给出风险提示；④ 分期详情顶部常驻手填影响说明条；所有自动计算仅为辅助、以手动填写为准，已录入历史账本流水零改动</b>；<b>v22.2：分期逐期可编辑 + 摊还预览默认 3 期——① 分期详情逐期明细表新增「✎ 改本月」按钮，可点进任意一期单独手填应还日期/还款本金/利息/月供合计/状态/实还日期与实还金额，手填优先且改动本金后后续各期剩余本金自动按手填本金递推，可一键「恢复自动」清除本期手填（写墓碑跨设备同步）；② 摊还预览与逐期明细默认只显示接下来 3 期，新增「📆 近 3 期」筛选并可一键切换「全部 / 年份」；③ 所有自动计算仅为辅助、以手动填写为准，已录入历史账本流水零改动</b>；<b>v22.1：分期贷款「按本期账单反推利率」统一面板——把「剩余本金 + 本月账单还款本金 / 还款利息 + 月供合计」放在一起一次算清：月利率 = 本月账单利息 ÷ 剩余本金、年利率 = 月利率 × 12（绝不用贷款总金额作分母）；月供合计自动＝本金＋利息，任意两项可补出第三项并实时校验一致性，账单本金/利息与上方表单双向同步；填剩余期数时附等额本息法交叉验证（差异大时提示以账单利息口径为准）；合并原两组同名「填入首期年利率」为唯一按钮，面板默认展开、数据不足给出明确提示，所有自动计算仅为辅助填充、以手动填写数据为准，已录入历史数据零改动</b>；<b>v22.0：① 搜索全面升级——首页明细与多维检索的关键词同时匹配备注/分类/账户/支付方式/项目/单号/金额数字，并新增最小/最大金额区间查询（重置一键清空）；② 新增「显示资产流水」开关与资产总览流水卡片，默认不显示，勾选后可见分期还款/黄金/借欠款等资产模块流水；③ 分期贷款新增贷款总金额、首付款、已归还本金总额、已归还利息总额、已还期数、每月账单本金/利息、计息基准(360/365)、暂停还款三口径(A停息挂账/B照计挂账负摊还/C照计欠息)与按生效日期利率段；④ 新增实时摊还预览（首末期月供/总利息/逐期本金利息余额）与「填数据快捷反推利率」（本期利息÷上期剩余本金×12、月供反推），严格按《等额本息还款计算逻辑说明》实现事件驱动逐期状态机，利率中途变化「期限不变、月供重算」、切换期按天分段计息、末期平账；⑤ 房贷等分期自动计入存钱计划每月固定支出（loanId 精确绑定，可手改金额且手填优先不被覆盖，删除分期同步清理）；⑥ 所有自动计算仅为辅助填充，已录入历史单据与分类表零改动</b>；<b>v21.9：预充值平台支持自定义输入分类——① 记充值 / 录入销售额 / 录入消耗 / 录入收益 / 记销售等表单的分类可直接输入任意自定义分类名（带下拉候选，输入后自动记住，候选可在「默认分类」弹窗增删）；② 默认分类弹窗与设置页「默认值与上次选择」统一支持自定义输入，并新增「通用默认支出分类」与收入默认严格分开，杜绝支出默认被收入默认「兼职」冲掉；③ 修复跨设备同步时 pmConfig.defaults 整块覆盖导致支出默认分类丢失回退的问题，改为按键深合并、自定义分类并集；④ 已录入历史单据与账本分类表零改动</b>；<b>v21.8：全面体检与 bug 修复——① 修复存钱计划跨设备同步 meta 漏合并（新设备拉不到计划反被默认计划覆盖）；② 清空账本改用单一数据注册表，分期/薪资/模板全部打墓碑不再复活；③ 同步失败不再误报「已同步」，409 冲突与改密并发合并更安全；④ 删除分期「删除已生成明细」复选框真正生效、取消不再跳编辑表单；⑤ 只读角色补齐存钱/薪资等写按钮拦截；⑥ 记录/资产/预算金额校验、编辑充值防倒挂、采购改日期与流水同步、qzb 黄金全删不复活、智能日期短月不溢出、分类图标转义；⑦ 深色模式指标卡/按钮配色补齐，窄屏日期输入改单列；⑧ 薪资记录按月自动计入存钱计划「📅 月度」与「⚖️ 核对」收入（与同月账本工资类收入去重，账本不新增流水、已录入数据零改动）</b>；<b>v21.7：存钱计划·薪资工作台新增「总金额自动找平」——可填写实发总额（到手）或应发总额（税前），已填明细未对应上的最终差额自动计入「其他部分」（正差额记应发、负差额记扣缴），实时显示明细合计与差额，支持只填总金额快速记账、再次编辑回填不重复叠加，存钱计划自动采用找平后的实发；明细未变时不重建输入框，连续打字不丢焦点</b>；<b>v21.6：修复采购作废与跨项目使用联动 bug——① 采购单新增可读单号（CG-日期-序号）与库存状态标识，出库记录持久化精确批次分配 allocs，作废出库/销售优先退回原批次，不再产生无主回退批次导致采购永久锁死；② 采购账本支出流水与平台余额扣款流水改为 sourceId=采购单ID 精确绑定（智能采购也补齐 flowKind/sourceId），历史未绑定流水按排位一一配对，修复同天同额采购作废删错/漏删流水；③ 采购作废改为选择弹框，被出库/挪用/销售也能作废，可勾选连同下游单据一并作废，按库存守恒公式精确回退库存与平台余额；④ 采购列表自动检测「已作废采购残留的支出流水」并支持一键清理；⑤ 修复采购编辑先改金额再按新金额找旧流水导致流水金额不更新的问题，已录入有效数据不受影响</b>；<b>v21.5：删除分期贷款时可自主选择「连同已生成的数据一起删除」或「仅删除分期配置」——彻底清理模式会软删该分期自动生成的全部还贷款账本明细（墓碑同步其他设备），退回还款账户已扣款、删除自动创建的负债科目（或恢复原负债科目已冲减本金），弹框内先列出影响清单并可逐项勾选；分期详情页新增「删除分期」按钮，已录入数据按所选方案处理</b>；<b>v21.4：① 多维检索与分析模块整合为统一「📊 分析」中心——保留原百分比柱状图 / 支出收入结构环形图 / 趋势图，多维检索收拢到「🔍 数据检索」标签（项目内「检索」入口自动带入当前项目跳转），不再分散；② 分析与建议默认不展示，点「💡 查看分析与建议」按钮才展开，并合并去重支出占比合理性与建议文字；③ 薪资组成模板后台自定义——可保存 / 修改 / 删除整套组成明细为模板（含固定金额），每月一键套用固定组成部分，仅微调变动项；salaryTemplates 已登记单一注册表，导出/导入/GitHub 同步全覆盖，已录入数据零改动</b>；<b>v21.3：① 存钱计划「存 20% / 30% / 50%」快捷按钮改为只把百分比填入输入框并联动换算年目标，不再自动保存覆盖原计划，需点「保存存钱计划」才生效；② 顶栏新增「简」简洁模式开关，一键隐藏全局非必要说明提示词，并把原提示词占用的空间还给功能卡片与表单，界面更紧凑（仅本机界面偏好）；③ 新增「💼 薪资记录」独立模块（存钱计划工作台第 4 页）：按月份记录每月不同实发，薪资组成明细可自定义（应发/扣缴/退税/补税四类，含基本工资、绩效、社保、公积金、个税、补税、退税常用模板），自动算出应发、扣缴、退税、补税与实发，支持改/删与明细展开；④ 存款计划直接调用已保存薪资记录的近 6 个月实发月均作为月薪基数（可在「目标」页切换手动填写），并修复打开工作台时表单回显为空的问题；薪资记录独立保存、不生成账本流水，已录入数据零改动</b>；<b>v21.2：① 存钱计划升级为三页工作台（目标与固定支出 / 每月记录 / 超支·合理），分析页与资产总览双入口共用；② 可自定义每月固定支出（名称、金额、关联账本分类或按名称自动匹配），固定支出优先计入必要支出并参与薪资百分比划分与应急金测算，超出时先压缩弹性消费再缩减可存金额；③ 本月收入/支出自动纳入计划，无需手工填；创建计划后按自然月自动生成每月记录（收入/支出/结余/目标/达成率/状态，展开可看固定支出与分类超支明细）；④ 新增「超支 / 合理」核对页——可切换月份，逐项核对固定支出、必要/弹性/储蓄计划额度与全部分类，明确标出超支、未达标与合理项及差额；⑤ 固定支出随 savingsPlan 纳入单一注册表，导出/导入/GitHub 同步全覆盖，已录入数据零改动</b>；<b>v21.1：修复「新增收支分类后一会儿就被自动删除」——根因是分类挂在同步 meta 块里被云端旧列表整块覆盖，现改为「并集 + 删除墓碑」跨设备合并（与支付方式同构，按支出/收入分别裁决），任何设备新增分类都不会被其他设备的旧列表冲掉，删除仍能跨设备传播且不被并集复活，重新添加可压过旧墓碑；分类墓碑/添加时间已登记单一注册表并随 GitHub 同步、导出/导入/qzb 往返全覆盖，已录入数据零改动</b>；<b>v21.0：① 新增「支出占比合理性分析」卡片——按「住房/房租、贷款/债务、生活必需、娱乐/弹性、其他」语义归组（兼容房租/房贷/生活费/娱乐等自定义分类名），对照合理占比区间与收入红线给出状态、超标金额、压缩建议与综合诊断，并接入「数据分析与建议」；② 「年度存钱计划 · 薪资规划」改为独立弹框，分析页与资产总览双入口共用同一份计划——分析页保留精简入口与达成速览、资产总览新增「🎯 年度存钱计划」速览卡片，打开规划弹框后仍可设定金额/百分比、快捷档、查看 50/30/20 划分与后续执行方案；③ 已录入数据零改动，纯新增分析口径与界面调整</b>；<b>v20.9：① 分析模块优化——新增「年度存钱计划 · 薪资规划」卡片，可设定「一年存多少钱」或「想存住薪资的百分之几」（两种视角自动双向换算，也可用 20%/30%/50% 快捷档），按月薪基数（计划填写＞账本参数月税后收入＞近 6 个有收入月份实际月均）自动给出 50/30/20 自适应的储蓄/必要支出/弹性消费百分比金额划分、应急备用金拨备与分步骤后续执行方案；② 结合目标与实际收支给出可量化调整建议——达成率与缺口、支出上限、分类压缩金额、增收或延长周期方案，并强化原分析建议（结余率差额、最大分类压降 20% 可省金额、餐饮降到 25% 可省金额、预算与趋势金额化）；③ 目标存钱率超过 70% 时自动提示不可持续并按 80% 上限给替代方案；④ 存钱计划登记进单一注册表，导出/导入/GitHub 同步全覆盖，已录入数据零改动</b>；<b>v20.8：① 记充值 / 记销售 / 录入销售额新增默认收入与支出分类设置——表单内自动带出默认分类并可勾选「设为以后默认」，设置页「默认值与上次选择」也新增专用下拉（记充值默认支出分类、记销售默认收入分类），只影响以后新建单据、已录入数据零改动；② 整个 app 所有收入默认选「兼职」——手动记账切到收入、编辑账单切收入、平台录入收益、记销售与销售额、智能录入收入以及 addRecord 兜底统一默认「兼职」（未命中具体收入关键词时），default 配置按键深合并保存不再互相覆盖</b>；<b>v20.7：① 跨项目采购成本按实际消耗方转嫁——在 A 项目采购、B 项目挪用出库（自用/销售/损耗）时，按批次实际成本从 A 项目总投入中扣减、计入 B 项目总投入，A 看板显示「采购成本转出」、B 看板显示「跨项目转入成本」，总账仍只保留采购时的一笔真实支出、绝不重复计费；② 出库表单对所有非本项目库存批次直接标注来源项目，不再依赖是否配置共用库存来源；③ 作废自用/销售时按调拨记录把回退库存逐笔归还原来源项目，并同步软删对应调拨留痕，成本转嫁与库存归属一起回滚；④ 已录入正常数据零改动，导出/导入/GitHub 同步全覆盖</b>；<b>v20.6：① 修复「采购 + 自用」重复计费——采购入库计一次支出后，「记自用」不再产生第二笔等额支出，只生成一条 0 元不计费的对应流水留痕（保留支出分类、日期与对应成本，便于按分类对账）；② 所有支出合计、项目总投入、净额、检索汇总、产品明细累计支出统一排除自用留痕，自用成本单列参考；③ 启动自愈历史已录入的重复自用支出（幂等、写墓碑同步，不动采购与手工记账）；④ 已录入正常数据零改动，导出/导入/GitHub同步全覆盖</b>；<b>v20.5：① 新建项目 / 编辑平台关联时新增可勾选「📥 继承历史流水」——若关联平台下有归属已删除项目的历史单据（充值/消耗/销售额/收益，含派生账本明细与平台余额流水），勾选后一并改归新项目，使平台详情与新项目操作流水完全对齐；② 只改归属字段，不改金额、日期与平台归属，平台余额公式与已录入单据零影响；③ 幂等去重、不误伤其他存活项目，导出/导入/GitHub同步全覆盖</b>；<b>v20.4：① 项目↔预充值平台流水双向严格一致——关联解析改为双向对称（项目 platformRefs 与平台 projectId 互相反查），无论从「项目记充值」还是「平台记充值」录入，充值/消耗/销售额/收益四类单据都自动同时带正确的平台与项目归属，两侧看到的是同一份单据而非两份拷贝；② 修复"仅在项目编辑页勾选平台时，从平台侧记充值不会进项目操作流水"的不对称漏洞；③ 改/作废任一侧，另一侧同步更新；④ 已录入单据零改动，导出/导入/GitHub同步全覆盖</b>；<b>v20.3：① 预充值平台余额口径统一为「记充值金额总额 − 消耗金额」（含手续费，与平台详情累计充值/消耗合计两格直接相减一致），所有界面余额、下拉、余额校验改为实时公式计算，不再依赖易漂移的增量字段；② 预充值平台列表与平台详情新增「⟳ 自动刷新余额 / 重算余额」按钮，一键校准全部平台余额并同步；③ 启动自动按公式校准余额、作废充值防倒挂同步改用公式口径；④ 已录入正常单据零改动，导出/导入/GitHub同步全覆盖</b>；<b>v20.2：① 修复项目充值串台——从项目「记充值」进入时平台锁定到本项目关联的预充值平台、关联项目锁定当前项目，杜绝充到未关联平台；② 历史错配充值自动迁回——启动时自动把「挂在项目P却进了未关联平台A」的充值连同余额流水、账本支出流水迁回项目关联平台，余额守恒、幂等去重；③ 作废充值防倒挂——平台余额不足以回退时阻止作废并说明已被消耗多少，避免余额变负；④ 已录入正常数据零改动，所有修复延续单一注册表，导出/导入/GitHub同步全覆盖</b>；<b>v20.1：① 分期贷款联动升级——创建房贷等分期时自动生成并绑定负债科目（余额=本金），此后每期入账的本金自动冲减该负债，资产负债科目与净资产实时同步；② 历史贷款启动时自动补齐负债科目（不改动用户已有科目余额）；③ 分期明细「到期自动入账」——打开应用即把已到还款日的期数自动写入账本明细与账本分析，无需再手动点补录；④ 逐期明细默认仍展开当年，但「📅 全部 N 期」入口醒目突出，一键查看全周期；⑤ 幂等去重、数据零丢失，所有新增数据延续单一注册表，导出/导入/GitHub 同步全覆盖</b>；<b>v20.0：① 资产模块布局分类全面重构——新增「总览 / 科目表 / 分期 / 黄金 / 借欠款」五大分类，总览含六指标仪表盘＋财务健康诊断＋科目余额速览（均可下钻）；② 科目表按会计恒等式「资产=负债+净资产」重排，新增恒等式实时校验；③ 分期明细补齐规格要求：利率历史表、交易分录表（借贷必相等）、逾期天数、已还实际日期/实还金额、利率变动首期高亮＋详情提示、默认展开当前年度、点击展开复式分录；④ 新增「账本参数」可视化编辑（本位币/月税后收入/默认政策/重算基准/容差），即时影响健康度与对账；⑤ 贷款表单补齐贷款类型/关联负债科目；⑥ 数据零改动，所有新区块延续单一注册表，导出/导入/GitHub同步全覆盖</b>；<b>v19.0：① 资产负债模块按《个人资产负债账本实现规格说明书》重做——复式记账（借贷必相等）、本金/利息分离、负债只按剩余本金记账；② 分期摊还引擎：等额本息/等额本金、利率分段匹配（断档明确报错）、政策A不追溯/政策B追溯重算+一次性调整分录、末期倒挤到分；③ 分期每月【自动录入账本明细】——到期月份自动生成还款明细（含本金/利息拆分、幂等去重、自动扣还款账户），点「⟳ 补录明细」可补录历史；④ 分期列表卡片（进度条/状态色/下次还款日）+ 逐期明细表（点击展开分录、利率变动首期高亮徽标、年份筛选、CSV导出）+ 政策A/B对比弹窗 + 五项对账校验；⑤ 仪表盘六卡片（净资产/资产负债率/负债收入比等）可下钻；⑥ 新增数据分区已纳入单一注册表，导出/导入/GitHub同步全覆盖；⑦ 已录入账本数据零改动</b>；<b>v18.5：① 修复苹果端「预充值平台/消耗产品」点击后仍显示「我的项目」——根因是漏传 js/app.js，部署自检现覆盖全部 7 个 js，一旦 app.js 是旧版立即红条提示；② 数据一一对应：建立单一数据注册表，项目/平台/消耗产品/支付方式/资产(现金/借贷/黄金)/预算/手续费率等所有分区，导出、导入、GitHub 上传、拉取共用同一份清单，后续新增模块登记一次即自动全覆盖；③ 修复 qzb 格式导出丢失预算/分摊人/手续费率的问题；④ 已录入账本数据零改动</b>；<b>v18.4：修复启动守卫缺陷——旧版升级上来时本地无版本记录被跳过、旧缓存不清，导致苹果端一直停在旧界面；现在只要检测到旧外壳缓存就自动注销旧 Service Worker、清旧缓存并强制刷新一次，重新上传后打开即可看到完整四板块（我的项目/预充值平台/消耗产品/公共产品库）；已录入账本数据零改动</b>；<b>v18.3：① 新增「启动版本守卫」——每次打开自动比对版本，发现从旧版升级上来就自动注销旧 Service Worker、清掉旧版外壳缓存并刷新一次（用本地记录防死循环），苹果端不再卡在旧界面；② 顶部栏新增<b>版本号徽章 v18.3</b>，一眼就能确认加载的是不是最新版；③ SW 支持新版本就绪即立即接管 + 主动检查更新；④ 已录入账本数据零改动，全部只作用于 PWA 外壳缓存与界面</b>；<b>v18.2：新增「🧹 孤儿数据清理」——删除项目/平台后残留、账本明细没有但「全部项目检索」仍可见的孤儿单据（采购/销售/调拨/充值/消耗/销售额/收益/余额流水/残留项目流水），可在设置页一键「扫描预览 → 按类别勾选 → 确认清理」；只清理宿主（项目/平台）已被删除且没有任何存活宿主的单据，只要还有一处宿主在用就绝不动，无宿主引用的独立数据与正常账本明细也不碰；清理为软删除并写同步墓碑，不会被引擎同步回来的旧设备复活；已录入有效数据零改动</b>；<b>v18.1：① 毛利率口径修正——不再只等于「收益合计 ÷ 消耗额」，改为「收益合计 ÷ 总投入」；② 总投入 = 所有计费项（充值含手续费 + 采购含运费 + 采购自用成本），项目在平台有付费、采购也付费时全部计入；③ 充值手续费单独列在看板一格供核对（手续费本身也含在总投入里）；④ 看板排版重排——「总投入/总收入/累计收益」同排，「消耗笔数/消耗额合计/平台余额合计」同排；⑤ 检索、项目流水、操作流水三处新增时间快捷筛选（全部/当月/上月/近三月按自然月/本年度），默认全部；⑥ 已录入历史数据零改动，纯计算与界面口径调整</b>；<b>v18.0：① 项目「操作流水」不再把支出与消耗合并计算——关联预充值平台后只有充值计为消费，消耗扣的是平台余额、不二次计费，消耗额单独列一格供对账；② 项目关联平台后，原来的「录入收益」快捷操作替换为平台的「录入消耗 / 录入销售额」两个入口，仍仅归属当前项目并与平台详情共用同一份单据、双向联动；③ 项目收益合计 = 销售额 − 消耗额，预充值平台收益合计 = 销售额 − 累计充值，两处口径各自独立、都随单据自动更新；④ 项目看板九宫格全部接上计算公式并实时刷新——总投入=累计充值、总收入=销售额、毛利/收益合计=销售额−消耗额、毛利率=收益合计÷消耗额、消耗/销售额笔数、净收益=销售额−累计充值，另加消耗额合计（不计费）、平台余额合计、历史手工收益等板块，每格带公式脚注，整块有公式说明条；⑤ 项目卡片、项目操作流水、多维检索汇总与看板口径统一，检索可查消耗与销售额；⑥ 平台详情收益合计改为公式值，历史手工收益记录独立折叠分区保留可改/作废，不计入公式；⑦ 已录入历史数据零改动，全部为纯计算与界面口径调整</b>；<b>v17.9：① 归属纠正——项目的快捷操作（记充值/录入收益/记销售）仅归属项目，预充值平台的记充值/录入消耗/录入销售额/收益仅归属平台，不再把平台功能塞进项目；② 项目与平台可「关联绑定」（项目编辑页勾平台、平台编辑页选项目，默认都不关联），绑定后同一份业务单据在两侧共享、弹框字段口径一致，任一侧录入/编辑/作废另一侧自动同步；项目里录入收益会同步到平台余额与流水，平台里录入消耗/销售额在项目「操作流水」里有对应记录；③ 消耗产品消耗价＋销售价在录入消耗时同时算出两个金额供确认，勾选即一次生成「消耗＋配对销售额」两条单据，之后改任一侧另一侧自动更新（含账本明细、平台余额反向联动）；④ 录入销售额可一笔一笔对应消耗记录，不再只有累计数量；⑤ 平台详情改为固定底栏＋四类流水折叠分区，几百条流水也不用滑到底才能点编辑平台/关闭；⑥ 侧滑/返回键与「取消」走同一路径，逐级回到上一级页面（弹窗→平台详情→列表→首页），不再直接跳出；⑦ 收益记录升级为权威实体并与账本明细、平台余额双向联动；⑧ 已录入历史数据零改动，新增集合与字段全部惰性迁移、历史记录仅新增派生实体</b>；<b>v17.8：①「消耗产品」独立成板块，与项目、预充值平台、公共产品库并列，可自主编辑/删除，删除项目不影响它；消耗产品可设固定消耗单价与固定销售单价（均可多档、默认第一条）；② 项目与平台在各自编辑页单独引用消耗产品，默认都不引用，不引用时录入消耗不显示消耗产品、单价数量自己填，可顺手建立新消耗产品；③ 录入消耗自动匹配消耗单价×数量，录入销售额自动匹配销售单价×累计消耗数量并预填；④ 平台详情里记充值/录入消耗/录入销售额保存或取消后都停留在当前平台，不再跳出；⑤ 充值记录独立成流水，可编辑/作废，与账本明细、平台余额三向联动（任一侧改/删都自动同步，作废自动回退）；⑥ 记充值/录入收益/记销售都基于项目，项目新增「操作流水」页可查看、修改、作废这些操作并联动回退；项目流水严格只看当前项目，检索可选「全部项目」；⑦ 安卓返回键/侧滑逐级回退（弹窗→项目详情→板块列表→首页），不再直接退出 APP；⑧ 已录入历史数据零改动，新增字段全部惰性迁移</b>；<b>v17.7：新建/编辑项目表单改为分区式架构并全面美化——渐变头部、①基础信息 ②模板卡片三列等宽可高亮 ③功能模块整块可点的勾选卡片（修复原先「方框在上、文字在下」的错位）④库存来源随勾选自动显隐 ⑤更多设置与说明折叠收起 ⑥底部固定操作栏；模板点选与勾选实时联动、显示「已选 N 项」；所有原有字段与保存逻辑不变，已录入数据零改动</b>；<b>v17.6：预充值平台独立成模块 / 固定金额基于项目 / 消耗销售额按平台归属</b>；（<b>v17.6：①「预充值平台」独立成模块——从项目里拆出来，可在项目页顶部标签单独管理多个平台，每个平台独立余额/充值/消耗/销售额，录入消耗与销售额都在平台里操作；②固定金额改为<b>基于项目</b>——每个项目有专属「消耗产品」（独立于库存产品），可设固定金额（可多条、默认第一条、录入只填数量）或波动金额（每次手填），还可联动库存产品或其他项目的产品作为初始来源；③消耗/销售额记录改按平台维度归属（itemId 关联项目级消耗产品），不再写死项目；④已录入历史数据一律零改动——旧记录和旧产品原样保留，新字段走惰性迁移</b>；<b>v17.5：入库出库可改可作废 / 预充值消耗销售额 / 项目挪用自用 / 明细项目流水开关</b>；（<b>v17.5：① 入库/出库记录现在可修改、可作废——作废自动回退库存并清理对应账本流水，已被出库/销售消耗掉的采购批次禁止作废以免库存错乱；② 预充值项目新增「录入消耗」（产品可设多条固定单价、默认第一条，只填数量，金额=数量×单价，只扣平台余额不进明细）与「录入销售额」（按累计消耗数量×单价自动预填、可改，只记收入不计算差额，进明细），平台账户名称自定义、可建多个；③ 新建项目可自定义挪用某采购项目的产品为自用、消耗成本划归本项目；④ 账本明细默认隐藏项目流水，勾选「显示项目流水」可全选一起查看筛选；⑤ 已录入的历史数据一律不动——新功能全部走惰性迁移，作废只作用于你主动操作的那一笔</b>；<b>v17.4：新设备不再自动建账本、不再共用 ledger/ 目录、删掉的账本不会再冒回来；设置页精简，冗长说明折叠收起</b>；<b>v17.3：支付方式改名/删除</b>；（<b>v17.3：支付方式现在可以改名和删除了——设置页新增「💳 支付方式管理」，支持新增 / 改名 / 删除；改名会同步更新历史账单，删除写墓碑跨设备生效、不会被旧设备或云端同步回来；同时修掉每次读取账本都会从历史账单把已删支付方式偷偷加回的问题</b>；<b>v17.2：修复「改密码后一直从未同步」的最后一道死锁——旧版本改过密码的账本，云端数据仍是旧密码加密、新密码无法解开，导致输新密码被误判"密码错误"进不去、同步永远跳过。现在输入新密码可正常进入，并自动把云端数据用新密码重新加密自愈，同步恢复；真密码错误仍被拒绝</b>；<b>v17.1：修复「改密码后同步卡死、界面一直显示从未同步」——改密码现在会把全部账目用新密码重新加密再上传，云端数据锁与密码校验器保持一致；同步时遇旧数据块自动用新密码重加密兜底；未解锁/旧密码解不开时安全拒绝，防止覆盖丢数据</b>；<b>v17.0：修复多台设备（安卓/苹果）密码不一致——验密改为以【云端账目数据能否解开】为准，输入原始密码即可自动纠正各设备被污染的密码校验器，一次输入永久统一；同步不再反复重置云端密码锁</b>；<b>v17：智能语音录入升级——自动解析中文日期（26年11月1日 / 上个月3号 / 上周三 / 1号补当月等），日期数字不再被误当金额，预付款充值=支出、收入/咸鱼卖=收入、采购=支出</b>；<b>v16.16：修复设置页「仓库私有✓ · 你的角色」处角色徽章显示成原始 HTML 文本的问题；同步选项等其余功能与安卓完全一致</b>；<b>v16.12：删除账本报"Update is not a fast forward"已修复——自动重读最新引用重试最多 3 次；旧版占位路径 books/新账本ID 账本删除时额外警示；一键部署脚本升级（自动找目录、只传有变化的文件）</b>；<b>v16.11：删除账本连根拔起——账本内所有数据（本机 + 其他设备 + GitHub 云端目录）一次性全部删除，云端单次提交完成可回溯，云端删除失败可降级；设置页新增「⟳ 立即同步」手动按钮；同步间隔自由输入任意秒数（15~86400 秒）+ 五个快捷档，即改即存</b>；<b>v16.10：自动同步开关即改即存——拨到关闭立即生效，关闭后定时检查/切回前台/网络恢复全部静默，仅手动同步与操作后推送仍执行</b>；<b>v16.9 同步静默化：本地无变化不推送、云端无变化不刷新，GitHub 提交历史不再空转；删除加密账本必须验证密码</b>；v16.6 电脑端自动切换桌面排版）　多账本、<b>个人账本统一注册表 v16.4（所有账本含个人账本都进同一注册表，新设备填主仓库+Token 即可一次查回全部账本并直接同步；隐私靠强制加密——账本内容 AES-256-GCM 加密、密码不上传不落地，别人即使看到账本条目、读到密文文件也无法解密导出明文）</b>、<b>强制私有仓库 + 强制密码加密</b>、<b>按 GitHub 协作者角色细分权限（所有者/编辑/只读）</b>、<b>📁 项目管理 v14：每个项目都有专属页面——内置三种模板（预充值收益 / 低买高卖 / 批量采购分销），新建项目可自由勾选功能模块（收支流水/采购/库存/销售/检索），看板与快捷操作随之变化，功能组合可存为自定义模板</b>、<b>预充值项目只记流水看净收益；低买高卖含采购→库存→出库→销售→检索全链路（按批次实际成本结转、运费计入成本、闲鱼手续费按费率自动算可改）</b>、<b>跨项目库存挪用：一次配置库存来源，出库自动优先用对方项目的货，成本划归本项目并在对方生成「调拨出库」留痕，两边对应记录免手填</b>、<b>项目内充值/采购/销售/自用等全部资金流水自动同步总账本流水并带项目标签</b>、<b>库存点击查每笔入库、产品库跨项目复用、买入价可改</b>、<b>充值/收益账户名称可自定义（直接输入即自动建账户），流水并入对应产品明细查看</b>、<b>项目各模块界面与按钮优化；导出 JSON 再导入新APP自动重建项目/产品/账户并恢复默认值</b>、<b>检索面板新增看板式汇总统计（所选项目的投入/收入/毛利/成本/充值/收益/净额一键汇总，筛选即刷新），检索与设置面板画面按钮全面优化</b>、<b>记账支付方式可自选（支付宝/微信/某行银行卡/信用卡，默认带出上次、新名称自动记住并跨设备同步），明细可反查支付方式；公共产品库改为卡片网格＋统计＋快捷按钮</b>、<b>统一智能录入（文字/语音一句话多笔，自动识别带货/采购/充值并录入项目管理）</b>、<b>语音识别（安卓系统语音 + 浏览器语音降级）</b>、四种录入模式、分摊双口径、自定义分类、数据分析与建议、黄金持仓盈亏与买卖记录、金价联网实时更新、<b>CSV 导入导出</b>、<b>清空支持「含云端删除 / 仅清空本机」两种</b>。<b>导出 ledger.json 与本地APP双向兼容</b>。本地优先、多端合并、提交可回溯。</div>
     </details>
     <button class="btn danger" id="btnReset" style="margin-top:12px">清空当前账本（含云端同步删除）</button>
     <button class="btn ghost" id="btnResetLocal" style="margin-top:8px">仅清空本机（保留 GitHub 数据）</button>
@@ -1001,6 +1021,19 @@
   </div>
 </div>
 
+<!-- ============ v24.0 统一入口：底部记账模式选择器 ============ -->
+<div class="ai-sheet-mask" id="modeSheetMask">
+  <div class="ai-sheet mode-sheet">
+    <div class="ai-sheet-head"><h3>选择记账方式</h3><button class="ai-sheet-close" id="modeSheetClose" title="关闭">✕</button></div>
+    <div class="mode-sheet-list">
+      <button type="button" class="mode-opt active" data-ms="normal"><span class="mo-ic">✎</span><span class="mo-txt"><b>普通记账</b><small>日常收支 · 可开周期摊销</small></span><span class="mo-arrow">›</span></button>
+      <button type="button" class="mode-opt" data-ms="share"><span class="mo-ic">👥</span><span class="mo-txt"><b>多人分摊</b><small>聚餐 / 合买 · 支持自定义金额</small></span><span class="mo-arrow">›</span></button>
+      <button type="button" class="mode-opt" data-ms="loan"><span class="mo-ic">🏦</span><span class="mo-txt"><b>贷款 / 分期</b><small>信用卡 / 花呗 / 房贷 · 独立还款计划</small></span><span class="mo-arrow">›</span></button>
+    </div>
+    <label class="mode-sheet-pref"><input type="checkbox" id="chkModeSheetPref"> 以后直接进普通记账（仍可在表单里开多人分摊 / 摊销）</label>
+  </div>
+</div>
+
 <nav class="tabbar">
   <button data-page="list" class="active"><span class="ic">☰</span>明细</button>
   <button data-page="project"><span class="ic">📁</span>项目</button>
@@ -1014,17 +1047,17 @@
 <input type="file" id="importFile" accept=".json,application/json" class="hidden">
 <input type="file" id="importCfgFile" accept=".json,application/json" class="hidden">
 
-<script src="js/amort.js?v=21.7"></script>
-<script src="js/compat.js?v=21.7"></script>
-<script src="js/store.js?v=21.7"></script>
-<script src="js/sync.js?v=21.7"></script>
-<script src="js/crypto.js?v=21.7"></script>
-<script src="js/extract.js?v=21.7"></script>
-<script src="js/pm.js?v=21.7"></script>
-<script src="js/app.js?v=21.7"></script>
-<!-- v21.7：部署完整性自检——若 index.html 是新版但 js 还是旧文件（只传了首页没传 js/），
+<script src="js/amort.js?v=24.1"></script>
+<script src="js/compat.js?v=24.1"></script>
+<script src="js/store.js?v=24.1"></script>
+<script src="js/sync.js?v=24.1"></script>
+<script src="js/crypto.js?v=24.1"></script>
+<script src="js/extract.js?v=24.1"></script>
+<script src="js/pm.js?v=24.1"></script>
+<script src="js/app.js?v=24.1"></script>
+<!-- v22.5：部署完整性自检——若 index.html 是新版但 js 还是旧文件（只传了首页没传 js/），
      立刻在页面顶部亮红条提示，避免"界面是新的、功能却是旧的"的隐形故障。
-     v21.7 起覆盖【全部 8 个 js】（含 amort.js 摊还引擎）：新增 app.js / compat.js 检测，堵住"tab 显示但点了没反应"的漏洞。 -->
+     v22.5 起覆盖【全部 8 个 js】（含 amort.js 摊还引擎）：新增 app.js / compat.js 检测，堵住"tab 显示但点了没反应"的漏洞。 -->
 <script>
 (function () {
   try {
@@ -1038,48 +1071,66 @@
     if (!window.Store || typeof window.Store.getTombstones !== 'function') problems.push('js/store.js 是旧版（缺少 v16.9 墓碑）');
     if (!window.Store || typeof window.Store.pmProjectMetrics !== 'function') problems.push('js/store.js 是旧版（缺少 v18.1 口径公式）');
     if (!window.Store || typeof window.Store.pmScanOrphans !== 'function') problems.push('js/store.js 是旧版（缺少 v18.2 孤儿扫描）');
-    if (!window.Store || !window.Store.DATA_LAYOUT || !Array.isArray(window.Store.DATA_LAYOUT.arrays)) problems.push('js/store.js 是旧版（缺少 v21.7 数据注册表）');
-    if (!window.Compat || typeof window.Compat.ledgerToQzb !== 'function') problems.push('js/compat.js 是旧版（缺少 v21.7 数据往返）');
+    if (!window.Store || !window.Store.DATA_LAYOUT || !Array.isArray(window.Store.DATA_LAYOUT.arrays)) problems.push('js/store.js 是旧版（缺少 v22.5 数据注册表）');
+    if (!window.Compat || typeof window.Compat.ledgerToQzb !== 'function') problems.push('js/compat.js 是旧版（缺少 v22.5 数据往返）');
     // v20.0 关键：app.js 旧版会导致功能 tab 显示但点击无反应——这里必须能报出来
-    if (window.__QZB_APP_VER !== '21.7' || !window.__QZB_APP_PMVIEWS) problems.push('js/app.js 是旧版（缺少 v21.7 功能）');
+    if (window.__QZB_APP_VER !== '24.1' || !window.__QZB_APP_PMVIEWS) problems.push('js/app.js 是旧版（缺少 v24.1 双口径查询）');
     if (!document.getElementById('btnPmAddConsume')) problems.push('index.html 是旧版（缺少 v18.1 快捷操作）');
     if (!document.querySelector('.pm-date-quick')) problems.push('index.html 是旧版（缺少 v18.1 时间快捷筛选）');
     if (!document.getElementById('btnOrphanScan')) problems.push('index.html 是旧版（缺少 v18.2 孤儿清理）');
-    if (!document.getElementById('verBadge')) problems.push('index.html 是旧版（缺少 v21.7 版本号徽章）');
-    if (!document.getElementById('atab-overview')) problems.push('index.html 是旧版（缺少 v21.7 资产总览分类）');
-    if (!document.getElementById('insRateHistory') || !document.getElementById('insJournal')) problems.push('index.html 是旧版（缺少 v21.7 利率历史/交易分录表）');
-    if (!window.Store || typeof window.Store.setInstallParams !== 'function') problems.push('js/store.js 是旧版（缺少 v21.7 账本参数 API）');
+    if (!document.getElementById('verBadge')) problems.push('index.html 是旧版（缺少 v22.5 版本号徽章）');
+    if (!document.getElementById('atab-overview')) problems.push('index.html 是旧版（缺少 v22.5 资产总览分类）');
+    if (!document.getElementById('insRateHistory') || !document.getElementById('insJournal')) problems.push('index.html 是旧版（缺少 v22.5 利率历史/交易分录表）');
+    if (!window.Store || typeof window.Store.setInstallParams !== 'function') problems.push('js/store.js 是旧版（缺少 v22.5 账本参数 API）');
     /* QZB_GUARD_CHECK */
-    if (!document.getElementById('qzb-ver-guard')) problems.push('index.html 是旧版（缺少 v21.7 启动守卫）');
+    if (!document.getElementById('qzb-ver-guard')) problems.push('index.html 是旧版（缺少 v22.5 启动守卫）');
     /* /QZB_GUARD_CHECK */
-    if (!document.getElementById('btnPmRefreshBalances')) problems.push('index.html 是旧版（缺少 v21.7 自动刷新余额按钮）');
+    if (!document.getElementById('btnPmRefreshBalances')) problems.push('index.html 是旧版（缺少 v22.5 自动刷新余额按钮）');
     if (!window.Store || typeof window.Store.pmBalanceOf !== 'function') problems.push('js/store.js 是旧版（缺少 v20.3 平台余额公式 API）');
-    if (!window.Store || typeof window.Store.pmLinkedProjectOf !== 'function') problems.push('js/store.js 是旧版（缺少 v21.7 双向关联解析）');
+    if (!window.Store || typeof window.Store.pmLinkedProjectOf !== 'function') problems.push('js/store.js 是旧版（缺少 v22.5 双向关联解析）');
     if (!window.Store || typeof window.Store.pmInheritOrphanFlows !== 'function') problems.push('js/store.js 是旧版（缺少 v20.5 继承历史流水 API）');
-    if (!window.Store || typeof window.Store.pmDedupeSelfUseCharges !== 'function') problems.push('js/store.js 是旧版（缺少 v21.7 自用不重复计费 API）');
-    if (!window.Store || typeof window.Store.pmCostTransferOf !== 'function') problems.push('js/store.js 是旧版（缺少 v21.7 跨项目成本转嫁 API）');
-    if (!window.Store || typeof window.Store.pmDefaultCategory !== 'function') problems.push('js/store.js 是旧版（缺少 v21.7 默认收入支出分类 API）');
-    if (!window.Store || typeof window.Store.computeSavingsPlan !== 'function') problems.push('js/store.js 是旧版（缺少 v21.7 存钱规划引擎）');
-    if (!window.Store || typeof window.Store.expenseReasonableness !== 'function') problems.push('js/store.js 是旧版（缺少 v21.7 支出占比合理性分析）');
-    if (!document.getElementById('btnOpenSavings') || !document.getElementById('btnAstOpenSavings')) problems.push('index.html 是旧版（缺少 v21.7 存钱规划双入口）');
-    if (!document.getElementById('reasonBox') || !document.getElementById('astSavingsCard')) problems.push('index.html 是旧版（缺少 v21.7 支出占比合理性卡片/资产存钱速览）');
-    if (!window.Store || typeof window.Store.mergeCategories !== 'function') problems.push('js/store.js 是旧版（缺少 v21.7 收支分类安全合并 API）');
-    if (!document.getElementById('btnPmDefCat') || !document.getElementById('btnPmDefCatTop')) problems.push('index.html 是旧版（缺少 v21.7 默认分类设置入口）');
-    if (!window.Store || typeof window.Store.savingsMonthlyRecords !== 'function' || typeof window.Store.savingsMonthCheck !== 'function') problems.push('js/store.js 是旧版（缺少 v21.7 固定支出/每月记录/超支核对引擎）');
-    if (!document.getElementById('btnSpCheck')) problems.push('index.html 是旧版（缺少 v21.7 存钱计划本月核对入口）');
-    if (!document.getElementById('btnSimpleMode')) problems.push('index.html 是旧版（缺少 v21.7 简洁模式开关）');
-    if (!window.Store || typeof window.Store.saveSalaryRecord !== 'function') problems.push('js/store.js 是旧版（缺少 v21.7 薪资记录 API）');
-    if (!document.getElementById('statsTabs') || !document.getElementById('btnToggleInsight') || !document.getElementById('statsTabSearch')) problems.push('index.html 是旧版（缺少 v21.7 统一分析中心）');
-    if (!window.Store || typeof window.Store.saveSalaryTemplate !== 'function') problems.push('js/store.js 是旧版（缺少 v21.7 薪资模板 API）');
-    if (!document.getElementById('btnInsDeleteLoan')) problems.push('index.html 是旧版（缺少 v21.7 分期详情删除入口）');
-    if (!window.Store || typeof window.Store.installmentDeletePreview !== 'function') problems.push('js/store.js 是旧版（缺少 v21.7 分期删除预览 API）');
-    if (!window.Store || typeof window.Store.pmPurchaseVoidPreview !== 'function' || typeof window.Store.pmCleanOrphanPurchaseRecords !== 'function') problems.push('js/store.js 是旧版（缺少 v21.7 采购作废修复 API）');
-    if (!window.Store || typeof window.Store.salaryTotalDiff !== 'function' || typeof window.Store.applySalaryTotal !== 'function') problems.push('js/store.js 是旧版（缺少 v21.7 薪资总金额找平 API）');
+    if (!window.Store || typeof window.Store.pmDedupeSelfUseCharges !== 'function') problems.push('js/store.js 是旧版（缺少 v22.5 自用不重复计费 API）');
+    if (!window.Store || typeof window.Store.pmCostTransferOf !== 'function') problems.push('js/store.js 是旧版（缺少 v22.5 跨项目成本转嫁 API）');
+    if (!window.Store || typeof window.Store.pmDefaultCategory !== 'function') problems.push('js/store.js 是旧版（缺少 v22.5 默认收入支出分类 API）');
+    if (!window.Store || typeof window.Store.computeSavingsPlan !== 'function') problems.push('js/store.js 是旧版（缺少 v22.5 存钱规划引擎）');
+    if (!window.Store || typeof window.Store.expenseReasonableness !== 'function') problems.push('js/store.js 是旧版（缺少 v22.5 支出占比合理性分析）');
+    if (!document.getElementById('btnOpenSavings') || !document.getElementById('btnAstOpenSavings')) problems.push('index.html 是旧版（缺少 v22.5 存钱规划双入口）');
+    if (!document.getElementById('astSavingsCard')) problems.push('index.html 是旧版（缺少 v22.5 资产存钱速览）');
+    if (!window.Store || typeof window.Store.mergeCategories !== 'function') problems.push('js/store.js 是旧版（缺少 v22.5 收支分类安全合并 API）');
+    if (!document.getElementById('btnPmDefCat') || !document.getElementById('btnPmDefCatTop')) problems.push('index.html 是旧版（缺少 v22.5 默认分类设置入口）');
+    if (!window.Store || typeof window.Store.savingsMonthlyRecords !== 'function' || typeof window.Store.savingsMonthCheck !== 'function') problems.push('js/store.js 是旧版（缺少 v22.5 固定支出/每月记录/超支核对引擎）');
+    if (!document.getElementById('btnSpCheck')) problems.push('index.html 是旧版（缺少 v22.5 存钱计划本月核对入口）');
+    if (!document.getElementById('btnSimpleMode')) problems.push('index.html 是旧版（缺少 v22.5 简洁模式开关）');
+    if (!window.Store || typeof window.Store.saveSalaryRecord !== 'function') problems.push('js/store.js 是旧版（缺少 v22.5 薪资记录 API）');
+    if (!document.getElementById('statsTabs') || !document.getElementById('btnToggleInsight') || !document.getElementById('statsTabSearch')) problems.push('index.html 是旧版（缺少 v22.5 统一分析中心）');
+    if (!window.Store || typeof window.Store.saveSalaryTemplate !== 'function') problems.push('js/store.js 是旧版（缺少 v22.5 薪资模板 API）');
+    if (!document.getElementById('btnInsDeleteLoan')) problems.push('index.html 是旧版（缺少 v22.5 分期详情删除入口）');
+    if (!window.Store || typeof window.Store.installmentDeletePreview !== 'function') problems.push('js/store.js 是旧版（缺少 v22.5 分期删除预览 API）');
+    if (!window.Store || typeof window.Store.pmPurchaseVoidPreview !== 'function' || typeof window.Store.pmCleanOrphanPurchaseRecords !== 'function') problems.push('js/store.js 是旧版（缺少 v22.5 采购作废修复 API）');
+    if (!window.Store || typeof window.Store.salaryTotalDiff !== 'function' || typeof window.Store.applySalaryTotal !== 'function') problems.push('js/store.js 是旧版（缺少 v22.5 薪资总金额找平 API）');
+    if (!window.__QZB_APP_VER || window.__QZB_APP_VER !== '24.1') problems.push('js/app.js 是旧版（缺少 v24.1 折叠布局）');
+    if (!window.Store || typeof window.Store.pmCategoryOptions !== 'function' || typeof window.Store.pmRememberCustomCategory !== 'function') problems.push('js/store.js 是旧版（缺少 v22.5 自定义分类 API）');
+    if (!window.Amort || typeof window.Amort.previewLoan !== 'function' || typeof window.Amort.impliedRate !== 'function' || typeof window.Amort.generateScheduleV2 !== 'function') problems.push('js/amort.js 是旧版（缺少 v22.5 事件驱动状态机与反推利率）');
+    if (!window.Amort || typeof window.Amort.rangeSegAt !== 'function' || typeof window.Amort.isRangeModeSegments !== 'function') problems.push('js/amort.js 是旧版（缺少 v22.5 期数区间模式）');
+    if (!document.getElementById('filterAmountMin') || !document.getElementById('filterShowAssetFlows') || !document.getElementById('pmSearchAmountMin')) problems.push('index.html 是旧版（缺少 v22.5 金额查询与资产流水开关）');
+    if (!window.Store || typeof window.Store.syncAllLoanFixedExpenses !== 'function') problems.push('js/store.js 是旧版（缺少 v22.5 分期联动存钱计划 API）');
+    if (!window.Store || typeof window.Store.clearInstallmentOverride !== 'function') problems.push('js/store.js 是旧版（缺少 v22.5 逐期手填恢复 API）');
+    if (!window.Store || typeof window.Store.clearInstallmentOverridesAfter !== 'function') problems.push('js/store.js 是旧版（缺少 v22.5 分期手填影响重算 API）');
     var ci = document.getElementById('cfgInterval');
     if (!ci || ci.tagName !== 'INPUT') problems.push('index.html 与 js 版本不符（同步间隔控件应为输入框）');
     if (!document.getElementById('btnManualSync')) problems.push('index.html 是旧版（缺少手动同步按钮）');
     var cls = document.querySelector('link[href*="style.css"]');
-    if (!cls || cls.href.indexOf('v=21.7') < 0) problems.push('index.html 是旧版（资源未带 v21.7 版本号）');
+    if (!cls || cls.href.indexOf('v=24.1') < 0) problems.push('index.html 是旧版（资源未带 v24.1 版本号）');
+    if (!document.getElementById('insScheduleFold') || !document.getElementById('insJournalFold') || !document.getElementById('insChecksFold')) problems.push('index.html 是旧版（缺少 v24.1 摊还/分录/校验折叠）');
+    if (!window.__QZB_SWIPE_NAV) problems.push('js/app.js 是旧版（缺少 v24.1 左右滑动切页）');
+    if (!window.__QZB_MULTIMODE || !document.getElementById('modeSheetMask') || !document.getElementById('chkAmort') || !document.getElementById('chkShare')) problems.push('js/app.js 或 index.html 是旧版（缺少 v24.1 多模式记账）');
+    if (!window.__QZB_CASH_VIEW || !document.getElementById('cashModeSeg') || !document.getElementById('statsCashModeSeg') || !document.getElementById('cashCompare')) problems.push('js/app.js 或 index.html 是旧版（缺少 v24.1 现金流/真实成本切换）');
+    if (!document.getElementById('filterTypeChips') || !document.getElementById('filterCategoryChips') || !document.getElementById('pmSearchProjectChips')) problems.push('index.html 是旧版（缺少 v23.0 多选筛选）');
+    if (!document.getElementById('insightGood') || !document.getElementById('insightBad') || !document.getElementById('insightTips')) problems.push('index.html 是旧版（缺少 v23.0 三类分析与建议）');
+    if (document.getElementById('catBars') || document.getElementById('trendChart')) problems.push('index.html 是旧版（仍含已移除的条形/趋势图）');
+    if (document.getElementById('rangeSeg')?.querySelector('button.active')?.dataset.range !== 'month') problems.push('index.html 是旧版（筛选默认不是本月）');
+    var tb = document.querySelector('.topbar');
+    if (!tb || getComputedStyle(tb).position !== 'fixed') problems.push('css/style.css 是旧版（顶栏未固定）');
     if (problems.length) {
       var bar = document.createElement('div');
       bar.style.cssText = 'position:fixed;left:0;right:0;top:0;z-index:99999;background:#b91c1c;color:#fff;padding:10px 14px;font-size:14px;line-height:1.5;box-shadow:0 2px 8px rgba(0,0,0,.3)';
